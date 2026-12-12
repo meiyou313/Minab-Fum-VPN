@@ -250,6 +250,10 @@ function toggleRow(key: string, title: string, sub?: string): string {
   </button>`;
 }
 
+function noticeRow(text: string): string {
+  return `<p class="warp-hint" role="note">⚠ ${esc(text)}</p>`;
+}
+
 function navRow(action: string, title: string, sub?: string, value?: string): string {
   return `<button class="row" data-action="${action}">
     <span class="row-main"><span class="row-title">${esc(title)}</span>${sub ? `<span class="row-sub">${esc(sub)}</span>` : ""}</span>
@@ -682,7 +686,8 @@ function settingsHtml(): string {
           ? `${t("killSwitchSub")} · ${state.status.killSwitchEnforced ? t("killSwitchEnforced") : t("killSwitchNotEnforced")}`
           : t("killSwitchSub")) +
       toggleRow("auto_reconnect", t("autoReconnect"), t("autoReconnectSub")) +
-      toggleRow("start_with_windows", t("backgroundRunning"), t("startWithWindowsSub")))}
+      toggleRow("start_with_windows", t("backgroundRunning"), t("startWithWindowsSub")) +
+      toggleRow("auto_connect", t("autoConnect"), t("autoConnectSub")))}
 
     ${section("service", t("secService"),
       navRow("servicecheck", t("serviceStatus"), state.serviceMsg || undefined,
@@ -721,6 +726,7 @@ function settingsHtml(): string {
       navRow("nav:scanner", t("scanMode"), undefined, labelOf(SCAN_MODES(), getString("default_scan_mode"))))}
 
     ${section("psiphon", t("secPsiphon"),
+      noticeRow(t("riskPsiphon")) +
       pickerRow("psimode", t("connectionMode"), getString("psiphon_connection_mode") === "cdn_fronting" ? "CDN Fronting" : t("perfAuto"), "psiphon_connection_mode",
         [{ value: "auto", label: t("psiphonModeAuto") }, { value: "cdn_fronting", label: t("psiphonModeCdn") }], getString("psiphon_connection_mode")) +
       editorRow("psicdnips", t("cdnEdgeIps"), "psiphon_cdn_edge_ips", { multiline: true, placeholder: "e.g. 23.215.0.206, 23.12.147.13/32" }) +
@@ -747,10 +753,12 @@ function settingsHtml(): string {
       navRow("shardupdate", t("updateNodes"), state.shardUser.status?.message ?? undefined) +
       navRow("nodelist", t("nodeList"), t("nodesAvailable").replace("{n}", String(state.shardNodes.length))) +
       editorRow("shardip", t("customCfIp"), "shard_custom_cf_ip", { sub: t("customCfIpSub"), placeholder: "203.0.113.10", applyLabel: t("apply") }) +
+      toggleRow("shard_public_pool_opt_in", t("shardPublicPool"), t("shardPublicPoolWarn")) +
       toggleRow("smart_split_enabled", t("smartSplitRow")) +
       navRow("sharddelay", t("remeasure"), state.shardDelay))}
 
     ${section("lantern", t("secLantern"),
+      noticeRow(t("riskLantern")) +
       pickerRow("lanterncountry", t("lanternCountry"), labelOf(COUNTRY(), getString("lantern_country")), "lantern_country", COUNTRY(), getString("lantern_country"), t("lanternSub")) +
       toggleRow("lantern_pro", t("lanternPro")) +
       toggleRow("lantern_smart", t("lanternSmart")))}
@@ -1429,6 +1437,7 @@ function foxyHtml(): string {
       ${signedIn || pending ? "" : `<button class="btn-primary dns-btn" data-action="foxysignin">${t("signInFirefox")}</button>`}
       ${signedIn || pending ? `<button class="btn-ghost dns-btn" data-action="foxysignout">${t("signOut")}</button>` : ""}
       <button class="btn-ghost dns-btn" data-action="foxyrefresh">${t("refreshStatus")}</button>
+      <p class="warp-hint">⚠ ${esc(t("riskFoxy"))}</p>
       <p class="warp-hint">${t("foxyFastlyLine")}</p>
     </section>
     <section class="card foxy-card">
@@ -2474,6 +2483,10 @@ async function init(): Promise<void> {
   }, 1250);
   void pollStatus();
   void refreshExitIp();
+  // Decision 2026-12-12: auto-connect is opt-in (default off).
+  if (getBool("auto_connect") && getBool("language_chosen")) {
+    window.setTimeout(() => { if (!isActive()) void toggleTunnel(); }, 1500);
+  }
   window.setInterval(() => { void pollStatus(); }, 2000);
 }
 

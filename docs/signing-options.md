@@ -27,5 +27,13 @@ exe, service exe, NSIS setup and MSI (`signtool sign /fd SHA256 /tr
 the signing service — never in the repo. Tauri also supports
 `bundle.windows.signCommand` for the app binary.
 
-Decision needed from the user before public release: unsigned,
-SignPath application, or paid certificate.
+**Decision (2026-12-12, delegated): ship v0.1.0 unsigned** with
+SmartScreen guidance + checksums in the release notes, then apply
+to SignPath.io. Application checklist prepared: public repo
+(meiyou313/Minab-Fum-VPN), AGPL-3.0 LICENSE in repo root,
+reproducible GitHub Actions build (build-windows.yml), artifact
+configuration covering `Minab Fum VPN_0.1.0_x64-setup.exe` (NSIS),
+the MSI, app exe and service exe, signing policy = manual approval
+per release tag, project URL + description from README. Submit at
+signpath.io after the first public release; until approval, every
+release stays unsigned and says so.

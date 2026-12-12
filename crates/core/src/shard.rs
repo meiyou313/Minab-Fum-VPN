@@ -1779,6 +1779,9 @@ pub struct ShardSettings {
     pub custom_cf_ip: String,
     /// `smart_split_enabled` (opt-in, default off).
     pub smart_split_enabled: bool,
+    /// Decision 2026-12-12: public third-party pool is explicit
+    /// opt-in only; user import/subscription is the default.
+    pub public_pool_opt_in: bool,
 }
 
 impl Default for ShardSettings {
@@ -1786,6 +1789,7 @@ impl Default for ShardSettings {
         ShardSettings {
             custom_cf_ip: String::new(),
             smart_split_enabled: false,
+            public_pool_opt_in: false,
         }
     }
 }
@@ -2037,6 +2041,7 @@ mod tests {
         let bad = ShardSettings {
             custom_cf_ip: "not-an-ip".to_string(),
             smart_split_enabled: false,
+            public_pool_opt_in: false,
         };
         assert!(bad.validate().is_err());
     }

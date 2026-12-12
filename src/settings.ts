@@ -41,6 +41,8 @@ export const DEFAULTS: SettingsMap = {
   proxy_listen_port: 10808,
   lan_sharing: false,
   start_with_windows: false,
+  auto_connect: false, // decision 2026-12-12: opt-in only
+  shard_public_pool_opt_in: false, // decision: user nodes default; public pool explicit opt-in
   kill_switch: false,
   auto_reconnect: true, // MsnGuardVpnService.AUTO_RECONNECT_DEFAULT
   local_network_access: false,

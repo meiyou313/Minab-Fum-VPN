@@ -870,6 +870,17 @@ impl Transport for ShardTransport {
                     .to_string(),
             ));
         }
+        // Decision 2026-12-12: never use strangers' public nodes
+        // unless the user explicitly opted in (Settings > SHARD).
+        let user_source = self.paths.user_nodes_file_explicit
+            || self.paths.user_nodes_file.is_file()
+            || self.paths.user_subscription_url.is_some();
+        if !user_source && !config.shard.public_pool_opt_in {
+            return Err(TransportError::InvalidConfig(
+                "SHARD: import your own node list or subscription, or explicitly                  enable the public node pool in Settings (third-party servers,                  shared credentials)"
+                    .to_string(),
+            ));
+        }
         let (pool, source) = self.paths.load_pool()?;
         if pool.is_empty() {
             return Err(TransportError::Failed(

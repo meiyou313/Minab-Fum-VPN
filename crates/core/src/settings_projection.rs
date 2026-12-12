@@ -290,6 +290,7 @@ pub fn config_from_settings(settings: &Map<String, Value>) -> CoreConfig {
 
     cfg.shard.custom_cf_ip = g.string("shard_custom_cf_ip").unwrap_or_default();
     cfg.shard.smart_split_enabled = g.boolean("smart_split_enabled", false);
+    cfg.shard.public_pool_opt_in = g.boolean("shard_public_pool_opt_in", false);
     cfg.smart_split = cfg.shard.smart_split_enabled;
 
     if let Some(m) = g

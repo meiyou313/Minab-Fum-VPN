@@ -76,17 +76,25 @@ runtime still unverified — no real Windows 10/11 test yet).
   rollback, WFP kill switch + split tunnel, sleep/network-change
   recovery, every protocol end-to-end, DNS-leak check, MSI hooks.
 
-### Needs user/product decisions
-- **Psiphon**: network terms prohibit third-party clients —
-  permission/sponsorship, own-server-only, or accept the risk.
-  No server material is bundled.
-- **SHARD nodes**: scraped third-party free configs with shared
-  credentials — keep, first-party, or user-supplied only.
-- **Foxy**: Firefox-account impersonation/ToS; Fastly challenge
-  solver deliberately not ported.
-- **Lantern**: written permission vs user-enabled optional engine.
-- **Code signing**: unsigned installer triggers SmartScreen.
-- Donate addresses (removed by decision; shell only), Telegram link.
+### Product decisions — resolved 2026-12-12 (see docs/decisions.md)
+The user delegated all decisions; safest defaults are wired in:
+- **Psiphon/Foxy/Lantern**: present but optional/user-enabled, with
+  honest ToS/risk notices in the UI (fa/en/zh/ru). No bundled
+  credentials or Psiphon server entries; Foxy sign-in only with the
+  user's own Firefox account; Lantern excluded from the default
+  installer (opt-in build only).
+- **SHARD nodes**: user-supplied import/subscription by default;
+  public pool only behind the explicit `shard_public_pool_opt_in`
+  toggle (default off, warning shown, enforced in the service).
+- **Code signing**: v0.1.0 ships unsigned with SmartScreen guidance
+  in release notes; SignPath.io application prepared in
+  docs/signing-options.md for after the first release.
+- **Donate/Telegram**: no addresses (user order), neutral shell;
+  no Telegram link until the user provides one.
+- **TUN engine**: smoltcp default; Zeptun/Hev labelled
+  experimental and refused by name. **Backup**: Minab Fum v1,
+  Android import best-effort with validation. **Auto-connect**:
+  off by default, opt-in. **Brand**: shield/orbit artwork v0.1.0.
 
 ### Known partials worth naming
 - Foxy sign-in (WebView2/WebChannel) + h2 data plane; control
