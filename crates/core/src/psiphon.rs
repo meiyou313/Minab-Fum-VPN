@@ -83,12 +83,28 @@ pub const BUILTIN_CDN_EDGES: [&str; 9] = [
     "92.123.102.43",
 ];
 
-/// Akamai verify names when the user gave no custom SNI.
-pub const AKAMAI_VERIFY_NAMES: [&str; 4] = [
+/// Akamai verify names trusted on every edge override (upstream
+/// `CoreConfig.CDN_DEFAULT_VERIFY_NAMES`, verbatim).
+pub const AKAMAI_VERIFY_NAMES: [&str; 6] = [
     "a248.e.akamai.net",
     "a.akamaized.net",
+    "a.akamaized-staging.net",
+    "a.akamaihd.net",
+    "a.akamaihd-staging.net",
     "www.akamai.com",
-    "www.akamai.net",
+];
+
+/// Fastly verify names (upstream `putCdnFrontingConfig`, verbatim).
+pub const FASTLY_VERIFY_NAMES: [&str; 9] = [
+    "www.python.org",
+    "pypi.org",
+    "fastly.com",
+    "www.fastly.com",
+    "developer.fastly.com",
+    "githubassets.com",
+    "github.com",
+    "github.io",
+    "githubusercontent.com",
 ];
 
 /// Egress countries bundled upstream (`PsiphonRegions`, 25).
@@ -130,9 +146,37 @@ impl Default for PsiphonSettings {
     }
 }
 
+fn is_valid_ipv4(value: &str) -> bool {
+    // Upstream `CoreConfig.isValidIpv4`: four 1-3 digit parts, 0-255.
+    // (Rust's Ipv4Addr parser rejects leading zeros upstream accepts.)
+    let parts: Vec<&str> = value.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 3
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && part.parse::<u32>().map(|n| n <= 255).unwrap_or(false)
+        })
+}
+
+fn is_valid_ipv4_cidr(value: &str) -> bool {
+    // Upstream `isValidIpv4Cidr`: prefix 1-2 digits, 0-32.
+    match value.split_once('/') {
+        Some((ip, bits)) => {
+            is_valid_ipv4(ip)
+                && !bits.is_empty()
+                && bits.len() <= 2
+                && bits.bytes().all(|b| b.is_ascii_digit())
+                && bits.parse::<u32>().map(|n| n <= 32).unwrap_or(false)
+        }
+        None => false,
+    }
+}
+
 /// Parse user CDN edge IPs: split on whitespace/comma/semicolon, keep
 /// valid IPv4 or IPv4-CIDR, dedupe, silently drop garbage (a bad
 /// entry would make the Go core reject the whole config).
+/// Mirrors upstream `CoreConfig.parseCdnIpList`.
 pub fn parse_cdn_edges(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
@@ -140,36 +184,82 @@ pub fn parse_cdn_edges(text: &str) -> Vec<String> {
         if token.is_empty() {
             continue;
         }
-        let valid = match token.split_once('/') {
-            Some((ip, prefix)) => {
-                ip.parse::<std::net::Ipv4Addr>().is_ok()
-                    && prefix.parse::<u32>().map(|p| p <= 32).unwrap_or(false)
-            }
-            None => token.parse::<std::net::Ipv4Addr>().is_ok(),
-        };
-        if valid && !out.iter().any(|e| e == token) {
+        if (is_valid_ipv4(token) || is_valid_ipv4_cidr(token))
+            && !out.iter().any(|e| e == token)
+        {
             out.push(token.to_string());
         }
     }
     out
 }
 
+fn is_valid_hostname(value: &str) -> bool {
+    // Upstream `CoreConfig.isValidHostname`: per-label rules.
+    !value.is_empty()
+        && value.len() <= 253
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
 /// Parse user CDN SNI hostnames: lowercase, hostname-validated, dedupe.
+/// Mirrors upstream `CoreConfig.parseCdnSniList`.
 pub fn parse_cdn_snis(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
         let host = token.trim().to_ascii_lowercase();
-        let valid = !host.is_empty()
-            && host.len() <= 253
-            && host.contains('.')
-            && host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-            && !host.starts_with(['-', '.'])
-            && !host.ends_with(['-', '.']);
-        if valid && !out.contains(&host) {
+        if is_valid_hostname(&host) && !out.contains(&host) {
             out.push(host);
         }
+    }
+    out
+}
+
+/// SNI variants tried for custom edges, in order: the user's list,
+/// then the no-SNI variant (`None`). The fork core attempts the
+/// no-SNI variant itself when given the scan spec (upstream UI:
+/// "No-SNI variants are also tested"); this is the pure ordering
+/// contract, not a wire value — never render `None` as an empty
+/// `SNIServerName`, which the core may reject.
+pub fn cdn_sni_variants(settings: &PsiphonSettings) -> Vec<Option<String>> {
+    let mut variants: Vec<Option<String>> = parse_cdn_snis(&settings.cdn_sni_hostnames)
+        .into_iter()
+        .map(Some)
+        .collect();
+    variants.push(None);
+    variants
+}
+
+/// Edge dial order: user edges first, then built-ins, deduped across
+/// both (a user repeating a built-in must not dial it twice).
+/// Returns `(override_id, address)` with upstream IDs
+/// (`user-edge-{i}` / `edge-{overall index}`).
+pub fn cdn_edge_order(settings: &PsiphonSettings) -> Vec<(String, String)> {
+    let user_edges = parse_cdn_edges(&settings.cdn_edge_ips);
+    let all: Vec<String> = user_edges
+        .iter()
+        .cloned()
+        .chain(BUILTIN_CDN_EDGES.iter().map(|s| s.to_string()))
+        .collect();
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (index, ip) in all.iter().enumerate() {
+        if seen.contains(ip) {
+            continue;
+        }
+        seen.push(ip.clone());
+        let id = if index < user_edges.len() {
+            format!("user-edge-{index}")
+        } else {
+            format!("edge-{index}")
+        };
+        out.push((id, ip.clone()));
     }
     out
 }
@@ -210,6 +300,244 @@ pub fn ladder(chained: bool) -> Vec<PsiphonRung> {
     }
 }
 
+impl PsiphonRung {
+    /// Protocols this rung asks for first (upstream
+    /// `PsiphonStrategy.preferredProtocols`); winner attribution
+    /// reads these, never assumes the active rung won.
+    pub fn preferred_protocols(&self) -> &'static [&'static str] {
+        match self.name {
+            "A" => &PROTOCOLS_FRONTED,
+            "D" => &PROTOCOLS_DIRECT,
+            _ => &[],
+        }
+    }
+}
+
+/// Ladder composition signature, e.g. `"A,D,C"` (upstream
+/// `ladderSignature`). A remembered index is only meaningful for
+/// the exact ladder shape that wrote it.
+pub fn ladder_signature(chained: bool) -> String {
+    ladder(chained)
+        .iter()
+        .map(|rung| rung.name)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Prefs key for the remembered rung, per mode (upstream
+/// `winningStrategyKey`): chained and unchained ladders differ, so
+/// sharing one key once started the chain on in-proxy rung C.
+pub fn winning_strategy_key(chained: bool) -> &'static str {
+    if chained {
+        "psiphon_winning_strategy_chained"
+    } else {
+        "psiphon_winning_strategy"
+    }
+}
+
+/// Starting rung index from persisted memory. The stored index is
+/// honoured only when the stored shape matches the current ladder;
+/// otherwise start at the top (upstream `rememberedRungIndex`).
+pub fn remembered_rung_index(
+    chained: bool,
+    stored_index: Option<i64>,
+    stored_shape: Option<&str>,
+) -> usize {
+    if stored_shape != Some(ladder_signature(chained).as_str()) {
+        return 0;
+    }
+    let size = ladder(chained).len() as i64;
+    stored_index.unwrap_or(0).clamp(0, size - 1) as usize
+}
+
+/// One connect attempt: a rung, optionally as the short
+/// preferred-country attempt in front of the ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PsiphonAttempt {
+    pub rung: PsiphonRung,
+    pub region: bool,
+}
+
+impl PsiphonAttempt {
+    pub fn timeout_secs(&self) -> u64 {
+        if self.region {
+            REGION_ATTEMPT_SECS
+        } else {
+            self.rung.timeout_secs
+        }
+    }
+}
+
+/// Full attempt plan for one connect (upstream ladder walk):
+/// preferred-country attempt first on the remembered rung (once,
+/// 25 s), then every rung exactly once starting at the remembered
+/// rung and wrapping — so a failed country preference falls back
+/// to all countries at the same rung, and "exhausted" means every
+/// rung had a turn, not that the index hit the last slot.
+pub fn attempt_plan(
+    settings: &PsiphonSettings,
+    chained: bool,
+    stored_index: Option<i64>,
+    stored_shape: Option<&str>,
+) -> Vec<PsiphonAttempt> {
+    let rungs = ladder(chained);
+    let start = remembered_rung_index(chained, stored_index, stored_shape);
+    let mut plan = Vec::new();
+    if wants_region_attempt(settings) {
+        plan.push(PsiphonAttempt {
+            rung: rungs[start],
+            region: true,
+        });
+    }
+    for offset in 0..rungs.len() {
+        plan.push(PsiphonAttempt {
+            rung: rungs[(start + offset) % rungs.len()],
+            region: false,
+        });
+    }
+    plan
+}
+
+/// Which rung to credit (and remember) for a connected tunnel,
+/// by evidence (upstream `recordLadderWinner`): in-proxy protocol
+/// or broker evidence wins; else a protocol unique to one rung;
+/// else keep the active rung when consistent or unknown.
+pub fn winning_rung_index(
+    chained: bool,
+    active_index: usize,
+    active_protocol: &str,
+    inproxy_in_use: bool,
+) -> usize {
+    let rungs = ladder(chained);
+    let active = active_index.min(rungs.len() - 1);
+    let inproxy_rung = rungs.iter().position(|rung| rung.name == "C");
+    if active_protocol.starts_with("INPROXY") {
+        if let Some(index) = inproxy_rung {
+            return index;
+        }
+    }
+    if !active_protocol.is_empty() {
+        let matches: Vec<usize> = rungs
+            .iter()
+            .enumerate()
+            .filter(|(_, rung)| rung.preferred_protocols().contains(&active_protocol))
+            .map(|(index, _)| index)
+            .collect();
+        return match matches.len() {
+            1 => matches[0],
+            _ if matches.contains(&active) => active,
+            _ if !matches.is_empty() => matches[0],
+            _ => active,
+        };
+    }
+    if inproxy_in_use {
+        if let Some(index) = inproxy_rung {
+            return index;
+        }
+    }
+    active
+}
+
+// ---------------------------------------------------------------------
+// Chain outer transport: remembered / pinned (upstream
+// CoreConfig.chainOuterCandidates + raiseOuterLeg start logic).
+// Pure string-level logic; the service owns persistence and legs.
+// ---------------------------------------------------------------------
+
+/// Outer transports for Psiphon-over-WARP, in ladder order.
+pub const CHAIN_OUTER_LADDER: [&str; 3] = ["wireguard", "masque", "gool"];
+/// Ladder order before the alpha46 reorder, for remapping a stored
+/// index written under it (by name, never by position).
+pub const CHAIN_OUTER_OLD_LADDER: [&str; 3] = ["masque", "wireguard", "gool"];
+
+/// Candidates for a pin value: `auto`/empty/unknown = whole ladder
+/// (a stale pin must not produce an empty ladder); a known pin =
+/// only itself, no silent fallback.
+pub fn chain_outer_candidates(mode: &str) -> Vec<&'static str> {
+    let mode = mode.trim().to_ascii_lowercase();
+    match CHAIN_OUTER_LADDER.iter().find(|name| **name == mode) {
+        Some(pinned) => vec![pinned],
+        None => CHAIN_OUTER_LADDER.to_vec(),
+    }
+}
+
+pub fn chain_outer_is_auto(mode: &str) -> bool {
+    chain_outer_candidates(mode).len() > 1
+}
+
+pub fn chain_outer_label(protocol: &str) -> String {
+    match protocol {
+        "masque" => "MASQUE".to_string(),
+        "wireguard" => "WireGuard".to_string(),
+        "gool" => "WoW".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+/// Per-rung outer budget, ms (upstream `chainOuterBudgetMs`):
+/// MASQUE scans gateways, WireGuard handshakes or is dropped,
+/// WoW raises two tunnels in sequence.
+pub fn chain_outer_budget_ms(protocol: &str) -> u64 {
+    match protocol {
+        "masque" => 50_000,
+        "wireguard" => 40_000,
+        _ => 60_000,
+    }
+}
+
+/// Attempt order for the outer leg. Pinned: exactly one attempt.
+/// Auto: start at the remembered winner — re-anchored by transport
+/// name when present, legacy-remapped when only an old-ladder
+/// index exists — else the plain-history hint (last transport that
+/// carried real traffic unchained), else WireGuard first; then
+/// wrap through the rest of the ladder exactly once.
+pub fn chain_outer_attempt_order(
+    mode: &str,
+    remembered_index: Option<i64>,
+    remembered_name: Option<&str>,
+    plain_hint: Option<&str>,
+) -> Vec<&'static str> {
+    let candidates = chain_outer_candidates(mode);
+    if candidates.len() == 1 {
+        return candidates;
+    }
+    let legacy = remembered_index.unwrap_or(-1);
+    let chain_memory = if remembered_name.is_none()
+        && (0..CHAIN_OUTER_OLD_LADDER.len() as i64).contains(&legacy)
+    {
+        let name = CHAIN_OUTER_OLD_LADDER[legacy as usize];
+        CHAIN_OUTER_LADDER
+            .iter()
+            .position(|entry| *entry == name)
+            .map(|index| index as i64)
+            .unwrap_or(-1)
+    } else {
+        legacy
+    };
+    let named_index = remembered_name
+        .and_then(|name| CHAIN_OUTER_LADDER.iter().position(|entry| *entry == name))
+        .map(|index| index as i64)
+        .unwrap_or(chain_memory);
+    let plain_index = plain_hint.and_then(|hint| {
+        candidates
+            .iter()
+            .position(|entry| *entry == hint)
+    });
+    let start = if (0..candidates.len() as i64).contains(&named_index) {
+        named_index as usize
+    } else if let Some(index) = plain_index {
+        index
+    } else {
+        candidates
+            .iter()
+            .position(|entry| *entry == "wireguard")
+            .unwrap_or(0)
+    };
+    (0..candidates.len())
+        .map(|offset| candidates[(start + offset) % candidates.len()])
+        .collect()
+}
+
 /// Network material a legitimate Psiphon deployment supplies. Not
 /// bundled in this repo; see docs/tor-psiphon.md (licensing gate).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,48 +561,49 @@ pub struct PsiphonConfigParams {
 }
 
 fn cdn_overrides(settings: &PsiphonSettings) -> Vec<Value> {
-    let user_edges = parse_cdn_edges(&settings.cdn_edge_ips);
     let snis = parse_cdn_snis(&settings.cdn_sni_hostnames);
+    // First custom SNI is the override SNI for every edge; the whole
+    // list seeds the scan spec (plus the core's own no-SNI variant).
+    let edge_sni = snis.first().cloned().unwrap_or_default();
     let mut overrides = vec![
         json!({
             "OverrideID": "fastly-provider",
             "MatchFrontingProviderIDRegexes": ["(?i)fastly"],
             "DialAddresses": ["pypi.org"],
             "SNIServerName": "pypi.org",
-            "VerifyServerNames": ["pypi.org", "www.python.org", "github.com", "www.fastly.com"],
+            "VerifyServerNames": FASTLY_VERIFY_NAMES,
             "ALPNProtocols": ["h2", "http/1.1"],
             "TLSProfile": "Chrome-83",
         }),
         json!({
-            "OverrideID": "fastly-dial",
+            "OverrideID": "fastly-address",
             "MatchDialAddressRegexes": ["(?i)(fastly|pypi|python|github)"],
             "DialAddresses": ["pypi.org"],
             "SNIServerName": "pypi.org",
-            "VerifyServerNames": ["pypi.org", "www.python.org", "github.com", "www.fastly.com"],
+            "VerifyServerNames": FASTLY_VERIFY_NAMES,
             "ALPNProtocols": ["h2", "http/1.1"],
             "TLSProfile": "Chrome-83",
         }),
     ];
-    // User edges first, then built-ins; blank field = standard set.
-    let edges: Vec<(String, String)> = user_edges
-        .iter()
-        .enumerate()
-        .map(|(i, ip)| (format!("user-edge-{i}"), ip.clone()))
-        .chain(
-            BUILTIN_CDN_EDGES
-                .iter()
-                .enumerate()
-                .map(|(i, ip)| (format!("builtin-edge-{i}"), ip.to_string())),
-        )
-        .collect();
-    for (id, ip) in edges {
-        let (sni, verify): (String, Vec<String>) = match snis.first() {
-            Some(first) => (first.clone(), snis.clone()),
-            None => (
-                ip.clone(),
-                AKAMAI_VERIFY_NAMES.iter().map(|s| s.to_string()).collect(),
-            ),
+    // User edges first, then built-ins, deduped (cdn_edge_order).
+    for (id, ip) in cdn_edge_order(settings) {
+        // Blank custom SNI: the edge's own address is the SNI.
+        let sni = if edge_sni.is_empty() {
+            ip.clone()
+        } else {
+            edge_sni.clone()
         };
+        // Verify = [sni, ip, ...Akamai defaults], deduped (upstream
+        // cdnEdgeOverride) — also when a custom SNI is set.
+        let mut verify: Vec<String> = Vec::new();
+        for name in std::iter::once(sni.clone())
+            .chain(std::iter::once(ip.clone()))
+            .chain(AKAMAI_VERIFY_NAMES.iter().map(|s| s.to_string()))
+        {
+            if !name.is_empty() && !verify.contains(&name) {
+                verify.push(name);
+            }
+        }
         overrides.push(json!({
             "OverrideID": id,
             "MatchDialAddressRegexes": [".*"],
@@ -291,9 +620,11 @@ fn cdn_overrides(settings: &PsiphonSettings) -> Vec<Value> {
 /// Render the ConsoleClient config JSON for one attempt.
 ///
 /// Order of application mirrors Android: base → rung → CDN mode
-/// (wins over rung) → chain narrowing (hard TCP-only limit) → region
-/// attempt (hard egress filter, protocol limits stripped because
-/// fronted-only × non-US/GB matches almost nothing).
+/// (wins over rung) → chain narrowing (hard TCP-only limit,
+/// intersected with the CDN family in CDN mode) → region attempt
+/// (hard egress filter, rung preference stripped because
+/// fronted-only × non-US/GB matches almost nothing; the CDN-mode
+/// fronting-only limit itself is kept).
 pub fn render_config(
     settings: &PsiphonSettings,
     params: &PsiphonConfigParams,
@@ -327,11 +658,19 @@ pub fn render_config(
     set("RemoteServerListURL", json!(""));
     set("LocalSocksProxyPort", json!(params.socks_port));
     if params.lan_sharing {
+        // "any" is the core's spelling for 0.0.0.0; the HTTP proxy is
+        // bound only when sharing (an unshared tunnel opens no
+        // second listener).
         set("ListenInterface", json!("any"));
         set(
             "LocalHttpProxyPort",
             json!(crate::config::HTTP_PROXY_PORT),
         );
+    } else {
+        // Explicit loopback: upstream relies on the Go default
+        // (127.0.0.1); naming it keeps SOCKS off the LAN even if a
+        // fork build changes that default.
+        set("ListenInterface", json!("127.0.0.1"));
     }
     set(
         "RemoteServerListSignaturePublicKey",
@@ -369,14 +708,20 @@ pub fn render_config(
             set("NetworkLatencyMultiplier", json!(2.0));
             if !chained {
                 // Iran tactics otherwise override protocol order and
-                // force in-proxy; chained runs keep tactics.
+                // force in-proxy; chained runs keep tactics. With
+                // tactics off there are no broker specs, so in-proxy
+                // is disabled too (upstream applyTacticsOverride).
                 set("DisableTactics", json!(true));
+                set("InproxyEnabled", json!(false));
+                set("InproxyAllowClient", json!(false));
             }
         }
         "D" => {
             set("ConnectionWorkerPoolSize", json!(16));
             if !chained {
                 set("DisableTactics", json!(true));
+                set("InproxyEnabled", json!(false));
+                set("InproxyAllowClient", json!(false));
             }
         }
         "C" => {
@@ -399,20 +744,38 @@ pub fn render_config(
         set("FrontedMeekCDNScanUseBuiltInSpec", json!(true));
         let user_edges = parse_cdn_edges(&settings.cdn_edge_ips);
         if !user_edges.is_empty() {
-            set(
-                "FrontedMeekCDNScanSpec",
-                json!({
-                    "IPCandidates": user_edges,
-                    "SNIServerNames": parse_cdn_snis(&settings.cdn_sni_hostnames),
-                }),
-            );
+            // Scan spec only with candidates; SNIServerNames omitted
+            // (not sent empty) when no custom SNI — the core then
+            // tries its own names plus the no-SNI variant.
+            let mut spec = Map::new();
+            spec.insert("IPCandidates".to_string(), json!(user_edges));
+            let snis = parse_cdn_snis(&settings.cdn_sni_hostnames);
+            if !snis.is_empty() {
+                spec.insert("SNIServerNames".to_string(), json!(snis));
+            }
+            set("FrontedMeekCDNScanSpec", Value::Object(spec));
         }
         set("LimitTunnelProtocols", json!(PROTOCOLS_CDN_FRONTING));
+        // CDN-fronting-only: in-proxy (rung C) is not fronting and
+        // must not survive the mode override.
+        set("InproxyEnabled", json!(false));
+        set("InproxyAllowClient", json!(false));
     }
 
-    // Chain narrowing: hard TCP-only limit, in-proxy off.
+    // Chain narrowing: hard TCP-only limit, in-proxy off. In CDN
+    // mode the limit is the intersection, so fronting-only survives
+    // the chain (all CDN protocols are TCP/chainable upstream).
     if chained {
-        set("LimitTunnelProtocols", json!(PROTOCOLS_CHAINABLE));
+        if settings.mode == PsiphonMode::CdnFronting {
+            let narrowed: Vec<&str> = PROTOCOLS_CDN_FRONTING
+                .iter()
+                .filter(|name| PROTOCOLS_CHAINABLE.contains(name))
+                .copied()
+                .collect();
+            set("LimitTunnelProtocols", json!(narrowed));
+        } else {
+            set("LimitTunnelProtocols", json!(PROTOCOLS_CHAINABLE));
+        }
         if let Some(Value::Array(preference)) = config.get("InitialLimitTunnelProtocols") {
             let kept: Vec<Value> = preference
                 .iter()
@@ -437,22 +800,79 @@ pub fn render_config(
         config.insert("InproxyAllowClient".to_string(), json!(false));
     }
 
-    // Region attempt: hard egress filter, protocol limits stripped.
+    // Region attempt: hard egress filter, protocol preference
+    // stripped (fronted-only x non-US/GB matches almost nothing).
+    // In CDN mode the fronting-only hard limit is the mode's whole
+    // promise, so it stays; only the rung preference is dropped.
+    // Chained runs re-narrowed above keep their TCP-only limit when
+    // the region attempt is not in CDN mode either: upstream strips
+    // then re-applies chain narrowing, netting PROTOCOLS_CHAINABLE.
     if region_attempt {
-        let region = settings.egress_region.trim().to_ascii_uppercase();
-        config.insert("EgressRegion".to_string(), json!(region));
+        if let Some(region) = preferred_region(settings) {
+            config.insert("EgressRegion".to_string(), json!(region));
+        }
         config.remove("InitialLimitTunnelProtocols");
         config.remove("InitialLimitTunnelProtocolsCandidateCount");
-        config.remove("LimitTunnelProtocols");
+        if settings.mode == PsiphonMode::CdnFronting {
+            let limit: Vec<&str> = if chained {
+                PROTOCOLS_CDN_FRONTING
+                    .iter()
+                    .filter(|name| PROTOCOLS_CHAINABLE.contains(name))
+                    .copied()
+                    .collect()
+            } else {
+                PROTOCOLS_CDN_FRONTING.to_vec()
+            };
+            config.insert("LimitTunnelProtocols".to_string(), json!(limit));
+        } else if chained {
+            config.insert(
+                "LimitTunnelProtocols".to_string(),
+                json!(PROTOCOLS_CHAINABLE),
+            );
+        } else {
+            config.remove("LimitTunnelProtocols");
+        }
     }
 
     Value::Object(config)
 }
 
+/// Preferred egress country, normalised, or `None` for auto /
+/// empty / not a 2-letter code (upstream `CoreConfig.egressRegion`
+/// + `PsiphonRegions.isCode`; any code is accepted because the
+/// live region list merges over the bundled [`PSIPHON_REGIONS`]).
+pub fn preferred_region(settings: &PsiphonSettings) -> Option<String> {
+    let region = settings.egress_region.trim().to_ascii_uppercase();
+    if region.is_empty() || region == "AUTO" {
+        return None;
+    }
+    if region.len() == 2 && region.bytes().all(|b| b.is_ascii_uppercase()) {
+        Some(region)
+    } else {
+        None
+    }
+}
+
 /// Whether a preferred-region attempt should precede the ladder.
+/// The attempt is a preference with fallback-to-all (see
+/// [`attempt_plan`]), never a session-long hard filter.
 pub fn wants_region_attempt(settings: &PsiphonSettings) -> bool {
-    let region = settings.egress_region.trim().to_ascii_lowercase();
-    !region.is_empty() && region != "auto"
+    preferred_region(settings).is_some()
+}
+
+impl PsiphonSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        let region = self.egress_region.trim();
+        if !region.is_empty()
+            && !region.eq_ignore_ascii_case("auto")
+            && preferred_region(self).is_none()
+        {
+            return Err(format!(
+                "Psiphon preferred country {region:?} is not a 2-letter country code"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Parse one ConsoleClient stdout notice line. Notices are JSON
@@ -478,6 +898,21 @@ pub fn notice_tunnel_count(notice_type: &str, data: &Value) -> Option<u64> {
         return None;
     }
     data.get("count")?.as_u64()
+}
+
+/// Live protocol from an `ActiveTunnel` notice — the evidence
+/// winner attribution reads (upstream `activeTunnelProtocol`).
+pub fn notice_active_protocol(notice_type: &str, data: &Value) -> Option<String> {
+    if notice_type != "ActiveTunnel" {
+        return None;
+    }
+    data.get("protocol")?.as_str().map(|s| s.to_string())
+}
+
+/// In-proxy broker evidence in a log/notice line (upstream checks
+/// for `inproxy: selected broker`).
+pub fn line_shows_inproxy_broker(line: &str) -> bool {
+    line.to_ascii_lowercase().contains("inproxy: selected broker")
 }
 
 #[cfg(test)]
@@ -562,7 +997,8 @@ mod tests {
 
         let region = render_config(&s, &params(false), RUNG_A, true);
         assert_eq!(region["EgressRegion"], json!("DE"));
-        assert!(region.get("LimitTunnelProtocols").is_none());
+        // CDN-fronting-only survives the region attempt.
+        assert_eq!(region["LimitTunnelProtocols"], json!(PROTOCOLS_CDN_FRONTING));
         assert_eq!(region["EstablishTunnelTimeoutSeconds"], json!(25));
     }
 
@@ -574,5 +1010,172 @@ mod tests {
         let (kind, data) = parse_notice(r#"Tunnels: {"count":0}"#).unwrap();
         assert_eq!(notice_tunnel_count(&kind, &data), Some(0));
         assert!(parse_notice("not a notice").is_none());
+    }
+
+    #[test]
+    fn cdn_edges_user_first_deduped_verify_and_scan_spec() {
+        let mut s = settings();
+        s.mode = PsiphonMode::CdnFronting;
+        // User repeats a built-in and adds a CIDR; custom SNIs given.
+        s.cdn_edge_ips = "203.0.113.0/24 23.215.0.206".to_string();
+        s.cdn_sni_hostnames = "front.example.com other.example.com".to_string();
+        let order = cdn_edge_order(&s);
+        assert_eq!(order[0], ("user-edge-0".to_string(), "203.0.113.0/24".to_string()));
+        assert_eq!(order[1].0, "user-edge-1");
+        // 2 user + 8 remaining built-ins (one deduped).
+        assert_eq!(order.len(), 10);
+        assert_eq!(
+            cdn_sni_variants(&s),
+            vec![
+                Some("front.example.com".to_string()),
+                Some("other.example.com".to_string()),
+                None
+            ]
+        );
+        let config = render_config(&s, &params(false), RUNG_C, false);
+        // CDN-fronting-only even on the in-proxy rung.
+        assert_eq!(config["LimitTunnelProtocols"], json!(PROTOCOLS_CDN_FRONTING));
+        assert_eq!(config["InproxyEnabled"], json!(false));
+        let overrides = config["FrontedMeekDialOverrides"].as_array().unwrap();
+        assert_eq!(overrides[1]["OverrideID"], json!("fastly-address"));
+        assert_eq!(overrides[1]["VerifyServerNames"], json!(FASTLY_VERIFY_NAMES));
+        // First user edge: SNI = first custom, verify = sni+ip+defaults.
+        assert_eq!(overrides[2]["SNIServerName"], json!("front.example.com"));
+        let verify = overrides[2]["VerifyServerNames"].as_array().unwrap();
+        assert_eq!(verify[0], json!("front.example.com"));
+        assert_eq!(verify[1], json!("203.0.113.0/24"));
+        assert!(verify.contains(&json!("a.akamaihd.net")));
+        assert_eq!(
+            config["FrontedMeekCDNScanSpec"]["SNIServerNames"],
+            json!(["front.example.com", "other.example.com"])
+        );
+
+        // No custom SNI: scan spec omits SNIServerNames entirely,
+        // edge SNI falls back to the edge address.
+        s.cdn_sni_hostnames = String::new();
+        let config = render_config(&s, &params(false), RUNG_A, false);
+        assert!(config["FrontedMeekCDNScanSpec"]
+            .get("SNIServerNames")
+            .is_none());
+        let overrides = config["FrontedMeekDialOverrides"].as_array().unwrap();
+        assert_eq!(overrides[2]["SNIServerName"], json!("203.0.113.0/24"));
+    }
+
+    #[test]
+    fn cdn_mode_survives_chain_and_region_attempt() {
+        let mut s = settings();
+        s.mode = PsiphonMode::CdnFronting;
+        s.egress_region = "de".to_string();
+        let chained = render_config(&s, &params(true), RUNG_D, false);
+        assert_eq!(
+            chained["LimitTunnelProtocols"],
+            json!(PROTOCOLS_CDN_FRONTING)
+        );
+        let region = render_config(&s, &params(true), RUNG_A, true);
+        assert_eq!(region["EgressRegion"], json!("DE"));
+        assert_eq!(region["LimitTunnelProtocols"], json!(PROTOCOLS_CDN_FRONTING));
+        assert!(region.get("InitialLimitTunnelProtocols").is_none());
+        // Auto + chained + region: TCP-only chainable limit remains.
+        s.mode = PsiphonMode::Auto;
+        let region = render_config(&s, &params(true), RUNG_A, true);
+        assert_eq!(region["LimitTunnelProtocols"], json!(PROTOCOLS_CHAINABLE));
+    }
+
+    #[test]
+    fn region_validation_and_fallback_plan() {
+        let mut s = settings();
+        s.egress_region = " de ".to_string();
+        assert_eq!(preferred_region(&s).as_deref(), Some("DE"));
+        s.egress_region = "germany".to_string();
+        assert_eq!(preferred_region(&s), None);
+        assert!(!wants_region_attempt(&s));
+        assert!(s.validate().is_err());
+        s.egress_region = "auto".to_string();
+        assert!(s.validate().is_ok());
+
+        // Remembered rung D, region first on D, then D,A,C wrap:
+        // country failure falls back to all countries at same rung.
+        s.egress_region = "de".to_string();
+        let plan = attempt_plan(&s, false, Some(1), Some("A,D,C"));
+        let shape: Vec<(&str, bool)> = plan.iter().map(|a| (a.rung.name, a.region)).collect();
+        assert_eq!(
+            shape,
+            vec![("D", true), ("D", false), ("C", false), ("A", false)]
+        );
+        assert_eq!(plan[0].timeout_secs(), REGION_ATTEMPT_SECS);
+        // Stale shape discards the remembered index.
+        let plan = attempt_plan(&s, false, Some(2), Some("A,B,D,C"));
+        assert_eq!(plan[0].rung.name, "A");
+        // Chained ladder has no C and its own memory key.
+        assert_eq!(ladder_signature(true), "A,D");
+        assert_eq!(winning_strategy_key(true), "psiphon_winning_strategy_chained");
+        let plan = attempt_plan(&settings(), true, Some(1), Some("A,D"));
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].rung.name, "D");
+    }
+
+    #[test]
+    fn winner_attribution_by_evidence() {
+        // Fronted protocol is unique to rung A.
+        assert_eq!(winning_rung_index(false, 1, "FRONTED-MEEK-OSSH", false), 0);
+        // Direct protocol unique to D.
+        assert_eq!(winning_rung_index(false, 0, "QUIC-OSSH", false), 1);
+        // In-proxy evidence credits C; chained has no C to credit.
+        assert_eq!(winning_rung_index(false, 0, "INPROXY-WEBRTC-OSSH", false), 2);
+        assert_eq!(winning_rung_index(false, 0, "", true), 2);
+        assert_eq!(winning_rung_index(true, 0, "", true), 0);
+        // Unknown protocol keeps the active rung.
+        assert_eq!(winning_rung_index(false, 1, "MYSTERY", false), 1);
+        assert!(line_shows_inproxy_broker("x Inproxy: selected broker y"));
+        let (kind, data) =
+            parse_notice(r#"{"noticeType":"ActiveTunnel","data":{"protocol":"TLS-OSSH"}}"#)
+                .unwrap();
+        assert_eq!(notice_active_protocol(&kind, &data).as_deref(), Some("TLS-OSSH"));
+    }
+
+    #[test]
+    fn chain_outer_remembered_and_pinned() {
+        // Pinned: one attempt, no fallback; unknown pin = auto.
+        assert_eq!(chain_outer_candidates("masque"), vec!["masque"]);
+        assert_eq!(chain_outer_attempt_order("gool", Some(0), None, None), vec!["gool"]);
+        assert!(chain_outer_is_auto("bogus"));
+        // No history: WireGuard first, then ladder wrap.
+        assert_eq!(
+            chain_outer_attempt_order("auto", None, None, None),
+            vec!["wireguard", "masque", "gool"]
+        );
+        // Remembered by name re-anchors the index.
+        assert_eq!(
+            chain_outer_attempt_order("auto", Some(0), Some("masque"), None),
+            vec!["masque", "gool", "wireguard"]
+        );
+        // Legacy index (old ladder masque,wireguard,gool): 0 meant
+        // MASQUE, which is index 1 now — transport preserved.
+        assert_eq!(
+            chain_outer_attempt_order("auto", Some(0), None, None),
+            vec!["masque", "gool", "wireguard"]
+        );
+        // Plain-history hint when no chained memory.
+        assert_eq!(
+            chain_outer_attempt_order("auto", None, None, Some("gool")),
+            vec!["gool", "wireguard", "masque"]
+        );
+        assert_eq!(chain_outer_budget_ms("masque"), 50_000);
+        assert_eq!(chain_outer_budget_ms("wireguard"), 40_000);
+        assert_eq!(chain_outer_budget_ms("gool"), 60_000);
+        assert_eq!(chain_outer_label("gool"), "WoW");
+    }
+
+    #[test]
+    fn socks_lan_listen_interface() {
+        let local = render_config(&settings(), &params(false), RUNG_A, false);
+        assert_eq!(local["ListenInterface"], json!("127.0.0.1"));
+        assert!(local.get("LocalHttpProxyPort").is_none());
+        assert_eq!(local["InproxyEnabled"], json!(false));
+        let mut shared = params(false);
+        shared.lan_sharing = true;
+        let lan = render_config(&settings(), &shared, RUNG_A, false);
+        assert_eq!(lan["ListenInterface"], json!("any"));
+        assert!(lan.get("LocalHttpProxyPort").is_some());
     }
 }

@@ -58,9 +58,12 @@ use minab_fum_core::{
 /// (process listings), never used as product branding (TRADEMARK.md).
 pub const SIDECAR_EXE_NAME: &str = "aether.exe";
 
-/// How long a connect attempt may take before it is declared failed.
-/// Endpoint scanning on restricted networks is slow; Android allows
-/// minutes. The deadline only bounds *unproven* connecting.
+/// Fallback readiness bound when no config is recorded. The real
+/// bound is per-connect (`scanner::readiness_budget_secs`): a flat
+/// 180 s declared failure mid-scan for Thorough/Ironclad modes and
+/// during WireGuard's obfuscation-profile retries, whose engine
+/// hunts legitimately run longer. The deadline only bounds
+/// *unproven* connecting.
 pub const READINESS_DEADLINE: Duration = Duration::from_secs(180);
 /// Interval between data-plane probes while connecting/degraded.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(3);
@@ -143,6 +146,14 @@ impl SidecarPaths {
 /// Build the complete child environment: the `AETHER_*` projection plus
 /// the keys that make the engine fully non-interactive, on top of a
 /// minimal Windows system allowlist. Pure function, unit-tested.
+fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
+    if let Some(slot) = env.iter_mut().find(|(k, _)| k == key) {
+        slot.1 = value.to_string();
+    } else {
+        env.push((key.to_string(), value.to_string()));
+    }
+}
+
 pub fn build_child_env(
     config: &CoreConfig,
     identity_path: &Path,
@@ -168,7 +179,143 @@ pub fn build_child_env(
     // The TUN bridge dials UDP ASSOCIATE from a separate loopback
     // socket (same accommodation Android enables for Hev/Zeptun).
     set("AETHER_LOCAL_UDP_ASSOCIATE", "1");
+
+    // --- Parity fixes the config projection does not yet emit ---
+    // (crates/core/src/config.rs is owned by another batch; these
+    // overrides are idempotent if/when it catches up.)
+    drop(set);
+    use minab_fum_core::scanner;
+    use minab_fum_core::MasqueTransport;
+
+    // TLS curve preset: the projection passes the preset *name*
+    // ("chrome") as both group and cipher lists, which BoringSSL
+    // rejects and the engine refuses to start. Map to real lists;
+    // unknown names fall back to the engine's Chrome default.
+    match scanner::tls_preset_env(&config.obfuscation_advanced.tls_curve_preset) {
+        Some((groups, ciphers)) => {
+            set_env(&mut env, "AETHER_TLS_GROUPS", &groups);
+            set_env(&mut env, "AETHER_TLS_CIPHERS", &ciphers);
+        }
+        None => {
+            env.retain(|(k, _)| k != "AETHER_TLS_GROUPS");
+            env.retain(|(k, _)| k != "AETHER_TLS_CIPHERS");
+        }
+    }
+
+    // MASQUE carrier, explicit both ways: H3 is "0", not unset
+    // (unset prompts upstream and reads as accidental). With "0"
+    // the engine's H3-scan-failure fallback to H2 still fires
+    // (`masque_h2::enabled()` is false), which is the promised
+    // H3/H2 fallback; H2 stays pinned to TCP.
+    if config.protocol == Protocol::Masque {
+        set_env(
+            &mut env, "AETHER_MASQUE_HTTP2",
+            if config.masque_transport == MasqueTransport::Http2 {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        // TLS fragmentation of the H2 ClientHello, split inside
+        // the SNI when fragmentation is on (engine fragment.rs).
+        if config.obfuscation_advanced.h2_fragmentation
+            && config.masque_transport == MasqueTransport::Http2
+        {
+            set_env(&mut env, "AETHER_MASQUE_H2_FRAGMENT_SNI", "1");
+        }
+        // Mixed-case SNI: only the TLS name changes.
+        if config.obfuscation_advanced.mixed_case_sni {
+            set_env(&mut env, "AETHER_MASQUE_SNI", scanner::mixed_case_sni());
+        }
+    }
+
+    // Data-plane verification Strict/Fast applies to both engines:
+    // the projection only emitted the WireGuard side, so "Fast"
+    // on MASQUE/MiM silently stayed strict. Strict = neither key
+    // (presence alone disables the check upstream).
+    if config.obfuscation_advanced.wireguard_data_check {
+        env.retain(|(k, _)| k != "AETHER_WG_NO_DATA_CHECK");
+        env.retain(|(k, _)| k != "AETHER_MASQUE_NO_DATA_CHECK");
+    } else {
+        set_env(&mut env, "AETHER_WG_NO_DATA_CHECK", "1");
+        set_env(&mut env, "AETHER_MASQUE_NO_DATA_CHECK", "1");
+    }
+
+    // Manual outer/inner pins, explicit per nested method. MiM
+    // reads only AETHER_MIM_OUTER_PEER for its outer hop (the
+    // generic AETHER_PEER pin was ignored there); WoW's outer pin
+    // is named explicitly instead of relying on the WG fallback.
+    // Inapplicable inner pins are stripped so the engine does not
+    // warn/ignore them silently.
+    let pin = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    match config.protocol {
+        Protocol::Wow => {
+            if let Some(outer) = pin(&config.manual_endpoint) {
+                set_env(&mut env, "AETHER_WIW_OUTER_PEER", &outer);
+            }
+            if let Some(inner) = pin(&config.manual_inner_endpoint) {
+                set_env(&mut env, "AETHER_WIW_INNER_PEER", &inner);
+            }
+            env.retain(|(k, _)| k != "AETHER_MIM_INNER_PEER");
+            env.retain(|(k, _)| k != "AETHER_MIM_OUTER_PEER");
+        }
+        Protocol::Masque if config.mim => {
+            if let Some(outer) = pin(&config.manual_endpoint) {
+                set_env(&mut env, "AETHER_MIM_OUTER_PEER", &outer);
+            }
+            if let Some(inner) = pin(&config.manual_inner_endpoint) {
+                set_env(&mut env, "AETHER_MIM_INNER_PEER", &inner);
+            }
+            env.retain(|(k, _)| k != "AETHER_WIW_INNER_PEER");
+            env.retain(|(k, _)| k != "AETHER_WIW_OUTER_PEER");
+        }
+        _ => {
+            env.retain(|(k, _)| k != "AETHER_WIW_INNER_PEER");
+            env.retain(|(k, _)| k != "AETHER_WIW_OUTER_PEER");
+            env.retain(|(k, _)| k != "AETHER_MIM_INNER_PEER");
+            env.retain(|(k, _)| k != "AETHER_MIM_OUTER_PEER");
+        }
+    }
+
+    // MTU: engine silently ignores values outside 576..=1500, and
+    // WoW's outer leg must not squeeze the fixed 1200 inner leg.
+    match config.protocol {
+        Protocol::WireGuard => set_env(
+            &mut env, "AETHER_WG_MTU",
+            &scanner::engine_mtu(config.mtu.get(Protocol::WireGuard)).to_string(),
+        ),
+        Protocol::Masque => set_env(
+            &mut env, "AETHER_MASQUE_MTU",
+            &scanner::engine_mtu(config.mtu.get(Protocol::Masque)).to_string(),
+        ),
+        Protocol::Wow => {
+            let outer = scanner::wow_outer_mtu(config.mtu.get(Protocol::Wow));
+            set_env(&mut env, "AETHER_WG_MTU", &outer.to_string());
+            set_env(&mut env, "AETHER_MASQUE_MTU", &outer.to_string());
+        }
+        _ => {}
+    }
     env
+}
+
+/// Consecutive data-plane probe successes required before the
+/// first `Connected` report. Ironclad means strict verification
+/// end to end (engine deep CONNECT-IP scan + two independent
+/// through-tunnel fetches here); every other mode needs one real
+/// fetch — never zero, even in Fast mode, so a listening SOCKS
+/// port alone can never read as connected.
+pub fn required_probe_successes(config: &CoreConfig) -> u32 {
+    if config.scan_mode == minab_fum_core::ScanMode::Ironclad {
+        2
+    } else {
+        1
+    }
 }
 
 /// Windows system variables the engine/BoringSSL may need. Everything
@@ -287,14 +434,16 @@ pub fn parse_trace(body: &str) -> (Option<String>, Option<String>) {
     let mut loc = None;
     for line in body.lines() {
         if let Some(value) = line.strip_prefix("ip=") {
+            // Only a real IP counts as data-plane evidence; a
+            // captive-portal / error page echoing "ip=" must not.
             let value = value.trim();
-            if !value.is_empty() {
+            if value.parse::<std::net::IpAddr>().is_ok() {
                 ip = Some(value.to_string());
             }
         } else if let Some(value) = line.strip_prefix("loc=") {
             let value = value.trim();
-            if !value.is_empty() {
-                loc = Some(value.to_string());
+            if value.len() == 2 && value.bytes().all(|b| b.is_ascii_alphabetic()) {
+                loc = Some(value.to_ascii_uppercase());
             }
         }
     }
@@ -362,6 +511,11 @@ pub struct SidecarTransport {
     connected_at: Option<Instant>,
     last_probe: Option<Instant>,
     probe_failures: u32,
+    /// Consecutive successful probes since (re)connecting; the
+    /// first Connected report waits for `required_probe_successes`.
+    probe_successes: u32,
+    /// Per-connect readiness bound from the scan budget.
+    readiness_deadline: Duration,
     restarts_used: u32,
     restart_at: Option<Instant>,
     logs: LogQueue,
@@ -393,6 +547,8 @@ impl SidecarTransport {
             connected_at: None,
             last_probe: None,
             probe_failures: 0,
+            probe_successes: 0,
+            readiness_deadline: READINESS_DEADLINE,
             restarts_used: 0,
             restart_at: None,
             logs: Arc::new(Mutex::new(VecDeque::new())),
@@ -578,7 +734,7 @@ impl SidecarTransport {
         // Readiness deadline for an unproven attempt.
         if self.state == TransportState::Connecting {
             if let Some(started) = self.started_at {
-                if started.elapsed() > READINESS_DEADLINE {
+                if started.elapsed() > self.readiness_deadline {
                     self.kill_child();
                     self.fail(
                         "core sidecar did not prove a working tunnel before the \
@@ -609,6 +765,7 @@ impl SidecarTransport {
                 latency_ms,
             } => {
                 self.probe_failures = 0;
+                self.probe_successes = self.probe_successes.saturating_add(1);
                 self.latency_ms = Some(latency_ms);
                 if exit_ip != self.exit_ip || exit_country != self.exit_country {
                     if let Some(ip) = &exit_ip {
@@ -620,13 +777,27 @@ impl SidecarTransport {
                 }
                 self.exit_ip = exit_ip;
                 self.exit_country = exit_country;
-                if self.connected_at.is_none() {
-                    self.connected_at = Some(Instant::now());
+                // Ironclad: a second independent fetch must also
+                // succeed before Connected is claimed. Degraded
+                // recovery needs one (it was proven before).
+                let required = if self.state == TransportState::Connecting {
+                    self.config
+                        .as_ref()
+                        .map(required_probe_successes)
+                        .unwrap_or(1)
+                } else {
+                    1
+                };
+                if self.probe_successes >= required {
+                    if self.connected_at.is_none() {
+                        self.connected_at = Some(Instant::now());
+                    }
+                    self.set_state(TransportState::Connected, None);
                 }
-                self.set_state(TransportState::Connected, None);
             }
             ProbeOutcome::ListenerOnly | ProbeOutcome::Unreachable(_) => {
                 self.probe_failures += 1;
+                self.probe_successes = 0;
                 if self.state == TransportState::Connected
                     && self.probe_failures >= DEGRADED_AFTER_FAILURES
                 {
@@ -672,10 +843,40 @@ impl Transport for SidecarTransport {
                 self.paths.exe.display()
             )));
         }
+        // Nested pins: same-edge outer/inner is an engine startup
+        // error; surface it as InvalidConfig before spawning.
+        let nested = config.protocol == Protocol::Wow
+            || (config.protocol == Protocol::Masque && config.mim);
+        if nested {
+            minab_fum_core::scanner::validate_nested_endpoints(
+                config.manual_endpoint.as_deref(),
+                config.manual_inner_endpoint.as_deref(),
+            )
+            .map_err(TransportError::InvalidConfig)?;
+        } else if config.protocol == self.protocol
+            && config
+                .manual_inner_endpoint
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty())
+        {
+            // Honest, not silent: the inner pin only applies to
+            // WoW / MASQUE-in-MASQUE.
+            self.events.push(StatusEvent::Log {
+                level: "warn".to_string(),
+                message: "inner endpoint pin ignored: it only applies to \
+                          WoW / MASQUE-in-MASQUE"
+                    .to_string(),
+            });
+        }
         self.stop()?;
         self.config = Some(config.clone());
+        self.readiness_deadline = Duration::from_secs(
+            minab_fum_core::scanner::readiness_budget_secs(config),
+        );
         self.restarts_used = 0;
         self.probe_failures = 0;
+        self.probe_successes = 0;
         self.exit_ip = None;
         self.endpoint_ip = None;
         self.exit_country = None;
@@ -775,13 +976,22 @@ pub fn clear_gateway_cache_in(dir: &Path) -> Result<u32, String> {
 /// This lets the service install a bypass host route for scanned
 /// endpoints instead of letting TUN /1 routes capture the core.
 pub fn parse_engine_endpoint(line: &str) -> Option<String> {
-    const MARKERS: [&str; 6] = [
+    const MARKERS: [&str; 10] = [
         "using cloudflare edge ",
         "cached gateway ",
         "using forced peer ",
         "assigned endpoint ",
         "last known-good gateway ",
         "MASQUE transport: HTTP/2 (TCP) to ",
+        // Nested methods: the OUTER hop is dialled directly and
+        // needs the bypass route; inner-hop lines are deliberately
+        // not markers (that traffic rides inside the tunnel).
+        "warp-in-warp endpoints given by hand: ",
+        "outer warp-in-warp endpoint given by hand: ",
+        "masque-in-masque endpoints given by hand: ",
+        "outer masque-in-masque endpoint given by hand: ",
+        // "using cloudflare edge X (outer) and Y (inner)" is
+        // covered by the first marker.
     ];
     for marker in MARKERS {
         if let Some(rest) = line.split(marker).nth(1) {
@@ -944,5 +1154,125 @@ mod tests {
             transport.start(&config),
             Err(TransportError::NotImplemented(_))
         ));
+    }
+
+    fn env_get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn child_env_tls_preset_is_not_the_preset_name() {
+        // Default preset "chrome" must become real BoringSSL
+        // lists, or the engine refuses to start.
+        let env = build_child_env(&CoreConfig::default(), Path::new("aether.toml"));
+        assert_eq!(env_get(&env, "AETHER_TLS_GROUPS"), Some("P-256:X25519:P-384"));
+        assert!(env_get(&env, "AETHER_TLS_CIPHERS").unwrap().starts_with("ALL:"));
+        let mut config = CoreConfig::default();
+        config.obfuscation_advanced.tls_curve_preset = "compatibility".to_string();
+        let env = build_child_env(&config, Path::new("aether.toml"));
+        assert_eq!(env_get(&env, "AETHER_TLS_GROUPS"), Some("P-256:X25519"));
+        config.obfuscation_advanced.tls_curve_preset = "bogus".to_string();
+        let env = build_child_env(&config, Path::new("aether.toml"));
+        assert_eq!(env_get(&env, "AETHER_TLS_GROUPS"), None);
+    }
+
+    #[test]
+    fn child_env_masque_carrier_fragment_sni_and_fast() {
+        use minab_fum_core::MasqueTransport;
+        let mut config = CoreConfig {
+            protocol: Protocol::Masque,
+            ..CoreConfig::default()
+        };
+        // Default H2 + fragmentation on: explicit 1 + SNI split.
+        let env = build_child_env(&config, Path::new("aether.toml"));
+        assert_eq!(env_get(&env, "AETHER_MASQUE_HTTP2"), Some("1"));
+        assert_eq!(env_get(&env, "AETHER_MASQUE_H2_FRAGMENT_SNI"), Some("1"));
+        assert_eq!(env_get(&env, "AETHER_MASQUE_SNI"), None);
+        // Strict (default): neither data-check key present.
+        assert_eq!(env_get(&env, "AETHER_WG_NO_DATA_CHECK"), None);
+        assert_eq!(env_get(&env, "AETHER_MASQUE_NO_DATA_CHECK"), None);
+        // H3 explicit 0 (fallback stays armed), mixed-case SNI,
+        // Fast disables BOTH data checks.
+        config.masque_transport = MasqueTransport::Http3;
+        config.obfuscation_advanced.mixed_case_sni = true;
+        config.obfuscation_advanced.wireguard_data_check = false;
+        let env = build_child_env(&config, Path::new("aether.toml"));
+        assert_eq!(env_get(&env, "AETHER_MASQUE_HTTP2"), Some("0"));
+        assert_eq!(env_get(&env, "AETHER_MASQUE_H2_FRAGMENT_SNI"), None);
+        assert_eq!(env_get(&env, "AETHER_MASQUE_SNI"), Some("WwW.ClOuDfLaRe.CoM"));
+        assert_eq!(env_get(&env, "AETHER_WG_NO_DATA_CHECK"), Some("1"));
+        assert_eq!(env_get(&env, "AETHER_MASQUE_NO_DATA_CHECK"), Some("1"));
+    }
+
+    #[test]
+    fn child_env_nested_pins_and_mtu() {
+        // MiM: manual outer must reach AETHER_MIM_OUTER_PEER.
+        let mut config = CoreConfig {
+            protocol: Protocol::Masque,
+            mim: true,
+            manual_endpoint: Some("162.159.192.1:443".to_string()),
+            manual_inner_endpoint: Some("188.114.96.1:443".to_string()),
+            ..CoreConfig::default()
+        };
+        let env = build_child_env(&config, Path::new("aether.toml"));
+        assert_eq!(env_get(&env, "AETHER_MIM_OUTER_PEER"), Some("162.159.192.1:443"));
+        assert_eq!(env_get(&env, "AETHER_MIM_INNER_PEER"), Some("188.114.96.1:443"));
+        // Plain MASQUE: inner pin stripped, not silently ignored
+        // by the engine.
+        config.mim = false;
+        let env = build_child_env(&config, Path::new("aether.toml"));
+        assert_eq!(env_get(&env, "AETHER_MIM_INNER_PEER"), None);
+        assert_eq!(env_get(&env, "AETHER_MIM_OUTER_PEER"), None);
+        // WoW: explicit outer/inner; outer MTU floored at 1280.
+        let mut config = CoreConfig {
+            protocol: Protocol::Wow,
+            manual_endpoint: Some("162.159.192.1:2408".to_string()),
+            manual_inner_endpoint: Some("188.114.96.1:2408".to_string()),
+            ..CoreConfig::default()
+        };
+        config.mtu.wow = Some(900);
+        let env = build_child_env(&config, Path::new("aether.toml"));
+        assert_eq!(env_get(&env, "AETHER_WIW_OUTER_PEER"), Some("162.159.192.1:2408"));
+        assert_eq!(env_get(&env, "AETHER_WIW_INNER_PEER"), Some("188.114.96.1:2408"));
+        assert_eq!(env_get(&env, "AETHER_WG_MTU"), Some("1280"));
+        // WG user MTU below the engine floor is clamped up.
+        let mut config = CoreConfig::default();
+        config.mtu.wireguard = Some(400);
+        let env = build_child_env(&config, Path::new("aether.toml"));
+        assert_eq!(env_get(&env, "AETHER_WG_MTU"), Some("576"));
+    }
+
+    #[test]
+    fn ironclad_requires_two_probe_successes() {
+        use minab_fum_core::ScanMode;
+        let mut config = CoreConfig::default();
+        assert_eq!(required_probe_successes(&config), 1);
+        config.scan_mode = ScanMode::Ironclad;
+        assert_eq!(required_probe_successes(&config), 2);
+    }
+
+    #[test]
+    fn trace_requires_real_ip() {
+        assert_eq!(parse_trace("ip=not-an-ip\nloc=DE\n"), (None, Some("DE".to_string())));
+        assert_eq!(
+            parse_trace("ip=104.28.246.167\nloc=de\n"),
+            (Some("104.28.246.167".to_string()), Some("DE".to_string()))
+        );
+    }
+
+    #[test]
+    fn nested_outer_endpoint_parsed_inner_not() {
+        assert_eq!(
+            parse_engine_endpoint(
+                "[+] warp-in-warp endpoints given by hand: 162.159.192.1:2408 (outer) and 188.114.96.1:2408 (inner); the scan is skipped"
+            ),
+            Some("162.159.192.1".to_string())
+        );
+        assert_eq!(
+            parse_engine_endpoint(
+                "[+] inner warp-in-warp endpoint given by hand: 188.114.96.1:2408; scanning for the outer one"
+            ),
+            None
+        );
     }
 }

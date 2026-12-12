@@ -13,9 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use minab_fum_core::{
-    CoreConfig, StatusEvent, Transport, TransportState, TransportStatus, TunnelMode,
+    CoreConfig, Protocol, StatusEvent, Transport, TransportState, TransportStatus, TunnelMode,
     INTERNAL_SOCKS_PORT,
 };
+
+/// Tor SOCKS front port (Android `TOR_FRONT_PORT`); tor's own
+/// SOCKS is 1822 and DNSPort 1823 (see tor_transport.rs).
+pub const TOR_FRONT_PORT: u16 = 1821;
 
 use crate::tun_bridge::{BridgeConfig, BridgeCounters, BridgeEngine, PacketIo, SharedCounters, TunBridge};
 use crate::wintun::WintunAdapter;
@@ -140,10 +144,15 @@ pub fn manual_endpoint_ip(config: &CoreConfig) -> Option<IpAddr> {
 
 /// Loopback SOCKS address the bridge dials in VPN mode. Every
 /// transport publishes its listener on the internal port in
-/// VPN mode (config `socks_listen_addr`); anything else is a
-/// wiring bug, so fall back to the internal port explicitly.
+/// VPN mode (config `socks_listen_addr`), except Tor, whose
+/// front (CONNECT relay + DNS-UDP interception) owns 1821 as on
+/// Android; anything else is a wiring bug, so fall back to the
+/// internal port explicitly.
 pub fn bridge_socks_addr(config: &CoreConfig) -> SocketAddr {
     debug_assert_eq!(config.tunnel_mode, TunnelMode::Vpn);
+    if config.protocol == Protocol::Tor {
+        return SocketAddr::from(([127, 0, 0, 1], TOR_FRONT_PORT));
+    }
     config
         .socks_listen_addr()
         .parse::<SocketAddr>()

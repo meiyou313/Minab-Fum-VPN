@@ -99,6 +99,14 @@ impl TorMode {
             _ => BRIDGE_CEILING_SECS,
         }
     }
+
+    /// Whether this pinned mode is excluded inside a WARP (or any
+    /// upstream-SOCKS) chain. AUTO is never excluded as a whole —
+    /// its chained ladder simply drops these rungs — and Manual is
+    /// judged per bridge line by [`manual_chain_blocker`].
+    pub fn chain_excluded(self) -> bool {
+        matches!(self, TorMode::Obfs4 | TorMode::Snowflake)
+    }
 }
 
 /// AUTO ladder, unchained (Android `AUTO_LADDER`): Direct, then Meek
@@ -205,8 +213,17 @@ fn normalise_transport(name: &str) -> Option<&'static str> {
 
 fn valid_ip_port(value: &str) -> bool {
     // Numeric IP:port only; tor refuses hostnames in Bridge lines.
-    let Some((host, port)) = value.rsplit_once(':') else {
-        return false;
+    // IPv6 bridges use the bracketed `[addr]:port` form.
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        match rest.split_once("]:") {
+            Some((host, port)) => (host, port),
+            None => return false,
+        }
+    } else {
+        match value.rsplit_once(':') {
+            Some(pair) => pair,
+            None => return false,
+        }
     };
     let Ok(port) = port.parse::<u32>() else {
         return false;
@@ -228,8 +245,12 @@ pub fn parse_manual_bridges(text: &str) -> Result<Vec<ManualBridge>, String> {
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("Bridge ") {
-            line = rest.trim();
+        // Tor Browser copies use `Bridge `, some lists lowercase it.
+        if line
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bridge "))
+        {
+            line = line[7..].trim();
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.is_empty() {
@@ -237,7 +258,23 @@ pub fn parse_manual_bridges(text: &str) -> Result<Vec<ManualBridge>, String> {
         }
         let (transport, rest) = match normalise_transport(fields[0]) {
             Some(name) => (Some(name.to_string()), &fields[1..]),
-            None => (None, &fields[..]),
+            None => {
+                // A leading alphabetic word that is not a known PT is
+                // an unsupported transport (conjure, scramblesuit, …),
+                // not a plain bridge — say so instead of blaming the
+                // address. Plain lines start with a digit or `[`.
+                let first = fields[0];
+                if first.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && !valid_ip_port(first)
+                {
+                    return Err(format!(
+                        "unsupported bridge transport {first:?} \
+                         (supported: {}): {line}",
+                        MANUAL_TRANSPORTS.join(", ")
+                    ));
+                }
+                (None, &fields[..])
+            }
         };
         if rest.is_empty() || !valid_ip_port(rest[0]) {
             return Err(format!(
@@ -245,17 +282,23 @@ pub fn parse_manual_bridges(text: &str) -> Result<Vec<ManualBridge>, String> {
             ));
         }
         for field in &rest[1..] {
-            if !field.contains('=') && field.len() == 40 {
-                if !field.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Err(format!("bridge fingerprint is not 40 hex chars: {line}"));
-                }
+            if field.contains('=') {
+                continue;
+            }
+            // The only bare field tor accepts after IP:port is the
+            // optional 40-hex relay fingerprint. Anything else (a
+            // truncated fingerprint, a stray word) would make tor
+            // reject the whole torrc at startup, so reject it here
+            // with the line named.
+            if field.len() != 40 || !field.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(format!("bridge fingerprint is not 40 hex chars: {line}"));
             }
         }
         match transport.as_deref() {
             Some("obfs4") if !rest.iter().any(|f| f.starts_with("cert=")) => {
                 return Err(format!("obfs4 bridge line needs cert=: {line}"));
             }
-            Some("webtunnel") | Some("snowflake")
+            Some("meek_lite") | Some("webtunnel") | Some("snowflake")
                 if !rest.iter().any(|f| f.starts_with("url=")) =>
             {
                 return Err(format!("bridge line needs url=: {line}"));
@@ -301,6 +344,38 @@ pub fn manual_chain_blocker(bridges: &[ManualBridge]) -> Option<&'static str> {
     None
 }
 
+/// Why these Tor settings cannot run inside an upstream-SOCKS chain
+/// (Tor-over-WARP, or Tor as the inner leg of a generic chain), if
+/// they cannot. AUTO/Direct/Meek always can (AUTO's chained ladder
+/// drops the excluded rungs); a *pinned* obfs4/Snowflake cannot —
+/// silently substituting another rung would break the pinned-mode
+/// contract, and running it anyway is exactly the Android exclusion
+/// (obfs4 failures unattributable between layers; Snowflake's
+/// broker/WebRTC dials cannot ride SOCKS5 CONNECT). Manual is judged
+/// per line by [`manual_chain_blocker`]. Callers must apply this
+/// whenever an upstream proxy is present, not only for the legacy
+/// `chain_tor_over_warp` flag.
+pub fn chain_blocker(settings: &TorSettings) -> Result<Option<String>, String> {
+    match settings.mode {
+        TorMode::Obfs4 => Ok(Some(
+            "obfs4 cannot run inside WARP; use Auto, Direct or Meek \
+             for Tor-over-WARP, or turn the chain off"
+                .to_string(),
+        )),
+        TorMode::Snowflake => Ok(Some(
+            "snowflake cannot run inside WARP (its broker/WebRTC dials \
+             cannot ride SOCKS5); use Auto, Direct or Meek for \
+             Tor-over-WARP, or turn the chain off"
+                .to_string(),
+        )),
+        TorMode::Manual => {
+            let bridges = parse_manual_bridges(&settings.manual_bridges)?;
+            Ok(manual_chain_blocker(&bridges).map(|s| s.to_string()))
+        }
+        TorMode::Auto | TorMode::Direct | TorMode::Meek => Ok(None),
+    }
+}
+
 /// Tor settings mirroring the Android preferences (`tor_*` keys).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -323,6 +398,16 @@ impl Default for TorSettings {
 }
 
 impl TorSettings {
+    /// Validate for a chained session (upstream SOCKS present):
+    /// plain [`TorSettings::validate`] plus the chain exclusions.
+    pub fn validate_chained(&self) -> Result<(), String> {
+        self.validate()?;
+        match chain_blocker(self)? {
+            Some(blocker) => Err(blocker),
+            None => Ok(()),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.mode == TorMode::Manual {
             let bridges = parse_manual_bridges(&self.manual_bridges)?;
@@ -350,6 +435,19 @@ pub struct TorrcParams {
     /// PT rungs get it via lyrebird's `TOR_PT_PROXY` instead, because
     /// tor refuses proxy + managed PT together.
     pub upstream_socks: Option<String>,
+}
+
+/// Quote a filesystem path for torrc when it needs it. torrc splits
+/// on whitespace, so an unquoted `C:\Users\Jane Doe\…` data dir or
+/// GeoIP path silently truncates; tor accepts double-quoted strings
+/// with backslash escapes.
+fn torrc_path(path: &str) -> String {
+    if path.chars().any(|c| c.is_whitespace() || c == '"' || c == '#') {
+        let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        path.to_string()
+    }
 }
 
 /// Render the torrc for one rung, mirroring Android `writeTorrc`.
@@ -400,7 +498,7 @@ pub fn render_torrc(
             crate::config::HTTP_PROXY_PORT
         ));
     }
-    push(format!("DataDirectory {}", params.data_dir));
+    push(format!("DataDirectory {}", torrc_path(&params.data_dir)));
     push("ClientOnly 1".to_string());
     push("SocksPolicy accept 127.0.0.0/8".to_string());
     if params.lan_sharing {
@@ -440,8 +538,8 @@ pub fn render_torrc(
         &params.geoip_file,
         &params.geoip6_file,
     ) {
-        push(format!("GeoIPFile {geoip}"));
-        push(format!("GeoIPv6File {geoip6}"));
+        push(format!("GeoIPFile {}", torrc_path(geoip)));
+        push(format!("GeoIPv6File {}", torrc_path(geoip6)));
         push(format!("ExitNodes {{{cc}}}"));
         push("StrictNodes 0".to_string());
     }
@@ -512,7 +610,8 @@ pub fn parse_bootstrap_percent(line: &str) -> Option<u32> {
     if digits.is_empty() || !rest[digits.len()..].starts_with('%') {
         return None;
     }
-    digits.parse().ok()
+    // Clamp: a garbled >100 must not read as more-than-done.
+    digits.parse::<u32>().ok().map(|n| n.min(100))
 }
 
 #[cfg(test)]
@@ -615,6 +714,151 @@ mod tests {
     }
 
     #[test]
+    fn chain_exclusions_cover_pinned_modes_and_manual() {
+        for mode in [TorMode::Auto, TorMode::Direct, TorMode::Meek] {
+            let settings = TorSettings {
+                mode,
+                ..TorSettings::default()
+            };
+            assert_eq!(chain_blocker(&settings).unwrap(), None, "{mode:?}");
+            assert!(settings.validate_chained().is_ok(), "{mode:?}");
+            assert!(!mode.chain_excluded());
+        }
+        for mode in [TorMode::Obfs4, TorMode::Snowflake] {
+            let settings = TorSettings {
+                mode,
+                ..TorSettings::default()
+            };
+            assert!(mode.chain_excluded());
+            let blocker = chain_blocker(&settings).unwrap().unwrap();
+            assert!(blocker.contains(mode.wire_name()), "{blocker}");
+            assert!(settings.validate_chained().is_err());
+            // Unchained, the same pinned mode is fine.
+            assert!(settings.validate().is_ok());
+        }
+        // Manual: webtunnel-only rides the chain; snowflake and
+        // plain+PT mixes do not.
+        let webtunnel = TorSettings {
+            mode: TorMode::Manual,
+            manual_bridges:
+                "webtunnel 192.0.2.1:443 url=https://example.org/secret".to_string(),
+            ..TorSettings::default()
+        };
+        assert_eq!(chain_blocker(&webtunnel).unwrap(), None);
+        let snowflake = TorSettings {
+            manual_bridges:
+                "snowflake 192.0.2.3:80 url=https://example.org/".to_string(),
+            ..webtunnel.clone()
+        };
+        assert!(chain_blocker(&snowflake).unwrap().is_some());
+        let mixed = TorSettings {
+            manual_bridges: "5.6.7.8:9001\nwebtunnel 192.0.2.1:443 url=https://example.org/"
+                .to_string(),
+            ..webtunnel
+        };
+        assert!(chain_blocker(&mixed).unwrap().is_some());
+    }
+
+    #[test]
+    fn manual_bridge_edge_cases() {
+        // Lowercase `bridge`, bracketed IPv6, webtunnel.
+        let bridges = parse_manual_bridges(
+            "bridge webtunnel [2001:db8::1]:443 url=https://example.org/x\n",
+        )
+        .unwrap();
+        assert_eq!(bridges[0].transport.as_deref(), Some("webtunnel"));
+        assert!(bridges[0].line.contains("[2001:db8::1]:443"));
+        // Unsupported transport is named, not blamed on the address.
+        let err = parse_manual_bridges("conjure 1.2.3.4:443").unwrap_err();
+        assert!(err.contains("unsupported bridge transport"), "{err}");
+        // Truncated fingerprint / stray bare word.
+        assert!(parse_manual_bridges("1.2.3.4:9001 ABC123").is_err());
+        assert!(parse_manual_bridges(
+            "obfs4 1.2.3.4:443 ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ cert=abc"
+        )
+        .is_err());
+        // meek_lite without url= cannot dial anything.
+        assert!(parse_manual_bridges("meek_lite 192.0.2.20:80").is_err());
+        // Port bounds and the 8-line cap.
+        assert!(parse_manual_bridges("1.2.3.4:0").is_err());
+        assert!(parse_manual_bridges("1.2.3.4:65536").is_err());
+        let nine = (0..9)
+            .map(|i| format!("1.2.3.{i}:9001"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(parse_manual_bridges(&nine).is_err());
+        // Empty manual mode is a validation error, not a silent Auto.
+        let settings = TorSettings {
+            mode: TorMode::Manual,
+            ..TorSettings::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn exit_country_and_required_transports() {
+        assert_eq!(exit_country(" DE ").as_deref(), Some("de"));
+        assert_eq!(exit_country("auto"), None);
+        assert_eq!(exit_country("xx"), None);
+        assert_eq!(exit_country(""), None);
+        // Every offered country round-trips; built-ins are non-empty
+        // exactly for the PT rungs.
+        for cc in TOR_EXIT_COUNTRIES {
+            assert_eq!(exit_country(cc).as_deref(), Some(*cc));
+        }
+        assert_eq!(TorMode::Obfs4.builtin_bridges().len(), 6);
+        assert_eq!(TorMode::Meek.builtin_bridges().len(), 1);
+        assert_eq!(TorMode::Snowflake.builtin_bridges().len(), 1);
+        assert!(TorMode::Direct.builtin_bridges().is_empty());
+        assert!(TorMode::Auto.builtin_bridges().is_empty());
+        let manual = TorSettings {
+            mode: TorMode::Manual,
+            manual_bridges: "webtunnel 192.0.2.1:443 url=https://a.example/\n\
+                             webtunnel 192.0.2.2:443 url=https://b.example/\n\
+                             5.6.7.8:9001"
+                .to_string(),
+            ..TorSettings::default()
+        };
+        assert_eq!(
+            required_pt_transports(TorMode::Manual, &manual).unwrap(),
+            vec!["webtunnel".to_string()]
+        );
+        assert_eq!(
+            required_pt_transports(TorMode::Snowflake, &TorSettings::default()).unwrap(),
+            vec!["snowflake".to_string()]
+        );
+        assert!(required_pt_transports(TorMode::Direct, &TorSettings::default())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn torrc_quotes_spaced_paths_and_registers_webtunnel() {
+        let settings = TorSettings {
+            mode: TorMode::Manual,
+            manual_bridges:
+                "webtunnel 192.0.2.1:443 url=https://example.org/x".to_string(),
+            exit_region: "nl".to_string(),
+            ..TorSettings::default()
+        };
+        let mut p = params();
+        p.data_dir = r"C:\Users\Jane Doe\MinabFum\tor_data".to_string();
+        p.geoip_file = Some(r"C:\Program Files\MinabFum\geoip".to_string());
+        p.geoip6_file = Some(r"C:\Program Files\MinabFum\geoip6".to_string());
+        let listeners = vec![("webtunnel".to_string(), "127.0.0.1:49153".to_string())];
+        let torrc = render_torrc(TorMode::Manual, &settings, &p, &listeners).unwrap();
+        assert!(
+            torrc.contains(r#"DataDirectory "C:\\Users\\Jane Doe\\MinabFum\\tor_data""#),
+            "{torrc}"
+        );
+        assert!(torrc.contains("ClientTransportPlugin webtunnel socks5 127.0.0.1:49153"));
+        assert!(torrc.contains("Bridge webtunnel 192.0.2.1:443"));
+        assert!(torrc.contains("ExitNodes {nl}"));
+        // Slow PT (webtunnel) gets the long circuit timeout.
+        assert!(torrc.contains("CircuitBuildTimeout 120"));
+    }
+
+    #[test]
     fn bootstrap_parsing() {
         assert_eq!(
             parse_bootstrap_percent("Bootstrapped 100% (done): Done"),
@@ -624,6 +868,7 @@ mod tests {
             parse_bootstrap_percent("[notice] Bootstrapped 45% (loading_descriptors)"),
             Some(45)
         );
+        assert_eq!(parse_bootstrap_percent("Bootstrapped 150%"), Some(100));
         assert_eq!(parse_bootstrap_percent("Bootstrapped x%"), None);
         assert_eq!(parse_bootstrap_percent("nothing"), None);
     }

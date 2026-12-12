@@ -27,7 +27,10 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{CoreConfig, IpVersion, Protocol, ScanMode, WarpScannerMode};
+use crate::config::{
+    CoreConfig, IpVersion, MasqueTransport, ObfuscationProfile, Protocol, ScanMode,
+    WarpScannerMode,
+};
 
 /// Ptech IPv4 pool (engine `PTECH_CIDRS_V4`): 7 × /24.
 pub const PTECH_CIDRS_V4: [&str; 7] = [
@@ -272,11 +275,13 @@ pub fn parse_scan_ports(text: &str) -> Result<Vec<u16>, String> {
     normalize_scan_ports(&ports)
 }
 
-/// Validate a manually pinned endpoint: bare IP, `host:port`,
-/// `ipv4:port`, or `[ipv6]:port`. Hostnames are allowed (the engine
-/// resolves them); whitespace and out-of-range ports are not, since
-/// either would make the engine silently fall back to scanning and
-/// the user would believe their pin was honoured.
+/// Validate a manually pinned endpoint. The engine parses pins as
+/// `SocketAddr` (`parse_endpoint` / `p.parse::<SocketAddr>()` in
+/// `third_party/aether/src/lib.rs`): a bare IP is refused ("the port
+/// is required") and a hostname dies as "bad peer address", in both
+/// cases only after the sidecar starts. Reject both here, at config
+/// validation time, with the `IP:port` shape the UI placeholder
+/// promises. Returns the canonical `SocketAddr` rendering.
 pub fn validate_manual_endpoint(raw: &str) -> Result<String, String> {
     let value = raw.trim();
     if value.is_empty() {
@@ -285,39 +290,51 @@ pub fn validate_manual_endpoint(raw: &str) -> Result<String, String> {
     if value.chars().any(char::is_whitespace) {
         return Err(format!("manual endpoint {value:?} contains whitespace"));
     }
-    if value.parse::<IpAddr>().is_ok() {
-        return Ok(value.to_string());
+    match value.parse::<std::net::SocketAddr>() {
+        Ok(addr) if addr.port() != 0 => Ok(addr.to_string()),
+        Ok(_) => Err(format!("manual endpoint {value:?} port must not be 0")),
+        Err(_) => Err(format!(
+            "manual endpoint {value:?} must be IP:port or [IPv6]:port \
+             (the engine does not resolve hostnames or default the port)"
+        )),
     }
-    let (host, port_text) = if let Some(rest) = value.strip_prefix('[') {
-        let (host, rest) = rest
-            .split_once(']')
-            .ok_or_else(|| format!("manual endpoint {value:?} has an unclosed '['"))?;
-        let port = rest
-            .strip_prefix(':')
-            .ok_or_else(|| format!("manual endpoint {value:?} needs :port after ']'"))?;
-        (host, port)
-    } else {
-        match value.rsplit_once(':') {
-            Some((host, port)) if !host.is_empty() => (host, port),
-            _ => {
-                return Err(format!(
-                    "manual endpoint {value:?} must be an IP or host:port"
-                ))
-            }
+}
+
+/// Validate the manual outer/inner pin pair for a nested method
+/// (WoW / MiM). The engine rejects two hops on the same edge IP
+/// (`WiwEndpoints::checked`: "the two hops need separate edges"),
+/// again only after spawn; catch it here. `Ok(())` when either pin
+/// is unset (the unset hop is scanned / chosen by the engine —
+/// blank inner does *not* mean "same as outer").
+pub fn validate_nested_endpoints(
+    outer: Option<&str>,
+    inner: Option<&str>,
+) -> Result<(), String> {
+    let parse = |label: &str, value: Option<&str>| -> Result<Option<std::net::SocketAddr>, String> {
+        match value.map(str::trim).filter(|v| !v.is_empty()) {
+            None => Ok(None),
+            Some(v) => validate_manual_endpoint(v)
+                .map_err(|e| format!("{label}: {e}"))
+                .and_then(|canonical| {
+                    canonical
+                        .parse::<std::net::SocketAddr>()
+                        .map(Some)
+                        .map_err(|_| format!("{label}: {v:?} is not IP:port"))
+                }),
         }
     };
-    if host.is_empty() {
-        return Err(format!("manual endpoint {value:?} has an empty host"));
+    let outer = parse("manual_endpoint", outer)?;
+    let inner = parse("manual_inner_endpoint", inner)?;
+    if let (Some(outer), Some(inner)) = (outer, inner) {
+        if outer.ip() == inner.ip() {
+            return Err(format!(
+                "manual outer and inner endpoints both point at {}; \
+                 the two hops need separate edges",
+                outer.ip()
+            ));
+        }
     }
-    let port: u32 = port_text
-        .parse()
-        .map_err(|_| format!("manual endpoint {value:?} has a non-numeric port"))?;
-    if port == 0 || port > 65535 {
-        return Err(format!(
-            "manual endpoint {value:?} port {port} is outside 1..=65535"
-        ));
-    }
-    Ok(value.to_string())
+    Ok(())
 }
 
 /// The scanner decision for one connect, resolved from the config.
@@ -343,6 +360,11 @@ pub struct ScanPlan {
     /// A manual endpoint is pinned: the engine skips scanning (and
     /// the gateway cache) entirely.
     pub manual_endpoint_pinned: bool,
+    /// A manual inner endpoint is pinned (WoW/MiM second hop).
+    pub manual_inner_endpoint_pinned: bool,
+    /// Supervisor readiness bound for this connect, seconds
+    /// ([`readiness_budget_secs`]).
+    pub readiness_budget_secs: u64,
 }
 
 impl ScanPlan {
@@ -362,9 +384,10 @@ impl ScanPlan {
             "engine CIDRs"
         };
         format!(
-            "scanner: {pool}, ip={}, gateway_cache={}",
+            "scanner: {pool}, ip={}, gateway_cache={}, readiness_budget={}s",
             self.ip_version.wire_name(),
-            if self.use_gateway_cache { "on" } else { "off (fresh)" }
+            if self.use_gateway_cache { "on" } else { "off (fresh)" },
+            self.readiness_budget_secs
         )
     }
 }
@@ -399,7 +422,280 @@ pub fn plan_scan(config: &CoreConfig) -> Result<ScanPlan, String> {
             .as_deref()
             .map(str::trim)
             .is_some_and(|v| !v.is_empty()),
+        manual_inner_endpoint_pinned: config
+            .manual_inner_endpoint
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty()),
+        readiness_budget_secs: readiness_budget_secs(config),
     })
+}
+
+/// Engine overall scan deadline (seconds) for one endpoint hunt,
+/// mirrored from the vendored strategies so the supervisor does not
+/// declare failure mid-scan: MASQUE `prober::ScanMode::strategy`,
+/// WireGuard/WoW `wg_prober::WgScanMode::strategy`. Thorough
+/// (250/300 s) and Ironclad (180 s) already exceed a flat 180 s
+/// readiness deadline before tunnel setup even starts.
+pub fn scan_deadline_secs(protocol: Protocol, mode: ScanMode) -> u64 {
+    match (protocol, mode) {
+        (Protocol::Masque, ScanMode::Turbo) => 45,
+        (Protocol::Masque, ScanMode::Balanced) => 120,
+        (Protocol::Masque, ScanMode::Thorough) => 300,
+        (Protocol::Masque, ScanMode::Verified) => 60,
+        (Protocol::Masque, ScanMode::Ironclad) => 180,
+        (_, ScanMode::Turbo) => 30,
+        (_, ScanMode::Balanced) => 80,
+        (_, ScanMode::Thorough) => 250,
+        (_, ScanMode::Verified) => 60,
+        (_, ScanMode::Ironclad) => 180,
+    }
+}
+
+/// Obfuscation profiles the engine tries, in order, for plain
+/// WireGuard (`wg_profile_candidates`): the configured profile,
+/// then balanced/aggressive/light/off, deduplicated. Each is a
+/// full endpoint hunt, so this order also sizes the readiness
+/// budget. (The `retry_obfuscation_profiles` UI toggle has no
+/// `CoreConfig` field yet; until it does, the engine default —
+/// retry on — is what runs, and this order is the truth.)
+pub fn profile_retry_order(primary: ObfuscationProfile) -> Vec<ObfuscationProfile> {
+    let mut order = vec![primary];
+    for fallback in [
+        ObfuscationProfile::Balanced,
+        ObfuscationProfile::Aggressive,
+        ObfuscationProfile::Light,
+        ObfuscationProfile::Off,
+    ] {
+        if !order.contains(&fallback) {
+            order.push(fallback);
+        }
+    }
+    order
+}
+
+/// Supervisor readiness bound (seconds) for one WARP-family
+/// connect: how long the sidecar may stay unproven before the
+/// session is honestly `Failed`. Sized from the engine's own
+/// behaviour, capped so a hopeless network still fails in bounded
+/// time (the engine itself rescans forever):
+///
+/// - plain WG: one hunt per obfuscation profile in
+///   [`profile_retry_order`] (scan component capped at 480 s);
+/// - plain MASQUE over H3: the hunt, plus the engine's H3→H2
+///   fallback hunt of the same candidates; H2: one hunt;
+/// - WoW: one hunt for both hops (primary profile only, no
+///   profile retry in `run_gool`), plus inner-tunnel setup;
+/// - MiM: one outer hunt (no H3 fallback in `run_mim`), plus
+///   inner-hop setup;
+/// - gateway cache (plain WG/MASQUE only): verifying the saved
+///   ring precedes any scan;
+/// - manual pins skip the scan they pin; a forced WG peer is
+///   still verified once per profile (10 s each upstream).
+pub fn readiness_budget_secs(config: &CoreConfig) -> u64 {
+    const SETUP_SECS: u64 = 45;
+    const CACHE_VERIFY_SECS: u64 = 30;
+    const INNER_SETUP_SECS: u64 = 60;
+    const MAX_BUDGET_SECS: u64 = 660;
+    if !config.protocol.is_warp_family() {
+        return 180;
+    }
+    let pinned = |value: &Option<String>| {
+        value.as_deref().map(str::trim).is_some_and(|v| !v.is_empty())
+    };
+    let outer_pinned = pinned(&config.manual_endpoint);
+    let inner_pinned = pinned(&config.manual_inner_endpoint);
+    let nested = config.protocol == Protocol::Wow
+        || (config.protocol == Protocol::Masque && config.mim);
+    let deadline = scan_deadline_secs(config.protocol, config.scan_mode);
+    let budget = if outer_pinned && (!nested || inner_pinned) {
+        // No scan at all: forced-peer verification + tunnel setup.
+        120
+    } else if outer_pinned {
+        // One hop pinned, the other still scanned/chosen.
+        deadline + SETUP_SECS + INNER_SETUP_SECS
+    } else {
+        let cache = if config.endpoint_discovery == EndpointDiscovery::Cache
+            && !nested
+        {
+            CACHE_VERIFY_SECS
+        } else {
+            0
+        };
+        let scan = match config.protocol {
+            Protocol::WireGuard => {
+                let attempts = profile_retry_order(config.obfuscation_profile).len() as u64;
+                (deadline * attempts).min(480)
+            }
+            Protocol::Masque if config.mim => deadline + INNER_SETUP_SECS,
+            Protocol::Masque => {
+                if config.masque_transport == MasqueTransport::Http3 {
+                    deadline * 2
+                } else {
+                    deadline
+                }
+            }
+            // WoW: single hunt, both hops.
+            _ => deadline + INNER_SETUP_SECS,
+        };
+        scan + cache + SETUP_SECS
+    };
+    budget.clamp(90, MAX_BUDGET_SECS)
+}
+
+/// TLS fingerprint env for a `tls_curve_preset` name, as
+/// `(AETHER_TLS_GROUPS, AETHER_TLS_CIPHERS)`. The preset *names*
+/// ("chrome"/"compatibility") are not valid BoringSSL group or
+/// cipher lists — passing them through verbatim makes the engine's
+/// `check_tls_options` refuse to start. Chrome mirrors the
+/// engine's own `CHROME_GROUPS`/`CHROME_CIPHERS`; compatibility is
+/// the UI's "P-256 and X25519 only". An explicit group list
+/// (`X25519:P-256`) is honoured as groups with Chrome ciphers;
+/// anything else returns `None` (leave the engine default rather
+/// than crash the sidecar on a restored-backup value).
+pub fn tls_preset_env(preset: &str) -> Option<(String, String)> {
+    const CHROME_GROUPS: &str = "P-256:X25519:P-384";
+    const CHROME_CIPHERS: &str = "ALL:!aPSK:!ECDSA+SHA1:!3DES";
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "" | "chrome" => Some((CHROME_GROUPS.to_string(), CHROME_CIPHERS.to_string())),
+        "compatibility" | "compat" => {
+            Some(("P-256:X25519".to_string(), CHROME_CIPHERS.to_string()))
+        }
+        other if other.contains(':')
+            && other
+                .split(':')
+                .all(|g| matches!(g, "x25519" | "p-256" | "p-384" | "p-521" | "x448")) =>
+        {
+            // Preserve the user's ordering/casing style canonically.
+            let groups = other
+                .split(':')
+                .map(|g| match g {
+                    "x25519" => "X25519",
+                    "x448" => "X448",
+                    "p-256" => "P-256",
+                    "p-384" => "P-384",
+                    _ => "P-521",
+                })
+                .collect::<Vec<_>>()
+                .join(":");
+            Some((groups, CHROME_CIPHERS.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Mixed-case rendering of the default MASQUE SNI
+/// (`www.cloudflare.com`, engine `DEFAULT_MASQUE_SNI`) for the
+/// `mixed_case_sni` toggle: SNI is case-insensitive, the engine's
+/// domain check accepts it, and only the TLS name changes (the
+/// CONNECT authority stays put). Deterministic so logs/tests are
+/// stable; applied via `AETHER_MASQUE_SNI`.
+pub fn mixed_case_sni() -> &'static str {
+    "WwW.ClOuDfLaRe.CoM"
+}
+
+/// Engine MTU floor: `AETHER_WG_MTU` / `AETHER_MASQUE_MTU` values
+/// outside 576..=1500 are silently ignored upstream, so a user MTU
+/// of e.g. 400 would quietly run at the engine default instead.
+/// Clamp into the honoured range.
+pub fn engine_mtu(user_mtu: u16) -> u16 {
+    user_mtu.clamp(576, 1500)
+}
+
+/// WoW outer-leg MTU. The inner WG leg is fixed at 1200 upstream
+/// (`INNER_MTU`) and its packets ride inside the outer leg, so an
+/// outer MTU below the engine's 1280 tunnel default squeezes the
+/// inner hop; never go below it for WoW.
+pub fn wow_outer_mtu(user_mtu: u16) -> u16 {
+    engine_mtu(user_mtu).max(1280)
+}
+
+/// Effective inner-hop MTU for a nested method given the outer
+/// MTU: capped at the engine's 1200 inner default, and at least
+/// ~80 bytes under the outer MTU for the inner WG/UDP/IP headers.
+pub fn nested_inner_mtu(outer_mtu: u16) -> u16 {
+    outer_mtu.saturating_sub(80).clamp(576, 1200)
+}
+
+/// A parsed custom V2Ray-style exit config (the Warp Setting
+/// "Exit-Node" field). Parsing/validation only: there is no
+/// `CoreConfig` field carrying this to the service yet, so nothing
+/// dials it — this is the checked shape that wiring will consume,
+/// and it rejects what the UI regex alone would wave through
+/// (empty host, port 0/out of range, whitespace).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomExit {
+    /// Lowercase scheme: vless/vmess/trojan/ss/socks5/hysteria2.
+    pub scheme: String,
+    /// Server host when the URI carries one in the clear
+    /// (`vmess://` payloads are base64 JSON, so `None` there).
+    pub host: Option<String>,
+    pub port: Option<u16>,
+}
+
+pub fn parse_custom_exit(raw: &str) -> Result<CustomExit, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err("custom exit config must not be empty".to_string());
+    }
+    if value.chars().any(char::is_whitespace) {
+        return Err("custom exit config contains whitespace".to_string());
+    }
+    let (scheme_raw, rest) = value
+        .split_once("://")
+        .ok_or_else(|| "custom exit config must be a scheme:// URI".to_string())?;
+    let scheme = match scheme_raw.to_ascii_lowercase().as_str() {
+        "vless" => "vless",
+        "vmess" => "vmess",
+        "trojan" => "trojan",
+        "ss" => "ss",
+        "socks" | "socks5" => "socks5",
+        "hysteria2" | "hy2" => "hysteria2",
+        other => return Err(format!("unsupported custom exit scheme {other:?}")),
+    }
+    .to_string();
+    if rest.is_empty() {
+        return Err("custom exit config has no server part".to_string());
+    }
+    if scheme == "vmess" {
+        // Opaque base64 JSON payload; host/port are inside it.
+        return Ok(CustomExit { scheme, host: None, port: None });
+    }
+    // authority = [user@]host[:port], up to / ? or #.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    if hostport.is_empty() {
+        return Err("custom exit config has an empty host".to_string());
+    }
+    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| "custom exit config has an unclosed '['".to_string())?;
+        let port = match tail.strip_prefix(':') {
+            Some(text) => Some(parse_exit_port(text)?),
+            None if tail.is_empty() => None,
+            None => return Err("custom exit config has trailing junk after ']'".to_string()),
+        };
+        (host.to_string(), port)
+    } else if let Some((host, text)) = hostport.rsplit_once(':') {
+        (host.to_string(), Some(parse_exit_port(text)?))
+    } else {
+        (hostport.to_string(), None)
+    };
+    if host.is_empty() {
+        return Err("custom exit config has an empty host".to_string());
+    }
+    Ok(CustomExit { scheme, host: Some(host), port })
+}
+
+fn parse_exit_port(text: &str) -> Result<u16, String> {
+    let port: u32 = text
+        .parse()
+        .map_err(|_| format!("custom exit port {text:?} is not a number"))?;
+    if port == 0 || port > 65535 {
+        return Err(format!("custom exit port {port} is outside 1..=65535"));
+    }
+    Ok(port as u16)
 }
 
 /// Gateway-cache file name the engine derives beside an identity
@@ -482,9 +778,12 @@ mod tests {
     #[test]
     fn manual_endpoint_validation() {
         assert!(validate_manual_endpoint("162.159.192.1:2408").is_ok());
-        assert!(validate_manual_endpoint("162.159.192.1").is_ok());
         assert!(validate_manual_endpoint("[2606:4700::1]:443").is_ok());
-        assert!(validate_manual_endpoint("edge.example.com:443").is_ok());
+        // The engine parses pins as SocketAddr: bare IPs and
+        // hostnames die after spawn, so they die here instead.
+        assert!(validate_manual_endpoint("162.159.192.1").is_err());
+        assert!(validate_manual_endpoint("edge.example.com:443").is_err());
+        assert!(validate_manual_endpoint("162.159.192.1:0").is_err());
         assert!(validate_manual_endpoint("host:0").is_err());
         assert!(validate_manual_endpoint("host:99999").is_err());
         assert!(validate_manual_endpoint("ho st:443").is_err());
@@ -532,5 +831,112 @@ mod tests {
         assert!(is_gateway_cache_file("aether-team-x-lastconn.toml"));
         assert!(!is_gateway_cache_file("aether.toml"));
         assert!(!is_gateway_cache_file("aether-masque.toml"));
+    }
+
+    #[test]
+    fn nested_pins_reject_same_edge() {
+        assert!(validate_nested_endpoints(
+            Some("162.159.192.1:2408"),
+            Some("188.114.96.1:2408")
+        )
+        .is_ok());
+        assert!(validate_nested_endpoints(
+            Some("162.159.192.1:2408"),
+            Some("162.159.192.1:443")
+        )
+        .is_err());
+        assert!(validate_nested_endpoints(None, Some("188.114.96.1:2408")).is_ok());
+        assert!(validate_nested_endpoints(Some("host:2408"), None).is_err());
+    }
+
+    #[test]
+    fn readiness_budgets_cover_engine_scans() {
+        // Balanced WG (default): 4 profile hunts x 80s, capped
+        // scan 320 + cache verify 30 + setup 45. The old flat
+        // 180s killed this mid-retry.
+        assert_eq!(readiness_budget_secs(&cfg(Protocol::WireGuard)), 395);
+        // Thorough MASQUE H2: single 300s hunt + cache + setup.
+        let mut c = cfg(Protocol::Masque);
+        c.scan_mode = ScanMode::Thorough;
+        assert_eq!(readiness_budget_secs(&c), 375);
+        // H3 adds the fallback hunt; capped at 660.
+        c.masque_transport = MasqueTransport::Http3;
+        assert_eq!(readiness_budget_secs(&c), 660);
+        // Ironclad WG: scan capped at 480.
+        let mut c = cfg(Protocol::WireGuard);
+        c.scan_mode = ScanMode::Ironclad;
+        assert_eq!(readiness_budget_secs(&c), 555);
+        // Manual pin: no scan, short bound.
+        let mut c = cfg(Protocol::WireGuard);
+        c.manual_endpoint = Some("162.159.192.1:2408".to_string());
+        assert_eq!(readiness_budget_secs(&c), 120);
+        // WoW balanced: one 80s hunt + inner setup + setup, no
+        // gateway-cache allowance (nested methods do not reuse it).
+        assert_eq!(readiness_budget_secs(&cfg(Protocol::Wow)), 185);
+        // Fresh discovery drops the cache allowance.
+        let mut c = cfg(Protocol::Masque);
+        c.endpoint_discovery = EndpointDiscovery::Fresh;
+        assert_eq!(readiness_budget_secs(&c), 165);
+        // Plan carries the same budget.
+        assert_eq!(
+            plan_scan(&cfg(Protocol::WireGuard)).unwrap().readiness_budget_secs,
+            395
+        );
+    }
+
+    #[test]
+    fn profile_retry_order_matches_engine() {
+        assert_eq!(
+            profile_retry_order(ObfuscationProfile::Balanced),
+            vec![
+                ObfuscationProfile::Balanced,
+                ObfuscationProfile::Aggressive,
+                ObfuscationProfile::Light,
+                ObfuscationProfile::Off,
+            ]
+        );
+        // Firewall/GFW are not in the fallback list: 5 attempts.
+        assert_eq!(profile_retry_order(ObfuscationProfile::Gfw).len(), 5);
+        assert_eq!(profile_retry_order(ObfuscationProfile::Off).len(), 4);
+    }
+
+    #[test]
+    fn tls_presets_map_to_engine_lists() {
+        let (groups, ciphers) = tls_preset_env("chrome").unwrap();
+        assert_eq!(groups, "P-256:X25519:P-384");
+        assert!(ciphers.starts_with("ALL:"));
+        assert_eq!(tls_preset_env("compatibility").unwrap().0, "P-256:X25519");
+        assert_eq!(tls_preset_env("x25519:p-256").unwrap().0, "X25519:P-256");
+        // Bare unknown words must never reach BoringSSL.
+        assert!(tls_preset_env("firefox").is_none());
+        assert!(mixed_case_sni().eq_ignore_ascii_case("www.cloudflare.com"));
+    }
+
+    #[test]
+    fn nested_mtu_rules() {
+        assert_eq!(engine_mtu(400), 576);
+        assert_eq!(engine_mtu(1440), 1440);
+        assert_eq!(wow_outer_mtu(900), 1280);
+        assert_eq!(wow_outer_mtu(1400), 1400);
+        assert_eq!(nested_inner_mtu(1280), 1200);
+        assert_eq!(nested_inner_mtu(1500), 1200);
+        assert_eq!(nested_inner_mtu(1000), 920);
+    }
+
+    #[test]
+    fn custom_exit_parsing() {
+        let exit = parse_custom_exit("vless://uuid@exit.example.com:443?security=tls#node")
+            .unwrap();
+        assert_eq!(exit.scheme, "vless");
+        assert_eq!(exit.host.as_deref(), Some("exit.example.com"));
+        assert_eq!(exit.port, Some(443));
+        let exit = parse_custom_exit("socks5://127.0.0.1:1080").unwrap();
+        assert_eq!(exit.port, Some(1080));
+        assert_eq!(parse_custom_exit("vmess://eyJ2IjoiMiJ9").unwrap().host, None);
+        assert!(parse_custom_exit("vless://@ :443").is_err());
+        assert!(parse_custom_exit("trojan://host:0").is_err());
+        assert!(parse_custom_exit("trojan://host:99999").is_err());
+        assert!(parse_custom_exit("http://host:80").is_err());
+        assert!(parse_custom_exit("").is_err());
     }
 }
