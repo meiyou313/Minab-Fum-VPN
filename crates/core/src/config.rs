@@ -355,6 +355,56 @@ impl ChainOuterMode {
     }
 }
 
+
+/// Per-executable split tunneling mode (Android split-tunneling
+/// screen: ALL / INCLUDE / EXCLUDE package sets; Windows maps
+/// packages to executable paths). Enforcement is WFP app-id
+/// filters in the service; see docs/connect-orchestration.md for
+/// the honest limits (no callout driver, so this is not true
+/// per-app routing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitTunnelMode {
+    #[default]
+    All,
+    Include,
+    Exclude,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SplitTunnelSettings {
+    pub mode: SplitTunnelMode,
+    /// Absolute executable paths (e.g. `C:\\Apps\\foo.exe`).
+    pub apps: Vec<String>,
+}
+
+impl SplitTunnelSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        for app in &self.apps {
+            let app = app.trim();
+            if app.is_empty() {
+                return Err("split-tunnel app path must not be empty".to_string());
+            }
+            // WFP app-id derivation needs the real file path; a
+            // relative path would silently match nothing.
+            let absolute = app.len() >= 3
+                && app.as_bytes()[1] == b':'
+                && (app.as_bytes()[2] == b'\\' || app.as_bytes()[2] == b'/');
+            if !absolute {
+                return Err(format!(
+                    "split-tunnel app path must be absolute (drive-letter path): {app}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Full connection configuration sent from the UI to the service in an
 /// IPC `Connect` request. Every field has an Android-matching default
 /// so a minimal `{}`-ish config from an older UI still deserialises.
@@ -418,6 +468,16 @@ pub struct CoreConfig {
     /// whether it is actually enforced; this flag alone never means
     /// traffic is blocked.
     pub kill_switch: bool,
+    /// Permit LAN destinations outside the tunnel (Android local
+    /// network access toggle; off by default).
+    pub allow_lan: bool,
+    /// Reconnect automatically after a drop / network change
+    /// (Android `auto_reconnect`, default on; backoff
+    /// 5/15/30/60/120 s repeating).
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    /// Per-executable split tunneling (VPN mode only).
+    pub split_tunnel: SplitTunnelSettings,
     /// DNS resolvers to use inside the tunnel (plain IPs or
     /// `tls://`/`https://` encrypted-DNS entries, as on Android).
     /// Empty = engine/app defaults.
@@ -461,6 +521,9 @@ impl Default for CoreConfig {
             socks_port: DEFAULT_PROXY_PORT,
             lan_sharing: false,
             kill_switch: false,
+            allow_lan: false,
+            auto_reconnect: true,
+            split_tunnel: SplitTunnelSettings::default(),
             dns_resolvers: Vec::new(),
             log_level: "info".to_string(),
             perf_profile: "auto".to_string(),
@@ -533,6 +596,7 @@ impl CoreConfig {
                 return Err("DNS resolver entries must not be empty".to_string());
             }
         }
+        self.split_tunnel.validate()?;
         self.dns_tunnel.validate()?;
         self.lantern.validate()?;
         if self.protocol == Protocol::Tor {
@@ -749,5 +813,20 @@ mod tests {
             );
         }
         assert_eq!(Protocol::from_wire_name("nonsense"), None);
+    }
+
+    #[test]
+    fn split_tunnel_validation_and_defaults() {
+        let cfg: CoreConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.auto_reconnect, "Android default is on");
+        assert_eq!(cfg.split_tunnel.mode, SplitTunnelMode::All);
+        let mut cfg = CoreConfig::default();
+        cfg.split_tunnel = SplitTunnelSettings {
+            mode: SplitTunnelMode::Include,
+            apps: vec!["relative\\foo.exe".to_string()],
+        };
+        assert!(cfg.validate().is_err());
+        cfg.split_tunnel.apps = vec!["C:\\Apps\\foo.exe".to_string()];
+        assert!(cfg.validate().is_ok());
     }
 }

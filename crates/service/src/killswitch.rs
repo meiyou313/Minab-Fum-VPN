@@ -114,60 +114,101 @@ fn is_v6(layer: WfpLayer) -> bool {
 ///   (adapter not up yet) omits the TUN permit — callers must not
 ///   install a kill switch without it while claiming the tunnel
 ///   works; the state machine sequences adapter-first.
+#[allow(dead_code)] // kept as the simple entry point; state uses generate_wfp_filters
 pub fn generate_filters(
     config: &KillSwitchConfig,
     service_exe: &str,
     tun_luid: Option<u64>,
 ) -> Vec<FilterSpec> {
-    if !config.enabled {
-        return Vec::new();
-    }
-    let mut filters = Vec::new();
+    generate_wfp_filters(
+        &WfpPolicy {
+            kill_switch: config.enabled,
+            allow_lan: config.allow_lan,
+            block_all: true,
+        },
+        service_exe,
+        tun_luid,
+        &[],
+    )
+}
 
-    for layer in CONNECT_LAYERS {
-        filters.push(FilterSpec {
-            name: "MinabFum killswitch: permit service".to_string(),
-            layer,
-            action: FilterAction::Permit,
-            condition: FilterCondition::AppPath(service_exe.to_string()),
-            weight: WEIGHT_SERVICE_PERMIT,
-        });
-        filters.push(FilterSpec {
-            name: "MinabFum killswitch: permit loopback".to_string(),
-            layer,
-            action: FilterAction::Permit,
-            condition: FilterCondition::RemoteLoopback,
-            weight: WEIGHT_LOOPBACK_PERMIT,
-        });
-        if config.allow_lan {
-            let nets: [(IpAddr, u8); 4] = if is_v6(layer) {
-                [
-                    ("fc00::".parse().unwrap(), 7),
-                    ("fe80::".parse().unwrap(), 10),
-                    ("ff02::".parse().unwrap(), 10),
-                    ("::1".parse().unwrap(), 128),
-                ]
-            } else {
-                [
-                    ("10.0.0.0".parse().unwrap(), 8),
-                    ("172.16.0.0".parse().unwrap(), 12),
-                    ("192.168.0.0".parse().unwrap(), 16),
-                    ("169.254.0.0".parse().unwrap(), 16),
-                ]
-            };
-            for (addr, prefix) in nets {
-                filters.push(FilterSpec {
-                    name: "MinabFum killswitch: permit LAN".to_string(),
-                    layer,
-                    action: FilterAction::Permit,
-                    condition: FilterCondition::RemoteNet { addr, prefix },
-                    weight: WEIGHT_LAN_PERMIT,
-                });
+/// Combined WFP policy for one session: kill switch and/or
+/// split-tunnel app rules in a single dynamic session, so the
+/// weights interleave correctly and teardown is one close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WfpPolicy {
+    pub kill_switch: bool,
+    pub allow_lan: bool,
+    /// Install the block-all pair. Suppressed in split-tunnel
+    /// include mode, where non-listed apps must go direct (the
+    /// included apps are still blocked off-TUN by their app
+    /// filters); the caller logs that the kill switch is then
+    /// partial, never claiming full block-all protection.
+    pub block_all: bool,
+}
+
+/// Generate the complete filter set for one session. Pure.
+///
+/// Split specs come from `split_tunnel::app_filter_specs`
+/// (weights between LAN and loopback permits). Whenever split
+/// specs are present the TUN permit is included even without
+/// the kill switch: an include-mode app block matches on every
+/// interface, so without the higher-weight TUN permit it would
+/// block the tunnel itself.
+pub fn generate_wfp_filters(
+    policy: &WfpPolicy,
+    service_exe: &str,
+    tun_luid: Option<u64>,
+    split: &[FilterSpec],
+) -> Vec<FilterSpec> {
+    let mut filters = Vec::new();
+    if policy.kill_switch {
+        for layer in CONNECT_LAYERS {
+            filters.push(FilterSpec {
+                name: "MinabFum killswitch: permit service".to_string(),
+                layer,
+                action: FilterAction::Permit,
+                condition: FilterCondition::AppPath(service_exe.to_string()),
+                weight: WEIGHT_SERVICE_PERMIT,
+            });
+            filters.push(FilterSpec {
+                name: "MinabFum killswitch: permit loopback".to_string(),
+                layer,
+                action: FilterAction::Permit,
+                condition: FilterCondition::RemoteLoopback,
+                weight: WEIGHT_LOOPBACK_PERMIT,
+            });
+            if policy.allow_lan {
+                let nets: [(IpAddr, u8); 4] = if is_v6(layer) {
+                    [
+                        ("fc00::".parse().unwrap(), 7),
+                        ("fe80::".parse().unwrap(), 10),
+                        ("ff02::".parse().unwrap(), 10),
+                        ("::1".parse().unwrap(), 128),
+                    ]
+                } else {
+                    [
+                        ("10.0.0.0".parse().unwrap(), 8),
+                        ("172.16.0.0".parse().unwrap(), 12),
+                        ("192.168.0.0".parse().unwrap(), 16),
+                        ("169.254.0.0".parse().unwrap(), 16),
+                    ]
+                };
+                for (addr, prefix) in nets {
+                    filters.push(FilterSpec {
+                        name: "MinabFum killswitch: permit LAN".to_string(),
+                        layer,
+                        action: FilterAction::Permit,
+                        condition: FilterCondition::RemoteNet { addr, prefix },
+                        weight: WEIGHT_LAN_PERMIT,
+                    });
+                }
             }
         }
     }
 
-    if let Some(luid) = tun_luid {
+    if (policy.kill_switch || !split.is_empty()) && tun_luid.is_some() {
+        let luid = tun_luid.unwrap();
         for layer in ALL_LAYERS {
             filters.push(FilterSpec {
                 name: "MinabFum killswitch: permit TUN interface".to_string(),
@@ -179,14 +220,18 @@ pub fn generate_filters(
         }
     }
 
-    for layer in ALL_LAYERS {
-        filters.push(FilterSpec {
-            name: "MinabFum killswitch: block all".to_string(),
-            layer,
-            action: FilterAction::Block,
-            condition: FilterCondition::Any,
-            weight: WEIGHT_BLOCK_ALL,
-        });
+    filters.extend(split.iter().cloned());
+
+    if policy.kill_switch && policy.block_all {
+        for layer in ALL_LAYERS {
+            filters.push(FilterSpec {
+                name: "MinabFum killswitch: block all".to_string(),
+                layer,
+                action: FilterAction::Block,
+                condition: FilterCondition::Any,
+                weight: WEIGHT_BLOCK_ALL,
+            });
+        }
     }
 
     filters
@@ -212,6 +257,7 @@ pub enum WatchdogAction {
 /// dropped tunnel must stay blocked — `Install`/`Hold`, never
 /// `Remove`. Filters only come down on explicit user action
 /// (toggle off, or disconnect with the toggle off).
+#[allow(dead_code)] // decision table kept + tested; state sequences teardown explicitly
 pub fn watchdog_decide(
     desired: bool,
     enforced: bool,
@@ -719,5 +765,90 @@ mod tests {
         // Toggle off: remove. Already off: hold.
         assert_eq!(watchdog_decide(false, true, false, false), Remove);
         assert_eq!(watchdog_decide(false, false, false, false), Hold);
+    }
+
+    #[test]
+    fn wfp_filters_merge_split_and_suppress_block_all() {
+        use crate::split_tunnel::{app_filter_specs, SplitMode, SplitTunnelConfig};
+        let split = app_filter_specs(
+            &SplitTunnelConfig::new(
+                SplitMode::Include,
+                vec!["C:\\Apps\\foo.exe".to_string()],
+            ),
+            Some(99),
+        );
+        // Include mode + kill switch: no block-all (direct apps
+        // must pass), TUN permit present and outranking the app
+        // block, service permit present.
+        let filters = generate_wfp_filters(
+            &WfpPolicy {
+                kill_switch: true,
+                allow_lan: false,
+                block_all: false,
+            },
+            "C:\\svc.exe",
+            Some(99),
+            &split,
+        );
+        assert!(!filters
+            .iter()
+            .any(|f| f.condition == FilterCondition::Any));
+        let tun_weight = filters
+            .iter()
+            .find(|f| f.condition == FilterCondition::InterfaceLuid(99))
+            .unwrap()
+            .weight;
+        let app_block = filters
+            .iter()
+            .find(|f| matches!(&f.condition, FilterCondition::AppPath(p) if p.contains("foo.exe")))
+            .unwrap();
+        assert_eq!(app_block.action, FilterAction::Block);
+        assert!(tun_weight > app_block.weight);
+        assert!(app_block.weight > WEIGHT_BLOCK_ALL);
+
+        // Split without kill switch: only TUN permit + split
+        // specs, no service/loopback/block-all.
+        let filters = generate_wfp_filters(
+            &WfpPolicy {
+                kill_switch: false,
+                allow_lan: false,
+                block_all: false,
+            },
+            "C:\\svc.exe",
+            Some(99),
+            &split,
+        );
+        assert_eq!(filters.len(), 4 + split.len());
+        assert!(filters
+            .iter()
+            .all(|f| !matches!(&f.condition, FilterCondition::AppPath(p) if p.contains("svc.exe"))));
+
+        // Exclude permit outranks block-all.
+        let split = app_filter_specs(
+            &SplitTunnelConfig::new(
+                SplitMode::Exclude,
+                vec!["C:\\Apps\\foo.exe".to_string()],
+            ),
+            Some(99),
+        );
+        let filters = generate_wfp_filters(
+            &WfpPolicy {
+                kill_switch: true,
+                allow_lan: false,
+                block_all: true,
+            },
+            "C:\\svc.exe",
+            Some(99),
+            &split,
+        );
+        let permit = filters
+            .iter()
+            .find(|f| matches!(&f.condition, FilterCondition::AppPath(p) if p.contains("foo.exe")))
+            .unwrap();
+        assert_eq!(permit.action, FilterAction::Permit);
+        assert!(permit.weight > WEIGHT_BLOCK_ALL);
+        assert!(filters
+            .iter()
+            .any(|f| f.condition == FilterCondition::Any));
     }
 }

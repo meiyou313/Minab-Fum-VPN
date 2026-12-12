@@ -1,51 +1,95 @@
-//! Service state machine: handles IPC requests, owns the log ring and
-//! the reported [`TunnelStatus`].
+//! Service state machine: handles IPC requests, owns the log ring,
+//! the reported [`TunnelStatus`], and (phase 7) the full connect
+//! orchestration.
 //!
 //! Honesty contract: `Connected` is only reported after a transport
-//! proves traffic, and `kill_switch_enforced` is only true while a
-//! WFP session is actually installed (phase 6). Toggling the kill
-//! switch while disconnected records + persists the intent (armed);
-//! filters install when a tunnel is up (or on service-start
-//! recovery), never as a fake claim.
+//! proves traffic *and* (VPN mode) the adapter/routes/DNS/bridge/
+//! WFP sequence completed; `kill_switch_enforced` is only true
+//! while a WFP session with kill-switch filters is installed.
+//! Any stage failure rolls back in reverse order, stops the
+//! transport, and reports `Failed` with the stage that broke.
+//! Sequence + rollback + limits: docs/connect-orchestration.md.
 
 use std::collections::VecDeque;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::net::IpAddr;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minab_fum_core::{
-    transport_for, CoreConfig, StatusEvent, Transport, TransportError, TunnelMode,
+    transport_for, CoreConfig, Protocol, SplitTunnelMode, StatusEvent, Transport,
+    TransportError, TransportState, TunnelMode,
+};
+use minab_fum_ipc::{
+    ErrorCode, IdentityAction, LogEntry, Request, Response, TunnelState, TunnelStatus,
+    PROTOCOL_VERSION,
 };
 
 use crate::chain::ChainTransport;
-use crate::killswitch::{
-    generate_filters, load_intent, save_intent, watchdog_decide, KillSwitchConfig,
-    KillSwitchIntent, KillSwitchSession, WatchdogAction,
-};
 use crate::dns_tunnel_transport::{DnsTunnelPaths, DnsTunnelTransport, LanternTransport};
 use crate::foxy_transport::{FoxyPaths, FoxyTransport};
-use crate::shard_transport::{ShardPaths, ShardTransport};
+use crate::killswitch::{
+    generate_wfp_filters, load_intent, save_intent, FilterSpec, KillSwitchIntent,
+    KillSwitchSession, WfpPolicy,
+};
+use crate::netwatch::{decide, restart_action, NetWatcher, RecoveryAction};
+use crate::orchestration::{
+    bridge_socks_addr, connect_wait_timeout, dns_servers_for, manual_endpoint_ip,
+    wait_for_transport, BridgeHandle, RateTracker, TUN_IPV4,
+};
 use crate::psiphon_transport::{PsiphonPaths, PsiphonTransport};
+use crate::routes::{RoutePlan, RouteTransaction};
+use crate::routes_win::{
+    default_ipv4_route, execute_persisted, interface_index_from_luid, platform_executor,
+    rollback_persisted, set_adapter_address, set_adapter_mtu, DefaultRoute,
+};
+use crate::shard_transport::{ShardPaths, ShardTransport};
+use crate::split_tunnel::{app_filter_specs, SplitMode, SplitTunnelConfig};
 use crate::supervisor::{SidecarPaths, SidecarTransport};
 use crate::tor_transport::{TorPaths, TorTransport};
-use minab_fum_core::Protocol;
-use minab_fum_ipc::{
-    ErrorCode, LogEntry, Request, Response, TunnelState, TunnelStatus, PROTOCOL_VERSION,
-};
+use crate::tun_bridge::{BridgeConfig, BridgeEngine};
+use crate::wintun::{AdapterConfig, WintunAdapter, DEFAULT_ADAPTER_GUID};
 
 /// Log lines retained in memory for `GetLogs`.
 pub const MAX_LOG_ENTRIES: usize = 1000;
 
+/// Everything one established session owns, torn down in reverse
+/// connect order on disconnect / failure / restart.
+struct ActiveSession {
+    mode: TunnelMode,
+    route_tx: Option<RouteTransaction>,
+    bridge: Option<BridgeHandle>,
+    tun_index: Option<u32>,
+    endpoint: Option<IpAddr>,
+    dns_servers: Vec<IpAddr>,
+    physical: Option<DefaultRoute>,
+    split: SplitTunnelConfig,
+    rate: RateTracker,
+    last_sample: Instant,
+    started: Instant,
+    watcher: Option<NetWatcher>,
+}
+
+struct PendingRecovery {
+    action: RecoveryAction,
+    due: Instant,
+    reason: String,
+}
+
 pub struct ServiceState {
     status: TunnelStatus,
-    /// Config of the last connect attempt (kept for diagnostics and
-    /// for the future reconnect path).
-    #[allow(dead_code)]
+    /// Config of the last connect attempt (recovery reconnects
+    /// with exactly this).
     last_config: Option<CoreConfig>,
     transport: Option<Box<dyn Transport>>,
-    /// Installed WFP session, when the kill switch is enforced.
-    kill_switch_session: Option<KillSwitchSession>,
-    /// Wintun adapter LUID once the connect path creates it; the
-    /// kill-switch TUN permit keys on it.
+    /// Installed WFP session (kill switch and/or split rules).
+    wfp_session: Option<KillSwitchSession>,
+    /// Whether the installed session contains kill-switch
+    /// filters (a split-only session is not kill-switch
+    /// enforcement).
+    wfp_has_kill_switch: bool,
     tun_luid: Option<u64>,
+    session: Option<ActiveSession>,
+    pending_recovery: Option<PendingRecovery>,
+    reconnect_attempt: u32,
     logs: VecDeque<LogEntry>,
     next_seq: u64,
 }
@@ -62,8 +106,12 @@ impl ServiceState {
             status: TunnelStatus::default(),
             last_config: None,
             transport: None,
-            kill_switch_session: None,
+            wfp_session: None,
+            wfp_has_kill_switch: false,
             tun_luid: None,
+            session: None,
+            pending_recovery: None,
+            reconnect_attempt: 0,
             logs: VecDeque::new(),
             next_seq: 1,
         };
@@ -74,7 +122,8 @@ impl ServiceState {
         state.log(
             "info",
             format!(
-                "minab-fum-service {} started (phase 6: named-pipe IPC, Wintun/routes/DNS/WFP executors)",
+                "minab-fum-service {} started (phase 7: connect orchestration, \
+                 bridge counters, network-change recovery, split-tunnel WFP)",
                 env!("CARGO_PKG_VERSION")
             ),
         );
@@ -103,9 +152,6 @@ impl ServiceState {
         self.logs.push_back(entry);
     }
 
-    /// Handle one IPC request and produce its response. Pure with
-    /// respect to the outside world (no sockets, no OS calls), so the
-    /// whole protocol surface is unit-testable.
     pub fn handle(&mut self, request: Request) -> Response {
         match request {
             Request::Ping => Response::Pong {
@@ -113,7 +159,7 @@ impl ServiceState {
                 service_version: env!("CARGO_PKG_VERSION").to_string(),
             },
             Request::GetStatus => {
-                self.refresh_transport_status();
+                self.refresh_transport_status(true);
                 Response::Status {
                     status: self.status.clone(),
                 }
@@ -121,7 +167,10 @@ impl ServiceState {
             Request::Connect { config } => self.connect(config),
             Request::Disconnect => self.disconnect(),
             Request::GetLogs { since } => {
-                self.refresh_transport_status();
+                // No recovery execution on the logs path: it can
+                // block for a reconnect, and log readers must
+                // stay responsive. Status polls drive recovery.
+                self.refresh_transport_status(false);
                 let entries: Vec<LogEntry> = self
                     .logs
                     .iter()
@@ -134,30 +183,37 @@ impl ServiceState {
                 }
             }
             Request::SetKillSwitch { enabled } => self.set_kill_switch(enabled),
+            Request::Identity { action } => {
+                // Mutating identity while a tunnel runs could swap
+                // the account under a live session; refuse honestly.
+                // Status/Export are read-only and always allowed.
+                // Provision may block up to 300 s in the sidecar;
+                // that stalls this request only (documented in
+                // docs/identity-packaging.md).
+                let mutating = matches!(
+                    action,
+                    IdentityAction::Provision { .. }
+                        | IdentityAction::Import { .. }
+                        | IdentityAction::Reset
+                );
+                if mutating && self.transport.is_some() {
+                    self.log(
+                        "warn",
+                        "identity change refused: tunnel session active".to_string(),
+                    );
+                    Response::error(
+                        ErrorCode::Busy,
+                        "disconnect before changing the WARP identity".to_string(),
+                    )
+                } else {
+                    crate::identity::handle_identity_action(action)
+                }
+            }
         }
     }
 
-    fn connect(&mut self, config: CoreConfig) -> Response {
-        if let Err(message) = config.validate() {
-            self.log("warn", format!("connect rejected: {message}"));
-            return Response::error(ErrorCode::InvalidConfig, message);
-        }
-        self.status.protocol = config.effective_wire_protocol().to_string();
-        self.status.kill_switch_desired = config.kill_switch;
-        self.log(
-            "info",
-            format!(
-                "connect requested: protocol={} tunnel_mode={:?} mtu={}",
-                config.effective_wire_protocol(),
-                config.tunnel_mode,
-                config.mtu.get(config.protocol)
-            ),
-        );
-        // WARP-family methods run the vendored core as a supervised
-        // sidecar (docs/core-integration.md); it honestly returns
-        // NotImplemented when aether.exe is absent. Other methods keep
-        // their stubs until their engines land.
-        let mut transport: Box<dyn Transport> = match config.protocol {
+    fn make_transport(config: &CoreConfig) -> Box<dyn Transport> {
+        match config.protocol {
             protocol if protocol.is_warp_family() => Box::new(SidecarTransport::new(
                 protocol,
                 SidecarPaths::resolve(),
@@ -179,87 +235,509 @@ impl ServiceState {
             }
             Protocol::Lantern => Box::new(LanternTransport::new()),
             protocol => transport_for(protocol),
-        };
-        let result = transport.start(&config);
-        self.last_config = Some(config);
-        match result {
-            Ok(()) => {
-                // A real engine started the attempt. State stays
-                // Connecting until poll_status proves traffic; the
-                // stub transport never reaches this branch.
-                self.transport = Some(transport);
-                self.status.state = TunnelState::Connecting;
-                self.status.message = None;
-                if self.status.kill_switch_desired {
-                    save_intent(KillSwitchIntent {
-                        desired: true,
-                        allow_lan: load_intent().allow_lan,
-                    });
-                    // Install now only when the TUN permit can be
-                    // included (adapter known) or in SOCKS mode
-                    // (no TUN to permit). Otherwise filters would
-                    // block the tunnel itself; stay armed-pending
-                    // and say so.
-                    let socks_mode = self
-                        .last_config
-                        .as_ref()
-                        .map(|c| c.tunnel_mode == TunnelMode::Socks)
-                        .unwrap_or(false);
-                    if self.tun_luid.is_some() || socks_mode {
-                        if let Err(message) = self.install_kill_switch() {
-                            self.log("error", message);
-                        }
-                    } else {
-                        self.log(
-                            "warn",
-                            "kill switch armed but not enforced yet:                              Wintun adapter LUID unknown (connect path                              wiring pending); traffic is NOT being blocked"
-                                .to_string(),
-                        );
+        }
+    }
+
+    fn connect(&mut self, config: CoreConfig) -> Response {
+        if let Err(message) = config.validate() {
+            self.log("warn", format!("connect rejected: {message}"));
+            return Response::error(ErrorCode::InvalidConfig, message);
+        }
+        if config.split_tunnel.mode == SplitTunnelMode::Include
+            && config.split_tunnel.apps.is_empty()
+        {
+            // Include-nothing would report Connected while no
+            // app is tunnelled: reject instead of faking it.
+            let message =
+                "split tunneling include mode needs at least one app".to_string();
+            self.log("warn", format!("connect rejected: {message}"));
+            return Response::error(ErrorCode::InvalidConfig, message);
+        }
+        if self.session.is_some() || self.transport.is_some() {
+            self.log(
+                "info",
+                "connect requested while a session exists; tearing it down first"
+                    .to_string(),
+            );
+            self.teardown_session();
+        }
+        self.pending_recovery = None;
+        self.reconnect_attempt = 0;
+        match self.connect_internal(config) {
+            Ok(()) => Response::Status {
+                status: self.status.clone(),
+            },
+            Err((code, message)) => Response::error(code, message),
+        }
+    }
+
+    /// Full sequence: transport start -> bounded wait for
+    /// data-plane proof -> VPN: adapter+session, address/MTU,
+    /// route plan persist+apply (incl. DNS), bridge pump, WFP
+    /// (kill switch + split) with the real TUN LUID -> Connected.
+    /// SOCKS: no TUN/routes; WFP as before. Any failure rolls
+    /// back in reverse and stops the transport.
+    fn connect_internal(
+        &mut self,
+        config: CoreConfig,
+    ) -> Result<(), (ErrorCode, String)> {
+        self.status.protocol = config.effective_wire_protocol().to_string();
+        self.status.kill_switch_desired = config.kill_switch;
+        save_intent(KillSwitchIntent {
+            desired: config.kill_switch,
+            allow_lan: config.allow_lan,
+        });
+        self.log(
+            "info",
+            format!(
+                "connect requested: protocol={} tunnel_mode={:?} mtu={} \
+                 kill_switch={} split={:?}({} apps) auto_reconnect={}",
+                config.effective_wire_protocol(),
+                config.tunnel_mode,
+                config.mtu.get(config.protocol),
+                config.kill_switch,
+                config.split_tunnel.mode,
+                config.split_tunnel.apps.len(),
+                config.auto_reconnect,
+            ),
+        );
+
+        // Preflight VPN mode before starting any engine: fail
+        // honestly and cheaply instead of proving a tunnel we
+        // then cannot capture.
+        if config.tunnel_mode == TunnelMode::Vpn {
+            if let Err(message) = vpn_preflight() {
+                self.status.state = TunnelState::Disconnected;
+                self.status.message = Some(message.clone());
+                self.last_config = Some(config);
+                self.log("error", format!("connect failed: {message}"));
+                return Err((ErrorCode::NotImplemented, message));
+            }
+        }
+
+        let mut notes: Vec<String> = Vec::new();
+        let split = SplitTunnelConfig::from_core(&config.split_tunnel);
+        if config.tunnel_mode == TunnelMode::Socks && split.mode != SplitMode::All {
+            notes.push(
+                "split tunneling is not enforced in SOCKS mode (no TUN/WFP app rules)"
+                    .to_string(),
+            );
+        }
+        if split.mode == SplitMode::Exclude && split.apps.is_empty() {
+            notes.push("split exclude list is empty; all apps use the tunnel".to_string());
+        }
+
+        let mut transport = Self::make_transport(&config);
+        if let Err(error) = transport.start(&config) {
+            let (code, message) = match error {
+                TransportError::NotImplemented(message) => {
+                    self.status.state = TunnelState::Disconnected;
+                    (ErrorCode::NotImplemented, message)
+                }
+                TransportError::InvalidConfig(message) => {
+                    self.status.state = TunnelState::Disconnected;
+                    (ErrorCode::InvalidConfig, message)
+                }
+                TransportError::Failed(message) => {
+                    self.status.state = TunnelState::Failed;
+                    (ErrorCode::Internal, message)
+                }
+            };
+            self.status.message = Some(message.clone());
+            self.last_config = Some(config);
+            self.log("error", format!("connect failed: {message}"));
+            return Err((code, message));
+        }
+        self.status.state = TunnelState::Connecting;
+        self.status.message = None;
+        self.log(
+            "info",
+            "connect: transport started; waiting for data-plane proof".to_string(),
+        );
+
+        // Bounded wait. Log lines from the transport are folded
+        // in afterwards; progress lines go through the closure
+        // into a buffer (the log ring is behind &mut self).
+        let mut progress: Vec<(String, String)> = Vec::new();
+        let wait_result = wait_for_transport(
+            transport.as_mut(),
+            connect_wait_timeout(),
+            Duration::from_millis(500),
+            &mut |level, message| progress.push((level.to_string(), message)),
+        );
+        for (level, message) in progress {
+            self.log(&level, message);
+        }
+        let proven = match wait_result {
+            Ok((status, events)) => {
+                for event in events {
+                    if let StatusEvent::Log { level, message } = event {
+                        self.log(&level, message);
                     }
                 }
-                Response::Status {
-                    status: self.status.clone(),
-                }
+                status
             }
-            Err(TransportError::NotImplemented(message)) => {
-                self.status.state = TunnelState::Disconnected;
-                self.status.message = Some(message.clone());
-                self.log("error", format!("connect failed: {message}"));
-                Response::error(ErrorCode::NotImplemented, message)
-            }
-            Err(TransportError::InvalidConfig(message)) => {
-                self.status.state = TunnelState::Disconnected;
-                Response::error(ErrorCode::InvalidConfig, message)
-            }
-            Err(TransportError::Failed(message)) => {
+            Err(crate::orchestration::WaitError::Failed(message)) => {
+                let _ = transport.stop();
                 self.status.state = TunnelState::Failed;
                 self.status.message = Some(message.clone());
+                self.last_config = Some(config);
                 self.log("error", format!("connect failed: {message}"));
-                Response::error(ErrorCode::Internal, message)
+                return Err((ErrorCode::Internal, message));
+            }
+        };
+        self.log(
+            "info",
+            format!(
+                "connect: transport proved data plane (exit={:?} country={:?} latency={:?}ms)",
+                proven.exit_ip, proven.exit_country, proven.latency_ms
+            ),
+        );
+        self.transport = Some(transport);
+        self.last_config = Some(config.clone());
+
+        let session_result = match config.tunnel_mode {
+            TunnelMode::Vpn => self.build_vpn_session(&config, &split, &mut notes),
+            TunnelMode::Socks => self.build_socks_session(&config, &split, &mut notes),
+        };
+        let session = match session_result {
+            Ok(session) => session,
+            Err(message) => {
+                // build_* already rolled back its own partial
+                // work; stop the transport and report Failed.
+                if let Some(mut transport) = self.transport.take() {
+                    let _ = transport.stop();
+                }
+                self.tun_luid = None;
+                self.status.state = TunnelState::Failed;
+                self.status.message = Some(message.clone());
+                self.status.kill_switch_enforced =
+                    self.wfp_session.is_some() && self.wfp_has_kill_switch;
+                self.log("error", format!("connect failed: {message}"));
+                return Err((ErrorCode::Internal, message));
+            }
+        };
+
+        self.session = Some(session);
+        self.status.state = TunnelState::Connected;
+        self.status.exit_ip = proven.exit_ip;
+        self.status.exit_country = proven.exit_country;
+        self.status.latency_ms = proven.latency_ms;
+        self.status.session_secs = 0;
+        self.status.down_bps = 0;
+        self.status.up_bps = 0;
+        self.status.session_down_bytes = proven.session_down_bytes;
+        self.status.session_up_bytes = proven.session_up_bytes;
+        self.status.kill_switch_enforced =
+            self.wfp_session.is_some() && self.wfp_has_kill_switch;
+        for note in &notes {
+            self.log("warn", note.clone());
+        }
+        self.status.message = if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("; "))
+        };
+        self.log(
+            "info",
+            format!(
+                "connected: protocol={} mode={:?} exit={:?} kill_switch_enforced={}",
+                self.status.protocol,
+                config.tunnel_mode,
+                self.status.exit_ip,
+                self.status.kill_switch_enforced
+            ),
+        );
+        Ok(())
+    }
+
+    /// SOCKS mode: no adapter/routes/bridge. WFP kill switch
+    /// installs as before; failure is reported in notes and
+    /// `kill_switch_enforced` stays false, but the proven
+    /// proxy session itself is real, so connect succeeds.
+    fn build_socks_session(
+        &mut self,
+        config: &CoreConfig,
+        split: &SplitTunnelConfig,
+        notes: &mut Vec<String>,
+    ) -> Result<ActiveSession, String> {
+        if config.kill_switch {
+            match self.install_wfp(&[], true, None) {
+                Ok(count) => self.log(
+                    "info",
+                    format!("kill switch enforced: {count} WFP filters installed"),
+                ),
+                Err(message) => {
+                    notes.push(format!(
+                        "kill switch NOT enforced: {message}; traffic is NOT being blocked"
+                    ));
+                }
+            }
+        } else if self.wfp_session.is_some() {
+            // Stale seal from a previous desired session must
+            // not block a session the user configured without
+            // the kill switch.
+            self.remove_wfp();
+        }
+        let physical = default_ipv4_route().ok().flatten();
+        Ok(ActiveSession {
+            mode: TunnelMode::Socks,
+            route_tx: None,
+            bridge: None,
+            tun_index: None,
+            endpoint: None,
+            dns_servers: Vec::new(),
+            physical,
+            split: split.clone(),
+            rate: RateTracker::new(),
+            last_sample: Instant::now(),
+            started: Instant::now(),
+            watcher: Some(NetWatcher::start(physical)),
+        })
+    }
+
+    /// VPN mode sequence after transport proof. On any error,
+    /// everything built so far is rolled back in reverse
+    /// (WFP seal restore, bridge stop, route rollback, adapter
+    /// close) before returning.
+    fn build_vpn_session(
+        &mut self,
+        config: &CoreConfig,
+        split: &SplitTunnelConfig,
+        notes: &mut Vec<String>,
+    ) -> Result<ActiveSession, String> {
+        let mtu = config.mtu.get(config.protocol);
+        // 1. Adapter + session.
+        let mut adapter = WintunAdapter::new(AdapterConfig {
+            guid: Some(DEFAULT_ADAPTER_GUID.to_string()),
+            mtu,
+            ipv4: Some(TUN_IPV4),
+            ..AdapterConfig::default()
+        });
+        adapter
+            .open()
+            .map_err(|e| format!("Wintun adapter: {e}"))?;
+        let luid = adapter
+            .luid()
+            .ok_or_else(|| "Wintun adapter opened without a LUID".to_string())?;
+        let tun_index = match interface_index_from_luid(luid) {
+            Ok(index) => index,
+            Err(e) => {
+                adapter.close();
+                return Err(format!("TUN interface index: {e}"));
+            }
+        };
+        if let Err(e) = adapter.start_session() {
+            adapter.close();
+            return Err(format!("Wintun session: {e}"));
+        }
+        self.tun_luid = Some(luid);
+        self.log(
+            "info",
+            format!(
+                "connect: Wintun adapter up (luid={luid:#x} index={tun_index} mtu={mtu})"
+            ),
+        );
+
+        // From here on, failures go through rollback_vpn_partial.
+        let mut route_tx: Option<RouteTransaction> = None;
+        let mut bridge: Option<BridgeHandle> = None;
+        let mut adapter_slot: Option<WintunAdapter> = Some(adapter);
+        let result = (|| -> Result<ActiveSession, String> {
+            // 2. Address + MTU.
+            set_adapter_address(luid, IpAddr::V4(TUN_IPV4.0), TUN_IPV4.1, true)
+                .map_err(|e| format!("TUN address: {e}"))?;
+            set_adapter_mtu(luid, false, mtu as u32)
+                .map_err(|e| format!("TUN MTU: {e}"))?;
+
+            // 3. Route plan: persist, then apply (bypass,
+            //    tunnel /1 pair, DNS last).
+            let physical = match default_ipv4_route() {
+                Ok(route) => route,
+                Err(e) => {
+                    notes.push(format!("default-route discovery failed: {e}"));
+                    None
+                }
+            };
+            let endpoint = manual_endpoint_ip(config);
+            let bypass = match (endpoint, physical) {
+                (Some(endpoint), Some(physical)) => {
+                    Some((endpoint, physical.gateway, physical.interface_index))
+                }
+                (Some(_), None) => {
+                    notes.push(
+                        "endpoint bypass route not installed: no physical default route found"
+                            .to_string(),
+                    );
+                    None
+                }
+                (None, _) => {
+                    notes.push(
+                        "endpoint bypass route not pinned: scanned endpoint IP is unknown \
+                         to the service, so core endpoint traffic may be captured by the \
+                         TUN routes (verify on Windows; pin a manual endpoint to pin the bypass)"
+                            .to_string(),
+                    );
+                    None
+                }
+            };
+            let (dns_servers, skipped_dns) = dns_servers_for(config);
+            if skipped_dns > 0 {
+                notes.push(format!(
+                    "{skipped_dns} encrypted-DNS entr{} cannot be set on the TUN interface and {} skipped",
+                    if skipped_dns == 1 { "y" } else { "ies" },
+                    if skipped_dns == 1 { "was" } else { "were" }
+                ));
+            }
+            let plan = RoutePlan::full_tunnel_v4_optional_bypass(
+                tun_index,
+                bypass,
+                dns_servers.clone(),
+                Vec::new(),
+            )
+            .map_err(|e| format!("route plan: {e}"))?;
+            let mut executor = platform_executor();
+            route_tx = Some(
+                execute_persisted(plan, executor.as_mut())
+                    .map_err(|e| format!("route/DNS apply: {e}"))?,
+            );
+            self.log(
+                "info",
+                format!(
+                    "connect: routes + DNS applied (dns={dns_servers:?} bypass={})",
+                    bypass.is_some()
+                ),
+            );
+
+            // 4. Bridge pump thread (owns the adapter).
+            let bridge_config = BridgeConfig {
+                engine: BridgeEngine::RustStack,
+                socks_addr: bridge_socks_addr(config),
+                mtu,
+                tun_ipv4: Some(TUN_IPV4),
+                tun_ipv6: None,
+            };
+            let adapter = adapter_slot.take().unwrap();
+            bridge = Some(
+                BridgeHandle::spawn(adapter, bridge_config)
+                    .map_err(|e| format!("TUN bridge: {e}"))?,
+            );
+            self.log("info", "connect: TUN bridge pump running".to_string());
+
+            // 5. WFP: kill switch (if desired) + split rules,
+            //    with the real TUN LUID. Failure here fails
+            //    the connect: the user asked for protection /
+            //    routing rules we cannot install, and claiming
+            //    Connected without them would be a lie.
+            let split_specs = if split.is_active() {
+                app_filter_specs(split, Some(luid))
+            } else {
+                Vec::new()
+            };
+            if split.mode == SplitMode::Include && split.is_active() {
+                notes.push(
+                    "split include mode: kill-switch block-all suppressed so non-listed \
+                     apps can go direct; listed apps are blocked off-TUN. Device routes \
+                     still capture traffic into the TUN (no per-app routing without a \
+                     callout driver), so direct routing is not guaranteed"
+                        .to_string(),
+                );
+            }
+            if split.mode == SplitMode::Exclude && split.is_active() {
+                notes.push(
+                    "split exclude mode: listed apps are permitted past the kill switch, \
+                     but device routes still deliver their packets to the TUN (no per-app \
+                     routing without a callout driver)"
+                        .to_string(),
+                );
+            }
+            if config.kill_switch || !split_specs.is_empty() {
+                let block_all = split.mode != SplitMode::Include;
+                let count = self
+                    .install_wfp(&split_specs, block_all, Some(luid))
+                    .map_err(|e| format!("WFP filters: {e}"))?;
+                self.log(
+                    "info",
+                    format!(
+                        "connect: WFP installed ({count} filters, kill_switch={} split_apps={})",
+                        config.kill_switch,
+                        split.apps.len()
+                    ),
+                );
+            } else if self.wfp_session.is_some() {
+                self.remove_wfp();
+            }
+
+            Ok(ActiveSession {
+                mode: TunnelMode::Vpn,
+                route_tx: route_tx.take(),
+                bridge: bridge.take(),
+                tun_index: Some(tun_index),
+                endpoint,
+                dns_servers,
+                physical,
+                split: split.clone(),
+                rate: RateTracker::new(),
+                last_sample: Instant::now(),
+                started: Instant::now(),
+                watcher: Some(NetWatcher::start(physical)),
+            })
+        })();
+
+        match result {
+            Ok(session) => Ok(session),
+            Err(message) => {
+                // Reverse-order rollback of partial work.
+                if let Some(bridge) = bridge.take() {
+                    let _ = bridge.stop();
+                }
+                if let Some(mut tx) = route_tx.take() {
+                    let mut executor = platform_executor();
+                    if let Err(e) = rollback_persisted(&mut tx, executor.as_mut()) {
+                        self.log("error", format!("route rollback incomplete: {e}"));
+                    }
+                }
+                if let Some(mut adapter) = adapter_slot.take() {
+                    let _ = set_adapter_address(
+                        luid,
+                        IpAddr::V4(TUN_IPV4.0),
+                        TUN_IPV4.1,
+                        false,
+                    );
+                    adapter.close();
+                }
+                // If the kill switch is desired, restore the
+                // seal (block-all without TUN permit) so a
+                // failed connect does not leave traffic open.
+                if config.kill_switch {
+                    match self.install_wfp(&[], true, None) {
+                        Ok(_) => self.log(
+                            "warn",
+                            "kill switch seal restored after failed connect".to_string(),
+                        ),
+                        Err(e) => self.log(
+                            "error",
+                            format!(
+                                "kill switch seal could NOT be restored: {e}; \
+                                 traffic is NOT being blocked"
+                            ),
+                        ),
+                    }
+                }
+                Err(message)
             }
         }
     }
 
     fn disconnect(&mut self) -> Response {
-        if let Some(mut transport) = self.transport.take() {
-            let _ = transport.stop();
-        }
-        // Watchdog: filters come down only when the user does not
-        // want the kill switch; desired + disconnect stays armed.
-        let action = watchdog_decide(
-            self.status.kill_switch_desired,
-            self.kill_switch_session.is_some(),
-            false,
-            true,
-        );
-        if action == WatchdogAction::Remove {
-            self.remove_kill_switch();
-        }
         let was = self.status.state;
+        self.pending_recovery = None;
+        self.reconnect_attempt = 0;
+        self.teardown_session();
         self.status = TunnelStatus {
             protocol: self.status.protocol.clone(),
             kill_switch_desired: self.status.kill_switch_desired,
-            kill_switch_enforced: self.kill_switch_session.is_some(),
+            kill_switch_enforced: self.wfp_session.is_some() && self.wfp_has_kill_switch,
             ..TunnelStatus::default()
         };
         self.log(
@@ -271,39 +749,123 @@ impl ServiceState {
         }
     }
 
+    /// Reverse-order teardown shared by disconnect, reconnect,
+    /// and recovery restart: WFP seal/remove first (so the
+    /// leak window stays shut when the kill switch is
+    /// desired), then watcher, bridge (closes adapter),
+    /// routes/DNS rollback, transport stop.
+    fn teardown_session(&mut self) {
+        // Seal only when a session/WFP filters actually
+        // existed: an armed-but-never-connected kill switch
+        // must not suddenly block traffic on a bare Disconnect.
+        let had_session = self.session.is_some() || self.wfp_session.is_some();
+        if self.status.kill_switch_desired && had_session {
+            // Replace session filters (split/TUN permit) with
+            // the seal. If that fails, say so loudly.
+            match self.install_wfp(&[], true, None) {
+                Ok(_) => {}
+                Err(e) => self.log(
+                    "error",
+                    format!(
+                        "kill switch seal could NOT be installed on teardown: {e}; \
+                         traffic is NOT being blocked"
+                    ),
+                ),
+            }
+        } else if !self.status.kill_switch_desired {
+            self.remove_wfp();
+        }
+        if let Some(mut session) = self.session.take() {
+            if let Some(watcher) = session.watcher.take() {
+                watcher.stop();
+            }
+            if let Some(bridge) = session.bridge.take() {
+                let counters = bridge.stop();
+                self.log(
+                    "info",
+                    format!(
+                        "bridge stopped: up={}B down={}B tcp_flows={} udp_flows={} failed={}",
+                        counters.bytes_from_os,
+                        counters.bytes_to_os,
+                        counters.tcp_flows_opened,
+                        counters.udp_flows_opened,
+                        counters.flows_failed
+                    ),
+                );
+            }
+            if let Some(mut tx) = session.route_tx.take() {
+                let mut executor = platform_executor();
+                if let Err(e) = rollback_persisted(&mut tx, executor.as_mut()) {
+                    self.log("error", format!("route/DNS rollback incomplete: {e}"));
+                }
+            }
+        }
+        self.tun_luid = None;
+        if let Some(mut transport) = self.transport.take() {
+            let _ = transport.stop();
+        }
+        self.status.kill_switch_enforced =
+            self.wfp_session.is_some() && self.wfp_has_kill_switch;
+    }
+
     fn set_kill_switch(&mut self, enabled: bool) -> Response {
         self.status.kill_switch_desired = enabled;
         save_intent(KillSwitchIntent {
             desired: enabled,
-            allow_lan: load_intent().allow_lan,
+            allow_lan: self
+                .last_config
+                .as_ref()
+                .map(|c| c.allow_lan)
+                .unwrap_or_else(|| load_intent().allow_lan),
         });
         if !enabled {
-            self.remove_kill_switch();
-            self.log("info", "kill switch off; WFP filters removed".to_string());
+            // Keep split-only filters if a split session is up.
+            let split_specs = self.session_split_specs();
+            if split_specs.is_empty() {
+                self.remove_wfp();
+            } else if let Err(message) =
+                self.install_wfp(&split_specs, false, self.tun_luid)
+            {
+                self.log("error", message.clone());
+                return Response::error(ErrorCode::Internal, message);
+            }
+            self.status.kill_switch_enforced = false;
+            self.log("info", "kill switch off; WFP kill-switch filters removed".to_string());
             return Response::Status {
                 status: self.status.clone(),
             };
         }
-        let tunnel_up = matches!(
-            self.status.state,
-            TunnelState::Connecting | TunnelState::Connected | TunnelState::Degraded
-        );
-        if tunnel_up && self.tun_luid.is_some() {
-            match self.install_kill_switch() {
-                Ok(()) => Response::Status {
-                    status: self.status.clone(),
-                },
+        if self.session.is_some() {
+            let split_specs = self.session_split_specs();
+            let block_all = self
+                .session
+                .as_ref()
+                .map(|s| s.split.mode != SplitMode::Include)
+                .unwrap_or(true);
+            match self.install_wfp(&split_specs, block_all, self.tun_luid) {
+                Ok(count) => {
+                    self.log(
+                        "info",
+                        format!("kill switch enforced: {count} WFP filters installed"),
+                    );
+                    Response::Status {
+                        status: self.status.clone(),
+                    }
+                }
                 Err(message) => {
                     self.log("error", message.clone());
                     Response::error(ErrorCode::Internal, message)
                 }
             }
         } else {
-            // Armed: intent persisted, filters install on connect /
-            // service-start recovery. Enforced stays honestly false.
+            // Armed: intent persisted, filters install on
+            // connect / service-start recovery. Enforced stays
+            // honestly false unless a seal is already up.
             self.status.kill_switch_enforced =
-                self.kill_switch_session.is_some();
-            let message = "kill switch armed: intent saved; WFP filters                            install when the tunnel is up (traffic is not                            being blocked yet)"
+                self.wfp_session.is_some() && self.wfp_has_kill_switch;
+            let message = "kill switch armed: intent saved; WFP filters \
+                           install when the tunnel is up (traffic is not \
+                           being blocked yet)"
                 .to_string();
             self.log("info", message.clone());
             self.status.message = Some(message);
@@ -313,61 +875,82 @@ impl ServiceState {
         }
     }
 
-    /// Record the Wintun adapter LUID from the connect path.
-    pub fn set_tun_luid(&mut self, luid: Option<u64>) {
-        self.tun_luid = luid;
+    fn session_split_specs(&self) -> Vec<FilterSpec> {
+        match self.session.as_ref() {
+            Some(session) if session.split.is_active() => {
+                app_filter_specs(&session.split, self.tun_luid)
+            }
+            _ => Vec::new(),
+        }
     }
 
-    fn install_kill_switch(&mut self) -> Result<(), String> {
-        if self.kill_switch_session.is_some() {
-            self.status.kill_switch_enforced = true;
-            return Ok(());
-        }
+    /// Install/replace the WFP session from current desired
+    /// state + split specs. Empty filter set removes the
+    /// session. `kill_switch_enforced` is updated honestly.
+    fn install_wfp(
+        &mut self,
+        split: &[FilterSpec],
+        block_all: bool,
+        tun_luid: Option<u64>,
+    ) -> Result<usize, String> {
         let service_exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "minab-fum-service.exe".to_string());
-        let config = KillSwitchConfig {
-            enabled: true,
-            allow_lan: load_intent().allow_lan,
+        let policy = WfpPolicy {
+            kill_switch: self.status.kill_switch_desired,
+            allow_lan: self
+                .last_config
+                .as_ref()
+                .map(|c| c.allow_lan)
+                .unwrap_or_else(|| load_intent().allow_lan),
+            block_all,
         };
-        let filters = generate_filters(&config, &service_exe, self.tun_luid);
+        let filters = generate_wfp_filters(&policy, &service_exe, tun_luid, split);
+        if filters.is_empty() {
+            self.remove_wfp();
+            return Ok(0);
+        }
+        // Replace: closing the old dynamic session removes its
+        // filters; there is a brief unfiltered instant between
+        // close and install (documented; WFP has no atomic
+        // session swap).
+        self.remove_wfp();
         match KillSwitchSession::install(&filters) {
             Ok(session) => {
                 let count = session.filter_count();
-                self.kill_switch_session = Some(session);
-                self.status.kill_switch_enforced = true;
-                self.log(
-                    "info",
-                    format!("kill switch enforced: {count} WFP filters installed"),
-                );
-                Ok(())
+                self.wfp_session = Some(session);
+                self.wfp_has_kill_switch = policy.kill_switch;
+                self.status.kill_switch_enforced = policy.kill_switch;
+                Ok(count)
             }
             Err(message) => {
+                self.wfp_has_kill_switch = false;
                 self.status.kill_switch_enforced = false;
                 Err(format!(
-                    "kill switch could not be enforced: {message};                      traffic is NOT being blocked"
+                    "kill switch could not be enforced: {message}; \
+                     traffic is NOT being blocked"
                 ))
             }
         }
     }
 
-    fn remove_kill_switch(&mut self) {
-        if let Some(session) = self.kill_switch_session.take() {
+    fn remove_wfp(&mut self) {
+        if let Some(session) = self.wfp_session.take() {
             session.remove();
         }
+        self.wfp_has_kill_switch = false;
         self.status.kill_switch_enforced = false;
     }
 
-    /// Service-start recovery: re-arm persisted kill-switch intent
-    /// before accepting connects (docs/service-design.md). Called
-    /// only in service mode, never from `new()`/console/tests, so
-    /// merely constructing state cannot block a developer machine.
+    /// Service-start recovery: re-arm persisted kill-switch
+    /// intent (seal) before accepting connects. Called only in
+    /// service mode, never from `new()`/console/tests.
     pub fn recover_kill_switch(&mut self) {
         let intent = load_intent();
         self.status.kill_switch_desired = intent.desired;
-        if intent.desired && self.kill_switch_session.is_none() {
-            match self.install_kill_switch() {
-                Ok(()) => self.log(
+        if intent.desired && self.wfp_session.is_none() {
+            match self.install_wfp(&[], true, None) {
+                Ok(_) => self.log(
                     "warn",
                     "kill switch re-armed from persisted intent after restart"
                         .to_string(),
@@ -377,11 +960,11 @@ impl ServiceState {
         }
     }
 
-    /// Fold the transport's polled status into the reported status.
-    /// With stub transports this is a no-op in practice.
-    fn refresh_transport_status(&mut self) {
-        // Drain sidecar log lines / events into the log ring first, so
-        // GetLogs shows engine output without a separate channel.
+    /// Fold transport status, bridge counters, and recovery
+    /// state into the reported status. With
+    /// `execute_recovery`, due recovery actions run here
+    /// (status polls drive recovery; see netwatch docs).
+    fn refresh_transport_status(&mut self, execute_recovery: bool) {
         let events = match self.transport.as_mut() {
             Some(transport) => transport.drain_events(),
             None => Vec::new(),
@@ -391,19 +974,21 @@ impl ServiceState {
                 self.log(&level, message);
             }
         }
+
+        let mut transport_state: Option<TransportState> = None;
         if let Some(transport) = self.transport.as_mut() {
             let polled = transport.poll_status();
-            self.status.state = match polled.state {
-                minab_fum_core::TransportState::Disconnected => TunnelState::Disconnected,
-                minab_fum_core::TransportState::Connecting => TunnelState::Connecting,
-                minab_fum_core::TransportState::Connected => TunnelState::Connected,
-                minab_fum_core::TransportState::Degraded => TunnelState::Degraded,
-                minab_fum_core::TransportState::Failed => TunnelState::Failed,
-            };
+            transport_state = Some(polled.state);
             self.status.exit_ip = polled.exit_ip;
             self.status.exit_country = polled.exit_country;
             self.status.latency_ms = polled.latency_ms;
-            self.status.session_secs = polled.session_secs;
+            if polled.session_secs > 0 {
+                self.status.session_secs = polled.session_secs;
+            }
+            // SOCKS mode (no bridge): transport counters are
+            // the traffic truth. VPN mode overrides below with
+            // bridge counters (summing both would double-count
+            // the same bytes at two layers).
             self.status.down_bps = polled.down_bps;
             self.status.up_bps = polled.up_bps;
             self.status.session_down_bytes = polled.session_down_bytes;
@@ -411,14 +996,387 @@ impl ServiceState {
             if polled.message.is_some() {
                 self.status.message = polled.message;
             }
+            self.status.state = match polled.state {
+                TransportState::Disconnected => TunnelState::Disconnected,
+                TransportState::Connecting => TunnelState::Connecting,
+                TransportState::Connected => TunnelState::Connected,
+                TransportState::Degraded => TunnelState::Degraded,
+                TransportState::Failed => TunnelState::Failed,
+            };
         }
+
+        if self.session.is_some() {
+            self.refresh_session_counters();
+            self.check_bridge_alive();
+            self.check_netwatch();
+            // Transport died/degraded under an established
+            // session: escalate to recovery instead of sitting
+            // on Failed/Degraded forever.
+            if self.pending_recovery.is_none()
+                && matches!(
+                    transport_state,
+                    Some(TransportState::Failed) | Some(TransportState::Degraded)
+                )
+            {
+                let auto = self
+                    .last_config
+                    .as_ref()
+                    .map(|c| c.auto_reconnect)
+                    .unwrap_or(true);
+                let action = restart_action(auto, self.reconnect_attempt);
+                let delay = match action {
+                    RecoveryAction::RestartTransport { delay } => delay,
+                    RecoveryAction::DegradedWait { delay } => delay,
+                    _ => Duration::ZERO,
+                };
+                self.schedule_recovery(
+                    action,
+                    delay,
+                    format!("transport reported {transport_state:?}"),
+                );
+            }
+            // Transport recovered on its own before a scheduled
+            // restart came due: cancel the restart (but never
+            // cancel a route re-apply, and never when the
+            // bridge is the thing that died).
+            let bridge_ok = self
+                .session
+                .as_ref()
+                .and_then(|s| s.bridge.as_ref())
+                .map(|bridge| bridge.is_alive())
+                .unwrap_or(true);
+            if transport_state == Some(TransportState::Connected)
+                && bridge_ok
+                && matches!(
+                    self.pending_recovery.as_ref().map(|p| p.action),
+                    Some(RecoveryAction::RestartTransport { .. })
+                )
+            {
+                self.pending_recovery = None;
+                self.reconnect_attempt = 0;
+                self.log(
+                    "info",
+                    "recovery: transport recovered; scheduled restart cancelled"
+                        .to_string(),
+                );
+            }
+            if self.pending_recovery.is_some()
+                && self.status.state == TunnelState::Connected
+            {
+                // Recovery pending: never claim Connected.
+                self.status.state = TunnelState::Degraded;
+            }
+            if execute_recovery {
+                self.execute_due_recovery();
+            }
+        }
+    }
+
+    fn refresh_session_counters(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if self.status.session_secs == 0 {
+            self.status.session_secs = session.started.elapsed().as_secs();
+        }
+        if let Some(bridge) = session.bridge.as_ref() {
+            let counters = bridge.snapshot();
+            let elapsed = session.last_sample.elapsed();
+            session.last_sample = Instant::now();
+            let (down_bps, up_bps) = session.rate.update(
+                counters.bytes_to_os,
+                counters.bytes_from_os,
+                elapsed,
+            );
+            self.status.session_down_bytes = counters.bytes_to_os;
+            self.status.session_up_bytes = counters.bytes_from_os;
+            self.status.down_bps = down_bps;
+            self.status.up_bps = up_bps;
+        }
+    }
+
+    fn check_bridge_alive(&mut self) {
+        let dead = match self.session.as_ref().and_then(|s| s.bridge.as_ref()) {
+            Some(bridge) if !bridge.is_alive() => {
+                Some(bridge.error().unwrap_or_else(|| "pump thread exited".to_string()))
+            }
+            _ => None,
+        };
+        if let Some(error) = dead {
+            if self.pending_recovery.is_none() {
+                let auto = self
+                    .last_config
+                    .as_ref()
+                    .map(|c| c.auto_reconnect)
+                    .unwrap_or(true);
+                let action = restart_action(auto, self.reconnect_attempt);
+                let delay = match action {
+                    RecoveryAction::RestartTransport { delay } => delay,
+                    RecoveryAction::DegradedWait { delay } => delay,
+                    _ => Duration::ZERO,
+                };
+                self.schedule_recovery(
+                    action,
+                    delay,
+                    format!("TUN bridge died: {error}"),
+                );
+            }
+            self.status.state = TunnelState::Degraded;
+            self.status.message = Some(format!(
+                "TUN bridge stopped ({error}); traffic is not flowing through the tunnel"
+            ));
+        }
+    }
+
+    fn check_netwatch(&mut self) {
+        let event = self
+            .session
+            .as_ref()
+            .and_then(|s| s.watcher.as_ref())
+            .and_then(|watcher| watcher.take_pending());
+        if let Some(event) = event {
+            let action = decide(&event, self.session.is_some());
+            self.log(
+                "warn",
+                format!("network change detected: {}", event.describe()),
+            );
+            if action != RecoveryAction::None && self.pending_recovery.is_none() {
+                let delay = match action {
+                    RecoveryAction::DegradedWait { delay } => delay,
+                    _ => Duration::ZERO,
+                };
+                self.schedule_recovery(action, delay, event.describe());
+                self.status.state = TunnelState::Degraded;
+                self.status.message = Some(format!(
+                    "{}; recovering, tunnel not claimed connected",
+                    event.describe()
+                ));
+            }
+        }
+    }
+
+    fn schedule_recovery(
+        &mut self,
+        action: RecoveryAction,
+        delay: Duration,
+        reason: String,
+    ) {
+        self.log(
+            "warn",
+            format!(
+                "recovery scheduled: {action:?} in {}s ({reason})",
+                delay.as_secs()
+            ),
+        );
+        self.pending_recovery = Some(PendingRecovery {
+            action,
+            due: Instant::now() + delay,
+            reason,
+        });
+    }
+
+    fn execute_due_recovery(&mut self) {
+        let due = self
+            .pending_recovery
+            .as_ref()
+            .map(|pending| Instant::now() >= pending.due)
+            .unwrap_or(false);
+        if !due {
+            return;
+        }
+        let pending = self.pending_recovery.take().unwrap();
+        match pending.action {
+            RecoveryAction::None => {}
+            RecoveryAction::ReapplyRoutesDns => match self.reapply_routes_dns() {
+                Ok(()) => {
+                    self.reconnect_attempt = 0;
+                    self.log(
+                        "info",
+                        format!("recovery: routes/DNS re-applied ({})", pending.reason),
+                    );
+                    // Next refresh re-derives Connected from
+                    // the transport poll; until then Degraded
+                    // is the honest report.
+                    self.status.state = TunnelState::Degraded;
+                    self.status.message =
+                        Some("routes/DNS re-applied; verifying tunnel".to_string());
+                }
+                Err(message) => {
+                    self.reconnect_attempt += 1;
+                    let auto = self
+                        .last_config
+                        .as_ref()
+                        .map(|c| c.auto_reconnect)
+                        .unwrap_or(true);
+                    let action = restart_action(auto, self.reconnect_attempt);
+                    let delay = match action {
+                        RecoveryAction::RestartTransport { delay } => delay,
+                        RecoveryAction::DegradedWait { delay } => delay,
+                        _ => Duration::ZERO,
+                    };
+                    self.status.state = TunnelState::Degraded;
+                    self.status.message = Some(format!(
+                        "route/DNS re-apply failed ({message}); escalating to recovery"
+                    ));
+                    self.schedule_recovery(action, delay, message);
+                }
+            },
+            RecoveryAction::RestartTransport { .. } => {
+                self.execute_restart(&pending.reason)
+            }
+            RecoveryAction::DegradedWait { .. } => {
+                // Re-check the network: if a gateway is back,
+                // re-apply immediately; otherwise keep waiting
+                // with backoff. Auto-reconnect off also lands
+                // here and simply stays Degraded.
+                let gateway_back = default_ipv4_route().ok().flatten().is_some();
+                if gateway_back && self.session.is_some() {
+                    self.schedule_recovery(
+                        RecoveryAction::ReapplyRoutesDns,
+                        Duration::ZERO,
+                        "gateway restored".to_string(),
+                    );
+                    self.execute_due_recovery();
+                } else {
+                    self.reconnect_attempt += 1;
+                    let action = RecoveryAction::DegradedWait {
+                        delay: crate::netwatch::backoff_for_attempt(
+                            self.reconnect_attempt,
+                        ),
+                    };
+                    let delay = match action {
+                        RecoveryAction::DegradedWait { delay } => delay,
+                        _ => Duration::ZERO,
+                    };
+                    self.status.state = TunnelState::Degraded;
+                    self.schedule_recovery(action, delay, pending.reason);
+                }
+            }
+        }
+    }
+
+    /// Rebuild the route/DNS plan against the current physical
+    /// gateway. SOCKS mode has nothing to re-apply.
+    fn reapply_routes_dns(&mut self) -> Result<(), String> {
+        let Some(session) = self.session.as_mut() else {
+            return Err("no session".to_string());
+        };
+        if session.mode == TunnelMode::Socks {
+            return Ok(());
+        }
+        let tun_index = session
+            .tun_index
+            .ok_or_else(|| "session has no TUN index".to_string())?;
+        let physical = default_ipv4_route()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "no physical default route".to_string())?;
+        if let Some(mut tx) = session.route_tx.take() {
+            let mut executor = platform_executor();
+            rollback_persisted(&mut tx, executor.as_mut())
+                .map_err(|e| format!("old plan rollback: {e}"))?;
+        }
+        let bypass = session
+            .endpoint
+            .map(|endpoint| (endpoint, physical.gateway, physical.interface_index));
+        let plan = RoutePlan::full_tunnel_v4_optional_bypass(
+            tun_index,
+            bypass,
+            session.dns_servers.clone(),
+            Vec::new(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut executor = platform_executor();
+        let tx = execute_persisted(plan, executor.as_mut())
+            .map_err(|e| format!("route/DNS re-apply: {e}"))?;
+        if let Some(session) = self.session.as_mut() {
+            session.route_tx = Some(tx);
+            session.physical = Some(physical);
+        }
+        Ok(())
+    }
+
+    /// Full restart with the last config. Failure schedules
+    /// the next backoff rung and reports Degraded (Android
+    /// repeats forever at 120 s; user disconnect cancels).
+    fn execute_restart(&mut self, reason: &str) {
+        let Some(config) = self.last_config.clone() else {
+            self.status.state = TunnelState::Failed;
+            self.status.message =
+                Some("auto-reconnect: no stored config; giving up".to_string());
+            return;
+        };
+        self.log(
+            "warn",
+            format!(
+                "auto-reconnect attempt {} ({reason})",
+                self.reconnect_attempt + 1
+            ),
+        );
+        self.teardown_session();
+        match self.connect_internal(config) {
+            Ok(()) => {
+                self.reconnect_attempt = 0;
+                self.log("info", "auto-reconnect succeeded".to_string());
+            }
+            Err((_, message)) => {
+                self.reconnect_attempt += 1;
+                let auto = self
+                    .last_config
+                    .as_ref()
+                    .map(|c| c.auto_reconnect)
+                    .unwrap_or(true);
+                let action = restart_action(auto, self.reconnect_attempt);
+                let delay = match action {
+                    RecoveryAction::RestartTransport { delay } => delay,
+                    RecoveryAction::DegradedWait { delay } => delay,
+                    _ => Duration::ZERO,
+                };
+                self.status.state = TunnelState::Degraded;
+                self.status.message = Some(format!(
+                    "reconnect failed ({message}); next attempt in {}s",
+                    delay.as_secs()
+                ));
+                self.schedule_recovery(action, delay, message);
+            }
+        }
+    }
+}
+
+/// VPN-mode preflight: Wintun exists only on Windows with the
+/// signed DLL beside the service exe. Fail before starting an
+/// engine we cannot capture traffic for.
+fn vpn_preflight() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("current_exe: {e}"))?;
+        let dll = exe
+            .parent()
+            .map(|dir| dir.join("wintun.dll"))
+            .ok_or_else(|| "service exe has no directory".to_string())?;
+        if dll.is_file() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} not found; VPN mode needs the signed wintun.dll beside the \
+                 service (fetched pinned in CI packaging) — no tunnel was started",
+                dll.display()
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err(
+            "VPN mode (Wintun adapter + routes) is Windows-only; \
+             no tunnel was started. SOCKS mode is available on this platform."
+                .to_string(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minab_fum_core::Protocol;
 
     #[test]
     fn ping_and_status() {
@@ -464,6 +1422,21 @@ mod tests {
             Response::Error { code, .. } => assert_eq!(code, ErrorCode::InvalidConfig),
             other => panic!("expected InvalidConfig, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn connect_rejects_empty_split_include() {
+        let mut state = ServiceState::new();
+        let mut config = CoreConfig {
+            tunnel_mode: TunnelMode::Socks,
+            ..CoreConfig::default()
+        };
+        config.split_tunnel.mode = SplitTunnelMode::Include;
+        match state.handle(Request::Connect { config }) {
+            Response::Error { code, .. } => assert_eq!(code, ErrorCode::InvalidConfig),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+        assert_eq!(state.status().state, TunnelState::Disconnected);
     }
 
     #[test]

@@ -99,7 +99,7 @@ export const DEFAULTS: SettingsMap = {
   warp_exit_custom_wow: "",
   warp_exit_chain_mode: "v2ray-over-warp",
   identity_method: "masque",
-  identity_strategy: "relay",
+  identity_strategy: "plain",
   foxy_selected_country: "auto",
   foxy_tls_split_mode: "OFF",
   foxy_multiplex_streams: 32,
@@ -288,4 +288,48 @@ export function logEvent(message: string, level = "info", source = "app"): void 
 export async function clearGatewayCache(): Promise<number> {
   if (!inTauri) return -1;
   return invoke<number>("clear_gateway_cache");
+}
+
+// ---------- Identity Vault (service-custodied, via Tauri commands) ----------
+//
+// The app never reads identity files. These wrappers call the Rust
+// commands in src-tauri/src/lib.rs, which forward one IPC request to
+// the privileged service. In browser dev mode there is no service,
+// so every call rejects and the UI reports that honestly instead of
+// showing a remembered "stored" state.
+
+export interface IdentityStatus {
+  masque: boolean;
+  mim: boolean;
+  wireguard: boolean;
+  gool: boolean;
+  storeEncrypted: boolean;
+  message: string | null;
+}
+
+async function identityInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!inTauri) {
+    throw new Error("Identity service unavailable in browser dev mode");
+  }
+  return invoke<T>(cmd, args);
+}
+
+export function fetchIdentityStatus(): Promise<IdentityStatus> {
+  return identityInvoke<IdentityStatus>("identity_status");
+}
+
+export function provisionIdentity(method: string, strategy: string): Promise<IdentityStatus> {
+  return identityInvoke<IdentityStatus>("identity_provision", { method, strategy });
+}
+
+export function exportIdentity(passphrase: string): Promise<string> {
+  return identityInvoke<string>("identity_export", { passphrase });
+}
+
+export function importIdentity(bundle: string, passphrase: string): Promise<IdentityStatus> {
+  return identityInvoke<IdentityStatus>("identity_import", { bundle, passphrase });
+}
+
+export function resetIdentity(): Promise<IdentityStatus> {
+  return identityInvoke<IdentityStatus>("identity_reset");
 }

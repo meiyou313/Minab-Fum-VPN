@@ -167,6 +167,48 @@ pub fn platform_executor() -> Box<dyn Executor> {
     }
 }
 
+
+/// The physical default route (gateway + interface), used for
+/// endpoint bypass routes and network-change snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultRoute {
+    pub gateway: IpAddr,
+    pub interface_index: u32,
+    pub metric: u32,
+}
+
+/// Lowest-metric IPv4 default route with a real gateway, if any.
+/// Our own /1 capture routes never match (prefix length 1), so
+/// this stays the physical route while connected.
+pub fn default_ipv4_route() -> Result<Option<DefaultRoute>, RouteError> {
+    #[cfg(windows)]
+    {
+        win::default_ipv4_route()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(RouteError::NotImplemented(
+            "default-route discovery is Windows-only".to_string(),
+        ))
+    }
+}
+
+/// Interface index for an adapter LUID (route/DNS executors key
+/// on the index, Wintun hands us the LUID).
+pub fn interface_index_from_luid(luid: u64) -> Result<u32, RouteError> {
+    #[cfg(windows)]
+    {
+        win::interface_index_from_luid(luid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = luid;
+        Err(RouteError::NotImplemented(
+            "interface index lookup is Windows-only".to_string(),
+        ))
+    }
+}
+
 // Referenced by the Windows executor; kept here so the plan types
 // stay the single source of truth for both halves.
 #[allow(dead_code)]
@@ -179,17 +221,18 @@ mod win {
     use windows_sys::core::GUID;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid,
-        CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
-        DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry,
+        ConvertInterfaceLuidToIndex, CreateIpForwardEntry2,
+        CreateUnicastIpAddressEntry, DeleteIpForwardEntry2,
+        DeleteUnicastIpAddressEntry, FreeMibTable, GetIpForwardTable2,
         GetIpInterfaceEntry, InitializeIpForwardEntry,
         InitializeUnicastIpAddressEntry, SetInterfaceDnsSettings,
         SetIpInterfaceEntry, DNS_INTERFACE_SETTINGS, MIB_IPFORWARD_ROW2,
-        MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
+        MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
-    use super::{DnsChange, Executor, RouteChange, RouteError};
+    use super::{DefaultRoute, DnsChange, Executor, RouteChange, RouteError};
     use crate::win_util::wide;
 
     // NETIO_STATUS values (winerror.h) we treat specially.
@@ -405,6 +448,59 @@ mod win {
         }
         Ok(())
     }
+    pub fn interface_index_from_luid(luid: u64) -> Result<u32, RouteError> {
+        let mut net_luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+        net_luid.Value = luid;
+        let mut index: u32 = 0;
+        let status = unsafe { ConvertInterfaceLuidToIndex(&net_luid, &mut index) };
+        if status != ERROR_SUCCESS || index == 0 {
+            return Err(os_err("ConvertInterfaceLuidToIndex", status));
+        }
+        Ok(index)
+    }
+
+    pub fn default_ipv4_route() -> Result<Option<DefaultRoute>, RouteError> {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        let status = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+        if status != ERROR_SUCCESS || table.is_null() {
+            return Err(os_err("GetIpForwardTable2", status));
+        }
+        // SAFETY: table owned by us until FreeMibTable below;
+        // NumEntries bounds the row array.
+        let best = unsafe {
+            let count = (*table).NumEntries as usize;
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+            let mut best: Option<DefaultRoute> = None;
+            for row in rows {
+                if row.DestinationPrefix.PrefixLength != 0 {
+                    continue;
+                }
+                let prefix = &row.DestinationPrefix.Prefix;
+                if prefix.Ipv4.sin_family != AF_INET {
+                    continue;
+                }
+                let gateway_octets = row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_le_bytes();
+                let gateway = Ipv4Addr::from(gateway_octets);
+                if gateway.is_unspecified() || row.InterfaceIndex == 0 {
+                    continue;
+                }
+                let candidate = DefaultRoute {
+                    gateway: IpAddr::V4(gateway),
+                    interface_index: row.InterfaceIndex,
+                    metric: row.Metric,
+                };
+                if best.map(|b| candidate.metric < b.metric).unwrap_or(true) {
+                    best = Some(candidate);
+                }
+            }
+            best
+        };
+        unsafe {
+            FreeMibTable(table as *const std::ffi::c_void);
+        }
+        Ok(best)
+    }
+
 }
 
 #[cfg(windows)]

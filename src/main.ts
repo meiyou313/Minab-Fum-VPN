@@ -4,6 +4,8 @@ import {
   loadSettings, getString, getBool, getNumber, getSetting, setSetting,
   activeProfile, exportSettings, replaceSettings, resetSettings,
   fetchLogs, clearLogs, logEvent, clearGatewayCache, type LogEntry,
+  fetchIdentityStatus, provisionIdentity, exportIdentity, importIdentity,
+  resetIdentity, type IdentityStatus,
 } from "./settings";
 
 // Phase 2: Home + Connection Mode + Scanner + Settings + Tunnel
@@ -95,6 +97,16 @@ const state = {
   logs: { tab: "all", paused: false, entries: [] as LogEntry[] },
   dialog: null as null | { title: string; body: string; confirm: string; action: string; textarea?: string; url?: string },
   warpTransport: "masque" as "masque" | "wireguard" | "wow",
+  // Identity Vault: status is only ever what the service reported;
+  // null = not checked yet / service unavailable (never guessed).
+  vault: {
+    status: null as IdentityStatus | null,
+    busy: false,
+    checked: false,
+    message: "",
+    passphrase: "",
+    bundle: "",
+  },
   splitQuery: "",
   installedApps: [] as { name: string; path: string }[],
   appsLoading: false,
@@ -128,6 +140,7 @@ function toast(message: string): void {
 const notYet = (): void => toast(t("notYetImplemented"));
 
 function nav(next: Screen): void {
+  if (next === "warp") state.vault.checked = false;
   saveScroll();
   state.stack.push(next);
   state.openPicker = null;
@@ -890,7 +903,15 @@ function warpHtml(): string {
   const scanner = getString("warp_scanner_mode");
   const vaultMethod = getString("identity_method");
   const strategy = getString("identity_strategy");
-  const stored = getSetting<Record<string, boolean>>("identity_stored") ?? {};
+  const vaultStatus = state.vault.status;
+  const stored: Record<string, boolean> = vaultStatus
+    ? {
+        masque: vaultStatus.masque,
+        mim: vaultStatus.mim,
+        wireguard: vaultStatus.wireguard,
+        gool: vaultStatus.gool,
+      }
+    : {};
 
   const chips = WARP_TRANSPORTS.map((w) =>
     `<button class="warp-chip" data-warp-transport="${w.id}" aria-pressed="${w.id === transport}">${w.label}</button>`).join("");
@@ -939,6 +960,10 @@ function warpHtml(): string {
       <span class="vault-sub">${has ? t("keyReceived") : t("getKey")}</span>
     </button>`;
   }).join("");
+  const vaultBusy = state.vault.busy;
+  const vaultMessage = vaultBusy
+    ? t("provisioning")
+    : state.vault.message || (!state.vault.checked ? t("vaultChecking") : "");
   const vaultInner = `
     <p class="warp-desc">${t("vaultSub")}</p>
     <div class="vault-grid">${vaultCards}</div>
@@ -948,8 +973,16 @@ function warpHtml(): string {
       ${seg("strategy", "shard", "SHARD", strategy)}
       ${seg("strategy", "plain", t("nativeLink"), strategy)}
     </div>
-    <button class="btn-primary vault-start" data-vault-start>${t("startGetIdentity")}</button>
-    <div class="dns-status" id="vault-status" role="status"></div>`;
+    <button class="btn-primary vault-start" data-vault-start ${vaultBusy ? "disabled" : ""}>${vaultBusy ? t("provisioning") : t("startGetIdentity")}</button>
+    <div class="dns-status" id="vault-status" role="status">${esc(vaultMessage)}</div>
+    <input class="field" id="vault-passphrase" type="password" value="${esc(state.vault.passphrase)}"
+      placeholder="${esc(t("identityPassphrase"))}" autocomplete="off" spellcheck="false"/>
+    <textarea class="field" id="vault-bundle" rows="4" placeholder="${esc(t("identityBundleHint"))}"
+      autocomplete="off" spellcheck="false">${esc(state.vault.bundle)}</textarea>
+    <div class="seg-row">
+      <button class="seg-btn" data-vault-export ${vaultBusy ? "disabled" : ""}>${t("exportIdentity")}</button>
+      <button class="seg-btn" data-vault-import ${vaultBusy ? "disabled" : ""}>${t("importIdentity")}</button>
+    </div>`;
 
   return `<div class="page"><div class="page-scroll">
     ${pageHead(t("warpSetting"))}
@@ -1284,12 +1317,25 @@ function bindScreens(): void {
       rerenderKeepScroll();
     }));
   document.querySelector<HTMLElement>("[data-vault-start]")?.addEventListener("click", () => {
-    // Identity provisioning is engine work (phase 4); the UI state is
-    // persisted, but no key is claimed until the engine stores one.
-    const status = document.getElementById("vault-status");
-    if (status) status.textContent = t("notYetImplemented");
-    toast(t("notYetImplemented"));
+    void vaultProvision();
   });
+  document.querySelector<HTMLElement>("[data-vault-export]")?.addEventListener("click", () => {
+    void vaultExport();
+  });
+  document.querySelector<HTMLElement>("[data-vault-import]")?.addEventListener("click", () => {
+    void vaultImport();
+  });
+  const vaultPassphrase = document.getElementById("vault-passphrase") as HTMLInputElement | null;
+  vaultPassphrase?.addEventListener("input", () => {
+    state.vault.passphrase = vaultPassphrase.value;
+  });
+  const vaultBundle = document.getElementById("vault-bundle") as HTMLTextAreaElement | null;
+  vaultBundle?.addEventListener("input", () => {
+    state.vault.bundle = vaultBundle.value;
+  });
+  if (screen() === "warp" && !state.vault.checked && !state.vault.busy) {
+    void refreshVaultStatus();
+  }
   const mux = document.getElementById("mux-range") as HTMLInputElement | null;
   mux?.addEventListener("input", () => {
     const label = document.getElementById("mux-value");
@@ -1323,6 +1369,100 @@ function bindScreens(): void {
     setSetting("split_apps", JSON.stringify([...new Set([...splitApps(), raw])]));
     render();
   });
+}
+
+
+// ---------- Identity Vault actions ----------
+
+function syncIdentityStored(status: IdentityStatus): void {
+  setSetting("identity_stored", {
+    masque: status.masque,
+    mim: status.mim,
+    wireguard: status.wireguard,
+    gool: status.gool,
+  });
+}
+
+async function refreshVaultStatus(): Promise<void> {
+  state.vault.checked = true;
+  try {
+    const status = await fetchIdentityStatus();
+    state.vault.status = status;
+    state.vault.message = status.message ?? "";
+    syncIdentityStored(status);
+  } catch {
+    state.vault.status = null;
+    state.vault.message = t("vaultServiceUnavailable");
+  }
+  if (screen() === "warp") rerenderKeepScroll();
+}
+
+async function vaultProvision(): Promise<void> {
+  if (state.vault.busy) return;
+  state.vault.busy = true;
+  state.vault.message = "";
+  rerenderKeepScroll();
+  try {
+    const status = await provisionIdentity(
+      getString("identity_method"),
+      getString("identity_strategy"),
+    );
+    state.vault.status = status;
+    state.vault.checked = true;
+    state.vault.message = status.message ?? "";
+    syncIdentityStored(status);
+    logEvent(`Identity provisioning finished: ${status.message ?? "stored"}`);
+    toast(status.message ?? t("done"));
+  } catch (error) {
+    state.vault.message = error instanceof Error ? error.message : String(error);
+    logEvent(`Identity provisioning failed: ${state.vault.message}`, "error");
+    toast(state.vault.message);
+  } finally {
+    state.vault.busy = false;
+    if (screen() === "warp") rerenderKeepScroll();
+  }
+}
+
+async function vaultExport(): Promise<void> {
+  if (state.vault.busy) return;
+  if (!state.vault.passphrase) { toast(t("passphraseRequired")); return; }
+  state.vault.busy = true;
+  rerenderKeepScroll();
+  try {
+    const bundle = await exportIdentity(state.vault.passphrase);
+    state.vault.bundle = bundle;
+    const copied = await copyText(bundle);
+    state.vault.message = t("identityExported");
+    toast(copied ? t("identityExported") : t("done"));
+  } catch (error) {
+    state.vault.message = error instanceof Error ? error.message : String(error);
+    toast(state.vault.message);
+  } finally {
+    state.vault.busy = false;
+    if (screen() === "warp") rerenderKeepScroll();
+  }
+}
+
+async function vaultImport(): Promise<void> {
+  if (state.vault.busy) return;
+  if (!state.vault.passphrase) { toast(t("passphraseRequired")); return; }
+  if (!state.vault.bundle.trim()) { toast(t("bundleRequired")); return; }
+  state.vault.busy = true;
+  rerenderKeepScroll();
+  try {
+    const status = await importIdentity(state.vault.bundle, state.vault.passphrase);
+    state.vault.status = status;
+    state.vault.checked = true;
+    state.vault.message = status.message ?? t("identityImported");
+    syncIdentityStored(status);
+    toast(t("identityImported"));
+  } catch (error) {
+    state.vault.message = error instanceof Error ? error.message : String(error);
+    toast(state.vault.message);
+  } finally {
+    state.vault.busy = false;
+    if (screen() === "warp") rerenderKeepScroll();
+  }
 }
 
 function dialogHtml(): string {
@@ -1532,8 +1672,17 @@ async function handleDialogConfirm(): Promise<void> {
     toast(t("resetDone"));
     render();
   } else if (d.action === "resetidentity") {
-    // No WARP/MASQUE accounts exist yet in this build — say so.
-    notYet();
+    render();
+    try {
+      const status = await resetIdentity();
+      state.vault.status = status;
+      state.vault.checked = true;
+      state.vault.message = status.message ?? "";
+      syncIdentityStored(status);
+      toast(t("identityResetDone"));
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error));
+    }
     render();
   }
 }

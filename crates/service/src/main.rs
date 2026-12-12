@@ -7,15 +7,18 @@
 //! The Tauri UI talks to it over a local named pipe; it never elevates
 //! the UI itself.
 //!
-//! Phase 6 status — implemented: named-pipe IPC server with
+//! Phase 7 status — implemented: named-pipe IPC server with
 //! same-user ACL, Wintun dynamic loader + session PacketIo, IP
 //! Helper route/DNS executor with crash-recovery persistence, WFP
 //! kill-switch session + watchdog + intent re-arm, SCM
-//! install/uninstall + service dispatcher, smoltcp TUN bridge.
-//! Still pending (honest errors, no fake success): wiring the
-//! adapter/routes/bridge into the connect path, split-tunnel
-//! enforcement, and every engine gap recorded in PARITY.md. Nothing
-//! has run on a real Windows machine yet.
+//! install/uninstall + service dispatcher, smoltcp TUN bridge,
+//! and the full connect orchestration wiring them together
+//! (transport proof -> adapter -> routes/DNS -> bridge -> WFP,
+//! reverse rollback, bridge counters in status, network-change
+//! recovery, split-tunnel WFP rules; docs/connect-orchestration.md).
+//! Still pending (honest errors, no fake success): every engine
+//! gap recorded in PARITY.md and real Windows verification.
+//! Nothing has run on a real Windows machine yet.
 
 mod chain;
 mod routes_win;
@@ -25,22 +28,17 @@ mod dns_tunnel_transport;
 mod foxy_transport;
 mod shard_transport;
 mod identity;
+mod netwatch;
+mod orchestration;
 mod ipc_server;
 mod psiphon_transport;
 mod supervisor;
 mod tor_transport;
-#[allow(dead_code)]
 mod tun_bridge;
-// Phase 2: these modules are implemented logic awaiting their OS
-// executors; nothing calls them yet, hence allow(dead_code) until the
-// connect path wires them in. Their unit tests exercise them.
 mod killswitch;
-#[allow(dead_code)]
 mod routes;
-#[allow(dead_code)]
 mod split_tunnel;
 mod state;
-#[allow(dead_code)]
 mod wintun;
 
 use std::io;

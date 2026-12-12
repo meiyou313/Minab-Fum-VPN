@@ -29,3 +29,7 @@ warp*.json
 # Vendored engine build outputs
 third_party/aether/target/
 third_party/quiche/target/
+
+# Packaging staging payloads (binaries fetched/built in CI, never committed)
+staging/*
+!staging/README.md

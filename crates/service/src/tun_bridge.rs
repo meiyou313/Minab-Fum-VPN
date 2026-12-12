@@ -11,9 +11,9 @@
 //! with a timeout inside the pump (a slow dial stalls other flows),
 //! ICMP is not answered/tunnelled yet, DNS gets no special
 //! interception (it rides UDP like everything else), and nothing
-//! has run against a real Wintun adapter yet. The connect path does
-//! not start the pump until adapter+routes wiring lands, so no code
-//! path claims packets are flowing in the shipped service today.
+//! has run against a real Wintun adapter yet. Phase 7 wires the pump into the connect path
+//! (state.rs orchestration) with shared counters for status IPC;
+//! still never run against a real adapter.
 //!
 //! Engine evaluation (full write-up: docs/tun2socks-evaluation.md):
 //! Android bridges its TUN with BadVPN tun2socks (lwIP), hev-socks5-
@@ -28,7 +28,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Which bridge engine the settings picker selected. Mirrors the
@@ -108,6 +109,18 @@ impl TunBridge {
         io: &mut dyn PacketIo,
         stop: &AtomicBool,
     ) -> Result<BridgeCounters, String> {
+        self.run_until_shared(io, stop, &SharedCounters::default())
+    }
+
+    /// Pump until `stop`, publishing counters into `shared` after
+    /// every iteration so status IPC can read live traffic without
+    /// touching the pump thread.
+    pub fn run_until_shared(
+        &mut self,
+        io: &mut dyn PacketIo,
+        stop: &AtomicBool,
+        shared: &SharedCounters,
+    ) -> Result<BridgeCounters, String> {
         if self.config.engine != BridgeEngine::RustStack {
             return Err(
                 "this TUN engine is not available on Windows in this build;                  no packets are being bridged"
@@ -117,12 +130,14 @@ impl TunBridge {
         let mut bridge = SmoltcpBridge::new(&self.config);
         while !stop.load(Ordering::SeqCst) {
             let moved = bridge.pump_once(io, 256);
+            shared.store(&bridge.counters);
             if moved == 0 {
                 if !io.wait_readable(50) {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
         }
+        shared.store(&bridge.counters);
         Ok(bridge.counters)
     }
 
@@ -278,6 +293,57 @@ pub struct BridgeCounters {
     pub tcp_flows_opened: u64,
     pub udp_flows_opened: u64,
     pub flows_failed: u64,
+}
+
+
+/// Counters shared between the pump thread (writer) and the
+/// service status path (reader). Absolute values, stored after
+/// every pump iteration; `bytes_from_os` is upload (device ->
+/// tunnel), `bytes_to_os` is download.
+#[derive(Debug, Default)]
+pub struct SharedCounters {
+    pub packets_from_os: AtomicU64,
+    pub packets_to_os: AtomicU64,
+    pub bytes_from_os: AtomicU64,
+    pub bytes_to_os: AtomicU64,
+    pub tcp_flows_opened: AtomicU64,
+    pub udp_flows_opened: AtomicU64,
+    pub flows_failed: AtomicU64,
+}
+
+impl SharedCounters {
+    pub fn new() -> Arc<SharedCounters> {
+        Arc::new(SharedCounters::default())
+    }
+
+    pub fn store(&self, counters: &BridgeCounters) {
+        self.packets_from_os
+            .store(counters.packets_from_os, Ordering::Relaxed);
+        self.packets_to_os
+            .store(counters.packets_to_os, Ordering::Relaxed);
+        self.bytes_from_os
+            .store(counters.bytes_from_os, Ordering::Relaxed);
+        self.bytes_to_os
+            .store(counters.bytes_to_os, Ordering::Relaxed);
+        self.tcp_flows_opened
+            .store(counters.tcp_flows_opened, Ordering::Relaxed);
+        self.udp_flows_opened
+            .store(counters.udp_flows_opened, Ordering::Relaxed);
+        self.flows_failed
+            .store(counters.flows_failed, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> BridgeCounters {
+        BridgeCounters {
+            packets_from_os: self.packets_from_os.load(Ordering::Relaxed),
+            packets_to_os: self.packets_to_os.load(Ordering::Relaxed),
+            bytes_from_os: self.bytes_from_os.load(Ordering::Relaxed),
+            bytes_to_os: self.bytes_to_os.load(Ordering::Relaxed),
+            tcp_flows_opened: self.tcp_flows_opened.load(Ordering::Relaxed),
+            udp_flows_opened: self.udp_flows_opened.load(Ordering::Relaxed),
+            flows_failed: self.flows_failed.load(Ordering::Relaxed),
+        }
+    }
 }
 
 // --- SOCKS5 client helpers (RFC 1928, no-auth, IP destinations) ---
@@ -907,5 +973,21 @@ mod tests {
             tun_ipv6: None,
         })
         .is_err());
+    }
+
+    #[test]
+    fn shared_counters_round_trip() {
+        let shared = SharedCounters::new();
+        let counters = BridgeCounters {
+            packets_from_os: 3,
+            packets_to_os: 4,
+            bytes_from_os: 300,
+            bytes_to_os: 400,
+            tcp_flows_opened: 1,
+            udp_flows_opened: 2,
+            flows_failed: 1,
+        };
+        shared.store(&counters);
+        assert_eq!(shared.snapshot(), counters);
     }
 }

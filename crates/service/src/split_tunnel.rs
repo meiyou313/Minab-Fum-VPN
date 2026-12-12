@@ -19,9 +19,20 @@
 //!   [`app_filter_specs`] generates those specs; installation is the
 //!   same not-yet-implemented WFP executor as the kill switch.
 //!
-//! Phase 2 status: decision logic + spec generation implemented and
-//! tested; no filters are installed, so split tunneling does not yet
-//! affect real traffic.
+//! Phase 7 status: the connect orchestration installs these specs
+//! in the same WFP dynamic session as the kill switch
+//! (`killswitch::generate_wfp_filters`). Honest limits, also in
+//! docs/connect-orchestration.md: WFP filters without a callout
+//! driver cannot *route* per app. Include mode blocks listed
+//! apps off-TUN (they can only use the tunnel) but non-listed
+//! apps still follow the device routes into the TUN unless the
+//! kill-switch block-all is suppressed for them — and even then
+//! the /1 capture routes send them into the TUN, so "direct" is
+//! not achieved by filters alone. Exclude mode permits listed
+//! apps past the kill-switch block-all, but the capture routes
+//! still deliver their packets to the TUN. True per-app routing
+//! needs an ALE redirect callout driver, which is out of scope;
+//! nothing here claims otherwise.
 
 use std::collections::BTreeSet;
 
@@ -92,6 +103,24 @@ impl SplitTunnelConfig {
                 }
             }
         }
+    }
+}
+
+
+impl SplitTunnelConfig {
+    /// Convert the IPC/core settings shape into the service
+    /// decision config (normalising + de-duplicating paths).
+    pub fn from_core(settings: &minab_fum_core::SplitTunnelSettings) -> SplitTunnelConfig {
+        let mode = match settings.mode {
+            minab_fum_core::SplitTunnelMode::All => SplitMode::All,
+            minab_fum_core::SplitTunnelMode::Include => SplitMode::Include,
+            minab_fum_core::SplitTunnelMode::Exclude => SplitMode::Exclude,
+        };
+        SplitTunnelConfig::new(mode, settings.apps.iter().cloned())
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.mode != SplitMode::All && !self.apps.is_empty()
     }
 }
 
@@ -212,5 +241,26 @@ mod tests {
             app_filter_specs(&SplitTunnelConfig::new(SplitMode::Include, app), Some(1));
         assert_eq!(include.len(), 2);
         assert!(include.iter().all(|f| f.action == FilterAction::Block));
+    }
+
+    #[test]
+    fn from_core_normalises_and_dedupes() {
+        let settings = minab_fum_core::SplitTunnelSettings {
+            mode: minab_fum_core::SplitTunnelMode::Exclude,
+            apps: vec![
+                "C:/Apps/Foo.EXE".to_string(),
+                "c:\\apps\\foo.exe".to_string(),
+                "C:\\Apps\\bar.exe".to_string(),
+            ],
+        };
+        let cfg = SplitTunnelConfig::from_core(&settings);
+        assert_eq!(cfg.mode, SplitMode::Exclude);
+        assert_eq!(cfg.apps.len(), 2);
+        assert!(cfg.is_active());
+        assert!(!SplitTunnelConfig::default().is_active());
+        // Two apps -> specs on both connect layers each.
+        let specs = app_filter_specs(&cfg, Some(7));
+        assert_eq!(specs.len(), 4);
+        assert!(specs.iter().all(|f| f.weight == WEIGHT_SPLIT_APP));
     }
 }

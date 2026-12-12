@@ -12,14 +12,17 @@
 //! Security (enforced by the pipe server, designed in
 //! `docs/service-design.md`): the pipe ACL must allow only the
 //! interactive user who owns the app session plus Administrators /
-//! SYSTEM. The protocol itself carries no credentials and no secrets;
-//! identity material never crosses IPC.
+//! SYSTEM. The protocol carries no credentials; identity material
+//! crosses IPC only as a passphrase-encrypted export bundle (and the
+//! passphrase the user typed for that explicit export/import action)
+//! — never as cleartext keys. See `docs/identity-packaging.md`.
 
 pub mod client;
 
 use std::io::{self, BufRead};
 
 use minab_fum_core::CoreConfig;
+pub use minab_fum_core::identity::{IdentityMethod, IdentityStrategy};
 use serde::{Deserialize, Serialize};
 
 /// Windows named-pipe path the service listens on and the app dials.
@@ -108,6 +111,81 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// Identity Vault operations. One `Request::Identity` variant wraps
+/// these so the service match grows by exactly one arm
+/// (`crate::identity::handle_identity_action` in the service).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum IdentityAction {
+    /// Which methods have a stored, usable identity right now.
+    Status,
+    /// Provision (register) an identity for `method` via `strategy`.
+    /// Runs the engine's `--register` mode in the service; may take
+    /// minutes on restricted networks. Existing identities are kept,
+    /// never silently replaced.
+    Provision {
+        method: IdentityMethod,
+        strategy: IdentityStrategy,
+    },
+    /// Export all stored identities as a passphrase-encrypted bundle
+    /// (see `minab_fum_core::identity::export_bundle`).
+    Export { passphrase: String },
+    /// Import a bundle from `Export`, replacing same-named identity
+    /// files. The service should refuse while a tunnel is active.
+    Import { bundle: String, passphrase: String },
+    /// Delete every stored identity (WARP + MASQUE accounts).
+    Reset,
+}
+
+impl std::fmt::Debug for IdentityAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Passphrases and bundles must never reach a log line via a
+        // derived Debug print of a request.
+        match self {
+            IdentityAction::Status => write!(f, "Status"),
+            IdentityAction::Provision { method, strategy } => f
+                .debug_struct("Provision")
+                .field("method", method)
+                .field("strategy", strategy)
+                .finish(),
+            IdentityAction::Export { .. } => write!(f, "Export {{ passphrase: <redacted> }}"),
+            IdentityAction::Import { .. } => {
+                write!(f, "Import {{ bundle: <redacted>, passphrase: <redacted> }}")
+            }
+            IdentityAction::Reset => write!(f, "Reset"),
+        }
+    }
+}
+
+/// Per-method Identity Vault state. A method is `true` only when its
+/// identity file(s) exist, parse, and are usable (MASQUE/MiM also
+/// need enrolled credentials) — never merely because provisioning
+/// was attempted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IdentityStatus {
+    pub masque: bool,
+    pub mim: bool,
+    pub wireguard: bool,
+    pub gool: bool,
+    /// An encrypted-at-rest vault copy (DPAPI on Windows) exists in
+    /// the service state directory.
+    pub store_encrypted: bool,
+    /// Human-readable detail (already stored, sidecar missing, ...).
+    pub message: Option<String>,
+}
+
+impl IdentityStatus {
+    pub fn stored(&self, method: IdentityMethod) -> bool {
+        match method {
+            IdentityMethod::Masque => self.masque,
+            IdentityMethod::Mim => self.mim,
+            IdentityMethod::Wireguard => self.wireguard,
+            IdentityMethod::Gool => self.gool,
+        }
+    }
+}
+
 /// Requests the app sends to the service.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -118,6 +196,7 @@ pub enum Request {
     /// Log entries with `seq > since` (0 = everything retained).
     GetLogs { since: u64 },
     SetKillSwitch { enabled: bool },
+    Identity { action: IdentityAction },
     Ping,
 }
 
@@ -143,6 +222,10 @@ pub enum Response {
     Status { status: TunnelStatus },
     Logs { entries: Vec<LogEntry>, next_seq: u64 },
     Pong { protocol_version: u32, service_version: String },
+    /// Answer to `IdentityAction::Status/Provision/Import/Reset`.
+    Identity { status: IdentityStatus },
+    /// Answer to `IdentityAction::Export`: the encrypted bundle text.
+    IdentityExport { bundle: String },
     Ack,
     Error { code: ErrorCode, message: String },
 }
@@ -275,6 +358,20 @@ mod tests {
             Request::Disconnect,
             Request::GetLogs { since: 42 },
             Request::SetKillSwitch { enabled: true },
+            Request::Identity {
+                action: IdentityAction::Status,
+            },
+            Request::Identity {
+                action: IdentityAction::Provision {
+                    method: IdentityMethod::Gool,
+                    strategy: IdentityStrategy::Ech,
+                },
+            },
+            Request::Identity {
+                action: IdentityAction::Export {
+                    passphrase: "hunter2".to_string(),
+                },
+            },
             Request::Ping,
             Request::Connect {
                 config: CoreConfig {
@@ -317,6 +414,17 @@ mod tests {
         let decoded = decode_response(&frame).unwrap();
         assert_eq!(decoded, envelope);
         assert!(decoded.response.is_error());
+    }
+
+    #[test]
+    fn identity_action_debug_redacts_secrets() {
+        let action = IdentityAction::Import {
+            bundle: "secret-bundle".to_string(),
+            passphrase: "hunter2".to_string(),
+        };
+        let printed = format!("{action:?}");
+        assert!(!printed.contains("hunter2"));
+        assert!(!printed.contains("secret-bundle"));
     }
 
     #[test]

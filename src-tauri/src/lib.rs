@@ -311,6 +311,167 @@ fn service_version() -> Result<String, String> {
     Ok(service_version)
 }
 
+// ---------- Identity Vault (service-custodied) ----------
+//
+// The unelevated app never reads identity files. Every vault action
+// is one IPC request to the privileged service, which owns the
+// identity directory, runs registration through the engine sidecar,
+// and holds the DPAPI-encrypted vault copy. Only the
+// passphrase-encrypted export bundle (and the passphrase typed for
+// that explicit action) crosses IPC. See docs/identity-packaging.md.
+
+/// Per-method stored state for the vault cards, mirroring
+/// `minab_fum_ipc::IdentityStatus` field names for the frontend.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityStatusDto {
+    pub masque: bool,
+    pub mim: bool,
+    pub wireguard: bool,
+    pub gool: bool,
+    pub store_encrypted: bool,
+    pub message: Option<String>,
+}
+
+impl From<minab_fum_ipc::IdentityStatus> for IdentityStatusDto {
+    fn from(status: minab_fum_ipc::IdentityStatus) -> Self {
+        IdentityStatusDto {
+            masque: status.masque,
+            mim: status.mim,
+            wireguard: status.wireguard,
+            gool: status.gool,
+            store_encrypted: status.store_encrypted,
+            message: status.message,
+        }
+    }
+}
+
+fn identity_request(
+    action: minab_fum_ipc::IdentityAction,
+) -> Result<minab_fum_ipc::Response, String> {
+    match minab_fum_ipc::client::request(minab_fum_ipc::Request::Identity { action })
+        .map_err(|e| e.to_string())?
+    {
+        minab_fum_ipc::Response::Error { message, .. } => Err(message),
+        response => Ok(response),
+    }
+}
+
+fn identity_status_response(
+    action: minab_fum_ipc::IdentityAction,
+) -> Result<IdentityStatusDto, String> {
+    match identity_request(action)? {
+        minab_fum_ipc::Response::Identity { status } => Ok(status.into()),
+        _ => Err("unexpected response from the identity service".to_string()),
+    }
+}
+
+/// Which vault methods have a stored identity. Errors honestly when
+/// the service is absent instead of reporting a remembered state.
+#[tauri::command]
+async fn identity_status() -> Result<IdentityStatusDto, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        identity_status_response(minab_fum_ipc::IdentityAction::Status)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Provision an identity for `method` ("masque" | "mim" |
+/// "wireguard" | "gool") via `strategy` ("plain" | "ech" | "relay"
+/// | "shard"). Registration can take minutes; runs off the UI
+/// thread and resolves only with the service-verified result.
+#[tauri::command]
+async fn identity_provision(
+    method: String,
+    strategy: String,
+    state: State<'_, AppState>,
+) -> Result<IdentityStatusDto, String> {
+    let method = minab_fum_ipc::IdentityMethod::from_wire_name(&method)
+        .ok_or_else(|| format!("unknown identity method {method}"))?;
+    let strategy = minab_fum_ipc::IdentityStrategy::from_wire_name(&strategy)
+        .ok_or_else(|| format!("unknown identity strategy {strategy}"))?;
+    state.push_log(
+        "info",
+        "app",
+        &format!(
+            "Identity provisioning requested: {} via {}",
+            method.wire_name(),
+            strategy.wire_name()
+        ),
+    );
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        identity_status_response(minab_fum_ipc::IdentityAction::Provision {
+            method,
+            strategy,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    match &result {
+        Ok(status) => state.push_log(
+            "info",
+            "app",
+            status
+                .message
+                .as_deref()
+                .unwrap_or("Identity provisioning finished"),
+        ),
+        Err(message) => state.push_log("error", "app", message),
+    }
+    result
+}
+
+/// Export all stored identities as a passphrase-encrypted bundle.
+#[tauri::command]
+async fn identity_export(passphrase: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        match identity_request(minab_fum_ipc::IdentityAction::Export { passphrase })? {
+            minab_fum_ipc::Response::IdentityExport { bundle } => Ok(bundle),
+            _ => Err("unexpected response from the identity service".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Import an export bundle, replacing same-named identity files.
+#[tauri::command]
+async fn identity_import(
+    bundle: String,
+    passphrase: String,
+    state: State<'_, AppState>,
+) -> Result<IdentityStatusDto, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        identity_status_response(minab_fum_ipc::IdentityAction::Import {
+            bundle,
+            passphrase,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    match &result {
+        Ok(_) => state.push_log("info", "app", "Identity imported from bundle"),
+        Err(message) => state.push_log("error", "app", message),
+    }
+    result
+}
+
+/// Delete every stored identity (WARP + MASQUE accounts).
+#[tauri::command]
+async fn identity_reset(state: State<'_, AppState>) -> Result<IdentityStatusDto, String> {
+    let result = tauri::async_runtime::spawn_blocking(|| {
+        identity_status_response(minab_fum_ipc::IdentityAction::Reset)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    match &result {
+        Ok(_) => state.push_log("info", "app", "Identity reset"),
+        Err(message) => state.push_log("error", "app", message),
+    }
+    result
+}
+
 /// Install/repair the Windows service via one UAC elevation: runs
 /// `minab-fum-service.exe --install` (beside the app exe) with the
 /// `runas` verb and waits for its exit code. The app itself never
@@ -724,6 +885,11 @@ pub fn run() {
             service_version,
             install_service_elevated,
             uninstall_service_elevated,
+            identity_status,
+            identity_provision,
+            identity_export,
+            identity_import,
+            identity_reset,
             get_settings,
             set_setting,
             save_settings,

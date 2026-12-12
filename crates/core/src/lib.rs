@@ -12,6 +12,7 @@ pub mod config;
 pub mod dns_tunnel;
 pub mod lantern;
 pub mod foxy;
+pub mod identity;
 pub mod shard;
 pub mod psiphon;
 pub mod tor;
@@ -19,8 +20,13 @@ pub mod transport;
 
 pub use config::{
     ChainOuterMode, CoreConfig, IpVersion, MasqueTransport, MtuSettings, ObfuscationAdvanced,
+    SplitTunnelMode, SplitTunnelSettings,
     ObfuscationProfile, Protocol, ScanMode, TunnelMode, WarpScannerMode,
     CHAIN_SOCKS_PORT, DEFAULT_PROXY_PORT, HTTP_PROXY_PORT, INTERNAL_SOCKS_PORT,
+};
+pub use identity::{
+    export_bundle, generate_wg_keypair, import_bundle, IdentityMethod, IdentityStrategy,
+    WarpIdentity, ALL_IDENTITY_FILES,
 };
 pub use transport::{
     transport_for, StatusEvent, StubTransport, Transport, TransportError, TransportResult,

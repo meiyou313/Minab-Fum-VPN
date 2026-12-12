@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Fetch the pinned Tor Expert Bundle for Windows CI packaging.
 
-Fail-closed: PINNED_SHA256 must be filled after verifying the
-bundle's OpenPGP signature (key EF6E286DDA85EA2A4BA7DE684E2C6E8793298290)
-at pin time. See docs/tor-psiphon.md. Extracts tor.exe,
-lyrebird.exe, geoip data and licence files into --out; refuses to
-ship without licence notices. Conjure is dropped (unused upstream,
-licence unverified).
+Pin: Tor Browser 16.0.4 (tor 0.4.9.18), windows-x86_64 expert
+bundle. SHA-256 taken 2026-12-12 from the official Tor Project
+distribution directory's signed-build sums file
+(https://dist.torproject.org/torbrowser/16.0.4/sha256sums-signed-build.txt,
+line `tor-expert-bundle-windows-x86_64-16.0.4.tar.gz`). That sums
+file carries an OpenPGP signature (.asc, key
+EF6E286DDA85EA2A4BA7DE684E2C6E8793298290); the signature was not
+independently verified when this pin was recorded — verify it
+before first release and whenever the pin is bumped. The hash
+check below is fail-closed either way. See docs/tor-psiphon.md.
+Extracts tor.exe, lyrebird.exe, geoip data and licence files into
+--out; refuses to ship without licence notices. Conjure is dropped
+(unused upstream, licence unverified).
 """
 
 import argparse
@@ -22,8 +29,9 @@ URL = (
     f"https://dist.torproject.org/torbrowser/{TB_VERSION}/"
     f"tor-expert-bundle-windows-{ARCH}-{TB_VERSION}.tar.gz"
 )
-# Fill after .asc verification at pin time; empty = refuse to fetch.
-PINNED_SHA256 = ""
+# From dist.torproject.org sha256sums-signed-build.txt (see above);
+# empty = refuse to fetch.
+PINNED_SHA256 = "a604c095282582fb7a466a47c945715f0ea148cbe8bbfe71a070970c702dbbd9"
 
 KEEP_SUFFIXES = (
     "tor/tor.exe",

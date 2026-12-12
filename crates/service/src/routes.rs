@@ -100,17 +100,50 @@ impl RoutePlan {
         dns_servers: Vec<IpAddr>,
         previous_dns: Vec<IpAddr>,
     ) -> Result<RoutePlan, RouteError> {
-        if tun_interface_index == 0 || physical_interface_index == 0 {
+        Self::full_tunnel_v4_optional_bypass(
+            tun_interface_index,
+            Some((endpoint, physical_gateway, physical_interface_index)),
+            dns_servers,
+            previous_dns,
+        )
+    }
+
+    /// Full-tunnel plan where the endpoint bypass is optional:
+    /// when the engine scanned for its endpoint the service does
+    /// not know the endpoint IP, so no host route can be pinned.
+    /// That is safe only because the kill-switch service permit
+    /// lets the core reach the endpoint — but route selection
+    /// would still send endpoint traffic into the TUN via the
+    /// /1 pair unless the core binds to the physical interface.
+    /// Callers must log this gap (state.rs does); a pinned
+    /// manual endpoint gets the bypass route.
+    pub fn full_tunnel_v4_optional_bypass(
+        tun_interface_index: u32,
+        bypass: Option<(IpAddr, IpAddr, u32)>,
+        dns_servers: Vec<IpAddr>,
+        previous_dns: Vec<IpAddr>,
+    ) -> Result<RoutePlan, RouteError> {
+        if tun_interface_index == 0 {
             return Err(RouteError::InvalidPlan(
                 "interface index 0 is not a real interface".to_string(),
             ));
         }
-        let bypass = vec![RouteChange {
-            destination: IpNet::host(endpoint),
-            gateway: Some(physical_gateway),
-            interface_index: physical_interface_index,
-            metric: 1,
-        }];
+        let bypass = match bypass {
+            Some((endpoint, physical_gateway, physical_interface_index)) => {
+                if physical_interface_index == 0 {
+                    return Err(RouteError::InvalidPlan(
+                        "interface index 0 is not a real interface".to_string(),
+                    ));
+                }
+                vec![RouteChange {
+                    destination: IpNet::host(endpoint),
+                    gateway: Some(physical_gateway),
+                    interface_index: physical_interface_index,
+                    metric: 1,
+                }]
+            }
+            None => Vec::new(),
+        };
         let tunnel = vec![
             RouteChange {
                 destination: IpNet::new("0.0.0.0".parse().unwrap(), 1)?,
@@ -485,5 +518,19 @@ mod tests {
             vec![]
         )
         .is_err());
+    }
+
+    #[test]
+    fn plan_without_bypass_is_tunnel_and_dns_only() {
+        let plan = RoutePlan::full_tunnel_v4_optional_bypass(
+            42,
+            None,
+            vec!["1.1.1.1".parse().unwrap()],
+            vec![],
+        )
+        .unwrap();
+        assert!(plan.bypass.is_empty());
+        assert_eq!(plan.steps().len(), 3);
+        assert!(RoutePlan::full_tunnel_v4_optional_bypass(0, None, vec![], vec![]).is_err());
     }
 }
