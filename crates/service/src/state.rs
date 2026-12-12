@@ -1460,7 +1460,11 @@ mod tests {
     fn kill_switch_is_not_faked() {
         // Point intent persistence at a temp dir so the test does
         // not touch real state.
-        let _guard = crate::routes_win::STATE_DIR_LOCK.lock().unwrap();
+        // Poison-tolerant: one panicking test must not cascade into
+        // every other test sharing this lock.
+        let _guard = crate::routes_win::STATE_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "minab-fum-state-test-{}",
             std::process::id()

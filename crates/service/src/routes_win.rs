@@ -530,7 +530,11 @@ mod tests {
     use super::*;
 
     fn with_state_dir<F: FnOnce()>(f: F) {
-        let _guard = super::STATE_DIR_LOCK.lock().unwrap();
+        // Poison-tolerant: one panicking test must not cascade into
+        // every other test sharing this lock.
+        let _guard = super::STATE_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "minab-fum-routes-test-{}",
             std::process::id()
@@ -594,6 +598,8 @@ mod tests {
                 exec.calls,
                 vec![
                     "restore_dns",
+                    "remove 8000::/1",
+                    "remove ::/1",
                     "remove 128.0.0.0/1",
                     "remove 0.0.0.0/1",
                     "remove 162.159.192.1/32",
