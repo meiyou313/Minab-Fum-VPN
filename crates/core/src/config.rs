@@ -231,7 +231,19 @@ impl ObfuscationProfile {
 
 /// Advanced obfuscation / TLS-shaping knobs from the Android settings
 /// inventory (`tls_curve_preset`, `h2_fragmentation`, `mixed_case_sni`,
-/// `wireguard_data_check`).
+/// `wireguard_data_check`, plus the WireGuard junk/CPS editor:
+/// `obfuscation_jc`/`jmin`/`jmax`/`i1`/`i2` and
+/// `retry_obfuscation_profiles`).
+///
+/// Honesty note on Jc/Jmin/Jmax/I1/I2: the aether engine exposes
+/// only the named profile (`AETHER_NOIZE`); the junk counts and CPS
+/// patterns are profile-internal, and Android's own `CoreConfig.env`
+/// drops a manual entry rather than sending it to a variable the
+/// engine never reads. These fields therefore carry the user's
+/// values through projection + validation (so they round-trip and
+/// bad values are named), but no env var is invented for them; the
+/// UI labels the editor accordingly. `retry_profiles` *is* executed:
+/// off emits `AETHER_WG_NO_PROFILE_RETRY=1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ObfuscationAdvanced {
@@ -245,6 +257,20 @@ pub struct ObfuscationAdvanced {
     /// Verify WireGuard carries real data before reporting connected
     /// (Android default on; the anti-fake-connected check).
     pub wireguard_data_check: bool,
+    /// Junk packet count (`obfuscation_jc`, 0..=10; 0 = profile's).
+    pub jc: u16,
+    /// Junk packet size floor (`obfuscation_jmin`, 0..=1024).
+    pub jmin: u16,
+    /// Junk packet size ceiling (`obfuscation_jmax`, 0..=1024).
+    pub jmax: u16,
+    /// First CPS packet pattern (`obfuscation_i1`, blank = profile's).
+    pub i1: String,
+    /// Second CPS packet pattern (`obfuscation_i2`, blank = profile's).
+    pub i2: String,
+    /// Retry other obfuscation profiles when the chosen one fails
+    /// (`retry_obfuscation_profiles`, Android default on).
+    #[serde(default = "default_true")]
+    pub retry_profiles: bool,
 }
 
 impl Default for ObfuscationAdvanced {
@@ -254,6 +280,182 @@ impl Default for ObfuscationAdvanced {
             h2_fragmentation: true,
             mixed_case_sni: false,
             wireguard_data_check: true,
+            jc: 0,
+            jmin: 0,
+            jmax: 0,
+            i1: String::new(),
+            i2: String::new(),
+            retry_profiles: true,
+        }
+    }
+}
+
+impl ObfuscationAdvanced {
+    /// True when the user entered manual junk/CPS values (Android's
+    /// "Custom" summary in the advanced-obfuscation editor).
+    pub fn has_custom_junk(&self) -> bool {
+        self.jc > 0
+            || self.jmin > 0
+            || self.jmax > 0
+            || !self.i1.trim().is_empty()
+            || !self.i2.trim().is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.jc > 10 {
+            return Err(format!("obfuscation Jc {} is outside 0..=10", self.jc));
+        }
+        if self.jmin > 1024 {
+            return Err(format!(
+                "obfuscation Jmin {} is outside 0..=1024",
+                self.jmin
+            ));
+        }
+        if self.jmax > 1024 {
+            return Err(format!(
+                "obfuscation Jmax {} is outside 0..=1024",
+                self.jmax
+            ));
+        }
+        if self.jmax > 0 && self.jmin > self.jmax {
+            return Err(format!(
+                "obfuscation Jmin {} must not exceed Jmax {}",
+                self.jmin, self.jmax
+            ));
+        }
+        for (label, pattern) in [("I1", &self.i1), ("I2", &self.i2)] {
+            if pattern.chars().count() > 512
+                || pattern.chars().any(|c| c.is_control())
+            {
+                return Err(format!(
+                    "obfuscation {label} pattern must be at most 512 \
+                     characters with no control characters"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// TUN→SOCKS bridge engine (`tun_engine`). Android offers
+/// BadVPN/Zeptun/Hev; Windows ships exactly one bridge, the Rust
+/// (smoltcp) stack in the service. The Android names stay parseable
+/// so a restored backup round-trips, but selecting one is an honest
+/// connect error ([`CoreConfig::validate`]), never a silent
+/// substitution. The settings projection normalises the old Windows
+/// placeholder default `legacy` to [`TunEngine::Rust`], because on
+/// Windows that value was never a real choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TunEngine {
+    #[default]
+    Rust,
+    Legacy,
+    Zeptun,
+    Hev,
+}
+
+impl TunEngine {
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            TunEngine::Rust => "rust",
+            TunEngine::Legacy => "legacy",
+            TunEngine::Zeptun => "zeptun",
+            TunEngine::Hev => "hev",
+        }
+    }
+
+    pub fn from_wire_name(name: &str) -> Option<TunEngine> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "rust" | "windows" | "smoltcp" => Some(TunEngine::Rust),
+            "legacy" | "badvpn" => Some(TunEngine::Legacy),
+            "zeptun" => Some(TunEngine::Zeptun),
+            "hev" => Some(TunEngine::Hev),
+            _ => None,
+        }
+    }
+}
+
+/// Warp Setting exit route for the active WARP transport
+/// (`warp_exit_mode_<transport>` / `warp_exit_custom_<transport>` /
+/// `warp_exit_chain_mode_<transport>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WarpExitMode {
+    /// Direct WARP exit ("Direct" in the UI; Android `freedom`).
+    #[default]
+    Freedom,
+    /// User's V2Ray-style exit config ("Exit-Node" in the UI).
+    Custom,
+}
+
+/// How a custom exit chains with WARP (`warp_exit_chain_mode_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WarpExitChainMode {
+    /// User traffic → WARP → V2Ray exit (exit IP is the exit node's).
+    #[default]
+    V2rayOverWarp,
+    /// WARP carried over the V2Ray config (exit IP is WARP's; the
+    /// config is the carrier that reaches Cloudflare).
+    WarpOverV2ray,
+}
+
+impl WarpExitChainMode {
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            WarpExitChainMode::V2rayOverWarp => "v2ray-over-warp",
+            WarpExitChainMode::WarpOverV2ray => "warp-over-v2ray",
+        }
+    }
+
+    pub fn from_wire_name(name: &str) -> Option<WarpExitChainMode> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "v2ray-over-warp" | "v2ray_over_warp" => {
+                Some(WarpExitChainMode::V2rayOverWarp)
+            }
+            "warp-over-v2ray" | "warp_over_v2ray" => {
+                Some(WarpExitChainMode::WarpOverV2ray)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WarpExitSettings {
+    pub mode: WarpExitMode,
+    /// Share-link config text; only read when `mode` is `Custom`
+    /// (Android `warpExitIsCustom`). Carries credentials: never log.
+    pub custom: String,
+    pub chain_mode: WarpExitChainMode,
+}
+
+impl WarpExitSettings {
+    pub fn is_custom(&self) -> bool {
+        self.mode == WarpExitMode::Custom && !self.custom.trim().is_empty()
+    }
+
+    /// The subset the aether engine can execute today without the
+    /// xray sidecar chain: WARP-over-V2Ray where the "V2Ray" config
+    /// is a plain SOCKS5 proxy, carried via `AETHER_UPSTREAM`.
+    /// Everything else (VLESS/VMess/Trojan/SS/Hysteria2, or
+    /// V2Ray-over-WARP in any scheme) needs the service to spawn
+    /// xray and re-point the bridge — until that lands,
+    /// [`CoreConfig::validate`] refuses it by name instead of
+    /// silently exiting via plain WARP.
+    pub fn executable_upstream(&self) -> Option<String> {
+        if !self.is_custom()
+            || self.chain_mode != WarpExitChainMode::WarpOverV2ray
+        {
+            return None;
+        }
+        let parsed = crate::scanner::parse_custom_exit(&self.custom).ok()?;
+        if parsed.scheme == "socks5" {
+            Some(self.custom.trim().to_string())
+        } else {
+            None
         }
     }
 }
@@ -432,6 +634,27 @@ pub struct CoreConfig {
     #[serde(default)]
     pub endpoint_discovery: EndpointDiscovery,
     pub mtu: MtuSettings,
+    /// Measure the path MTU before every connect and apply it to
+    /// this connect only (`mtu_automatic_scan`, Android default on;
+    /// manual MTU rows lock while it is on). The app dial runs the
+    /// DF-ping scan before `Connect`; the flag also rides the config
+    /// so service-side reconnects/tray connects can honour it.
+    #[serde(default = "default_true")]
+    pub mtu_automatic_scan: bool,
+    /// Bypass Iran (`iran_bypass`): Iranian destinations go direct,
+    /// outside the tunnel. Executed for the WARP family via the
+    /// engine's routing rules (`domain:ir` in `AETHER_ROUTE_DIRECT`,
+    /// SNI-sniffed behind the TUN bridge); other transports have no
+    /// direct-rule surface yet and are refused in `validate` rather
+    /// than silently tunnelling everything.
+    #[serde(default)]
+    pub iran_bypass: bool,
+    /// TUN bridge engine choice (`tun_engine`); see [`TunEngine`].
+    #[serde(default)]
+    pub tun_engine: TunEngine,
+    /// Warp Setting custom exit for the active WARP transport.
+    #[serde(default)]
+    pub warp_exit: WarpExitSettings,
     /// MASQUE-in-MASQUE second hop (Android `mim_armed`, off by
     /// default). Only meaningful with [`Protocol::Masque`].
     pub mim: bool,
@@ -517,6 +740,10 @@ impl Default for CoreConfig {
             warp_scanner_mode: WarpScannerMode::default(),
             endpoint_discovery: EndpointDiscovery::default(),
             mtu: MtuSettings::default(),
+            mtu_automatic_scan: true,
+            iran_bypass: false,
+            tun_engine: TunEngine::default(),
+            warp_exit: WarpExitSettings::default(),
             mim: false,
             chain_psiphon_over_warp: false,
             chain_tor_over_warp: false,
@@ -588,6 +815,52 @@ impl CoreConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         self.mtu.validate()?;
+        self.obfuscation_advanced.validate()?;
+        if self.tun_engine != TunEngine::Rust {
+            return Err(format!(
+                "TUN engine {:?} is not available on Windows; this build \
+                 ships the Windows (Rust) bridge only — select it in \
+                 Settings instead of silently substituting another engine",
+                self.tun_engine.wire_name()
+            ));
+        }
+        if self.iran_bypass && !self.protocol.is_warp_family() {
+            return Err(format!(
+                "Bypass Iran is not yet wired for {}; it currently \
+                 applies to the WARP transports (MASQUE/WireGuard/WoW) \
+                 — turn it off or switch transport instead of \
+                 tunnelling Iranian sites while the toggle says direct",
+                self.protocol.wire_name()
+            ));
+        }
+        if self.warp_exit.mode == WarpExitMode::Custom {
+            if !self.protocol.is_warp_family() {
+                return Err(format!(
+                    "custom Warp exit applies to the WARP transports \
+                     only, not {}",
+                    self.protocol.wire_name()
+                ));
+            }
+            if self.warp_exit.custom.trim().is_empty() {
+                return Err(
+                    "custom Warp exit is selected but no exit config is \
+                     saved; paste one in Warp Setting or go Direct"
+                        .to_string(),
+                );
+            }
+            crate::scanner::parse_custom_exit(&self.warp_exit.custom)
+                .map_err(|e| format!("custom Warp exit: {e}"))?;
+            if self.warp_exit.executable_upstream().is_none() {
+                return Err(format!(
+                    "custom Warp exit ({}) cannot run yet on Windows: \
+                     it needs the xray sidecar chain, which is not \
+                     wired in the service — refusing to connect and \
+                     silently exit via plain WARP. A socks5:// exit \
+                     with WARP-over-V2Ray does run today",
+                    self.warp_exit.chain_mode.wire_name()
+                ));
+            }
+        }
         if self.socks_port == 0 {
             return Err("SOCKS port must not be 0".to_string());
         }
@@ -825,8 +1098,32 @@ impl CoreConfig {
         if !self.route_block.is_empty() {
             set("AETHER_ROUTE_BLOCK", self.route_block.join(","));
         }
-        if !self.route_direct.is_empty() {
-            set("AETHER_ROUTE_DIRECT", self.route_direct.join(","));
+        // Bypass Iran rides the engine's direct rules: `domain:ir`
+        // is a suffix matcher in aether's routing.rs (geoip:ir is
+        // not — it parses to nothing there, so it is never sent).
+        // SNI sniffing behind the TUN bridge makes the domain rule
+        // fire for IP-form SOCKS dials.
+        let mut route_direct = self.route_direct.clone();
+        if self.iran_bypass
+            && !route_direct.iter().any(|r| r.trim() == "domain:ir")
+        {
+            route_direct.push("domain:ir".to_string());
+        }
+        if !route_direct.is_empty() {
+            set("AETHER_ROUTE_DIRECT", route_direct.join(","));
+        }
+        // WireGuard profile retries off = the engine tries only the
+        // chosen obfuscation profile (wg_profile_candidates).
+        if !self.obfuscation_advanced.retry_profiles
+            && matches!(self.protocol, Protocol::WireGuard | Protocol::Wow)
+        {
+            set("AETHER_WG_NO_PROFILE_RETRY", "1".to_string());
+        }
+        // Custom Warp exit, executable subset only (see
+        // WarpExitSettings::executable_upstream): WARP carried over
+        // a SOCKS5 exit via the engine's upstream dialer.
+        if let Some(upstream) = self.warp_exit.executable_upstream() {
+            set("AETHER_UPSTREAM", upstream);
         }
         set(
             "AETHER_LOG_LEVEL",
@@ -1014,4 +1311,87 @@ mod tests {
         assert_eq!(cfg.chain_outer_protocol, None);
     }
 
+    #[test]
+    fn settings_projection_gaps_validate_and_project() {
+        // Defaults: Rust TUN, MTU auto-scan on, retries on, no exit.
+        let cfg: CoreConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.tun_engine, TunEngine::Rust);
+        assert!(cfg.mtu_automatic_scan);
+        assert!(cfg.obfuscation_advanced.retry_profiles);
+        assert!(!cfg.iran_bypass);
+        assert!(cfg.validate().is_ok());
+
+        // Android TUN engines are honest errors, not substitutions.
+        for engine in [TunEngine::Legacy, TunEngine::Zeptun, TunEngine::Hev] {
+            let cfg = CoreConfig {
+                tun_engine: engine,
+                ..CoreConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "{engine:?}");
+        }
+
+        // Bypass Iran: WARP family projects domain:ir direct;
+        // other transports refuse by name.
+        let cfg = CoreConfig {
+            iran_bypass: true,
+            ..CoreConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+        let env = cfg.to_aether_env("aether.toml");
+        let get = |k: &str| {
+            env.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("AETHER_ROUTE_DIRECT"), Some("domain:ir"));
+        let cfg = CoreConfig {
+            protocol: Protocol::Tor,
+            iran_bypass: true,
+            ..CoreConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        // Advanced obfuscation ranges + retries env.
+        let mut cfg = CoreConfig::default();
+        cfg.obfuscation_advanced.jc = 11;
+        assert!(cfg.validate().is_err());
+        cfg.obfuscation_advanced.jc = 4;
+        cfg.obfuscation_advanced.jmin = 200;
+        cfg.obfuscation_advanced.jmax = 100;
+        assert!(cfg.validate().is_err());
+        cfg.obfuscation_advanced.jmax = 300;
+        cfg.obfuscation_advanced.i1 = "<b 0d0a0d0a><t><r 20-32>".to_string();
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.obfuscation_advanced.has_custom_junk());
+        cfg.obfuscation_advanced.retry_profiles = false;
+        let env = cfg.to_aether_env("aether.toml");
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "AETHER_WG_NO_PROFILE_RETRY" && v == "1"));
+
+        // Custom Warp exit: socks5 + WARP-over-V2Ray executes via
+        // AETHER_UPSTREAM; vless / V2Ray-over-WARP refuse honestly
+        // instead of silently exiting via plain WARP.
+        let mut cfg = CoreConfig::default();
+        cfg.warp_exit = WarpExitSettings {
+            mode: WarpExitMode::Custom,
+            custom: "socks5://127.0.0.1:1080".to_string(),
+            chain_mode: WarpExitChainMode::WarpOverV2ray,
+        };
+        assert!(cfg.validate().is_ok());
+        let env = cfg.to_aether_env("aether.toml");
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "AETHER_UPSTREAM" && v == "socks5://127.0.0.1:1080"));
+        cfg.warp_exit.chain_mode = WarpExitChainMode::V2rayOverWarp;
+        assert!(cfg.validate().is_err());
+        cfg.warp_exit.custom =
+            "vless://uuid@exit.example.com:443?security=tls#node".to_string();
+        cfg.warp_exit.chain_mode = WarpExitChainMode::WarpOverV2ray;
+        assert!(cfg.validate().is_err());
+        cfg.warp_exit.custom = String::new();
+        assert!(cfg.validate().is_err());
+        // Freedom mode ignores leftover custom text (Android rule).
+        cfg.warp_exit.mode = WarpExitMode::Freedom;
+        cfg.warp_exit.custom = "vless://uuid@exit.example.com:443".to_string();
+        assert!(cfg.validate().is_ok());
+    }
 }

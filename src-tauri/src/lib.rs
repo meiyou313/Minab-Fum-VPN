@@ -180,7 +180,7 @@ fn default_settings() -> Map<String, Value> {
         "iran_bypass": false,
         "perf_profile": "auto",
         "log_level": "info",
-        "tun_engine": "legacy",
+        "tun_engine": "rust",
         "default_scan": "both",
         "default_scan_mode": "balanced",
         "endpoint_discovery": "cache",
@@ -1001,6 +1001,7 @@ fn validate_restore(settings: Value) -> Result<Map<String, Value>, String> {
         ("mtu_wireguard", "number"), ("mtu_wow", "number"),
         ("mtu_psiphon", "number"), ("mtu_tor", "number"),
         ("mtu_foxy", "number"), ("mtu_shard", "number"),
+        ("foxy_mtu", "number"),
         ("warp_exit_mode_masque", "string"),
         ("warp_exit_mode_wireguard", "string"),
         ("warp_exit_mode_wow", "string"),
@@ -1011,6 +1012,9 @@ fn validate_restore(settings: Value) -> Result<Map<String, Value>, String> {
         ("foxy_upstream_proxy_enabled", "boolean"),
         ("close_to_tray", "boolean"),
         ("warp_exit_chain_mode", "string"),
+        ("warp_exit_chain_mode_masque", "string"),
+        ("warp_exit_chain_mode_wireguard", "string"),
+        ("warp_exit_chain_mode_wow", "string"),
     ];
     let defaults = default_settings();
     let type_of = |key: &str| -> Option<&'static str> {

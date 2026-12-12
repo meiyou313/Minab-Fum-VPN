@@ -553,6 +553,17 @@ const COUNTRY = (): Option[] => {
   ];
 };
 
+// Windows ships exactly one TUN bridge (Rust/smoltcp in the
+// service). Zeptun/Hev stay listed for Android parity but are
+// labelled not-yet-implemented and fail the connect by name.
+const TUN_ENGINES = (): Option[] => [
+  { value: "rust", label: "Windows (Rust)" },
+  { value: "zeptun", label: "Zeptun", desc: t("notYetImplemented") },
+  { value: "hev", label: "Hev", desc: t("notYetImplemented") },
+];
+const tunEngineCurrent = (): string =>
+  ["zeptun", "hev"].includes(getString("tun_engine")) ? getString("tun_engine") : "rust";
+
 function settingsHtml(): string {
   const profileOptions: Option[] = [0, 1, 2, 3].map((n) => ({
     value: String(n),
@@ -595,9 +606,15 @@ function settingsHtml(): string {
       pickerRow("tunneltype", t("tunnelType"), getString("tunnel_mode") === "socks" ? t("tunnelSocks") : t("tunnelVpn"), "tunnel_mode",
         [{ value: "vpn", label: t("tunnelVpn") }, { value: "socks", label: t("tunnelSocks") }], getString("tunnel_mode")) +
       editorRow("socksport", t("socksPort"), "proxy_listen_port") +
-      pickerRow("tunengine", t("tunEngine"), labelOf([{ value: "legacy", label: t("tunLegacy") }, { value: "zeptun", label: "Zeptun" }, { value: "hev", label: "Hev" }], getString("tun_engine")), "tun_engine",
-        [{ value: "legacy", label: t("tunLegacy") }, { value: "zeptun", label: "Zeptun" }, { value: "hev", label: "Hev" }], getString("tun_engine")) +
-      navRow("nav:mtu", "MTU", undefined, getBool("mtu_automatic_scan") ? t("autoScan") : (MTU_METHODS.some((m) => getNumber(m.key) > 0) ? t("customWord") : t("defaultWord"))) +
+      // TUN engine honesty: Windows ships one bridge (Rust/smoltcp).
+      // Android's BadVPN/Zeptun/Hev do not exist here; the old
+      // "legacy" placeholder default displays as Rust, and picking
+      // Zeptun/Hev fails the connect by name (core validate) rather
+      // than silently substituting the Rust bridge.
+      pickerRow("tunengine", t("tunEngine"),
+        labelOf(TUN_ENGINES(), tunEngineCurrent()), "tun_engine",
+        TUN_ENGINES(), tunEngineCurrent()) +
+      navRow("nav:mtu", "MTU", undefined, getBool("mtu_automatic_scan") ? t("autoScan") : (MTU_METHODS.some((m) => mtuValue(m) > 0) ? t("customWord") : t("defaultWord"))) +
       navRow("nav:warp", t("warpSetting")) +
       navRow("nav:foxy", t("foxySetting")) +
       navRow("nav:dnstunnel", t("dnsTunnel"), t("dnsTunnelNeedServer"), DNS_TUNNEL_METHODS.find((m) => m.id === getString("dns_tunnel_method"))?.label) +
@@ -683,7 +700,7 @@ function advancedObfHtml(): string {
   return `<div class="row-wrap">
     <button class="row" data-picker="advobf" aria-expanded="${open}">
       <span class="row-main"><span class="row-title">${t("advancedObfuscation")}</span>
-      <span class="row-sub">${t("advancedObfSub")}</span></span>
+      <span class="row-sub">${t("advancedObfSub")} · Jc/Jmin/Jmax/I1/I2: ${t("notYetImplemented")}</span></span>
       <span class="row-chevron${open ? " open" : ""}">${icon("chevron")}</span>
     </button>
     ${open ? `<div class="picker-body editor-body">
@@ -941,30 +958,62 @@ function validateDnsEntry(entry: string): string | null {
   return null;
 }
 
+// Android DNS screen: three resolver lists — Plain UDP, DNS over
+// TLS, DNS over HTTPS — each with its own Test button. Storage
+// stays the single `dns_servers` list (checklist §8); the lists
+// are a view split by entry scheme, merged back on Save.
+type DnsKind = "plain" | "dot" | "doh";
+const DNS_LISTS: { kind: DnsKind; title: string; hint: string }[] = [
+  { kind: "plain", title: "Plain UDP", hint: "1.1.1.1, 8.8.8.8" },
+  { kind: "dot", title: "DNS over TLS (DoT)", hint: "tls://1.1.1.1" },
+  { kind: "doh", title: "DNS over HTTPS (DoH)", hint: "https://1.1.1.1/dns-query" },
+];
+function dnsKindOf(entry: string): DnsKind {
+  const low = entry.toLowerCase();
+  if (low.startsWith("https://") || low.startsWith("doh:")) return "doh";
+  if (low.startsWith("tls://") || low.startsWith("dot://")) return "dot";
+  return "plain";
+}
+function validateDnsEntryFor(kind: DnsKind, entry: string): string | null {
+  if (dnsKindOf(entry) !== kind) return t("invalidDnsEntry");
+  return validateDnsEntry(entry);
+}
+function dnsListEntries(kind: DnsKind): string[] {
+  const field = document.getElementById(`dns-field-${kind}`) as HTMLInputElement | null;
+  return field ? dnsEntries(field.value) : [];
+}
+
 function dnsHtml(): string {
+  const stored = dnsEntries(getString("dns_servers"));
+  const cards = DNS_LISTS.map((list) => {
+    const value = stored.filter((e) => dnsKindOf(e) === list.kind).join(", ");
+    return `<section class="card dns-card">
+      <div class="traffic-head">${list.title}</div>
+      <p class="dns-desc">${t("dnsFieldDesc")}</p>
+      <input class="field" id="dns-field-${list.kind}" value="${esc(value)}"
+        placeholder="${esc(list.hint)}" autocomplete="off" spellcheck="false"/>
+      <div class="dns-status" id="dns-status-${list.kind}" role="status"></div>
+      <button class="btn-primary dns-btn" data-dns-test="${list.kind}">${t("testBtn")}</button>
+    </section>`;
+  }).join("");
   return `<div class="page"><div class="page-scroll">
     ${pageHead(t("dnsTitle"), t("dnsSub"))}
+    ${cards}
     <section class="card dns-card">
-      <div class="traffic-head">${t("dnsTitle")}</div>
-      <p class="dns-desc">${t("dnsFieldDesc")}</p>
-      <input class="field" id="dns-field" value="${esc(getString("dns_servers"))}"
-        placeholder="${esc(t("dnsHint"))}" autocomplete="off" spellcheck="false"/>
       <div class="dns-status" id="dns-status" role="status"></div>
-      <button class="btn-primary dns-btn" data-dns-test>${t("testBtn")}</button>
       <button class="btn-ghost dns-btn" data-dns-fetch>${t("realFetchTest")}</button>
     </section>
     <button class="btn-primary dns-save" data-dns-save>${t("save")}</button>
   </div></div>`;
 }
 
-async function dnsTest(): Promise<void> {
-  const field = document.getElementById("dns-field") as HTMLInputElement | null;
-  const status = document.getElementById("dns-status");
-  if (!field || !status) return;
-  const entries = dnsEntries(field.value);
+async function dnsTest(kind: DnsKind): Promise<void> {
+  const status = document.getElementById(`dns-status-${kind}`);
+  if (!status) return;
+  const entries = dnsListEntries(kind);
   if (entries.length === 0) { toast(t("enterAddressFirst")); return; }
   for (const e of entries) {
-    const problem = validateDnsEntry(e);
+    const problem = validateDnsEntryFor(kind, e);
     if (problem) { toast(`${e}: ${problem}`); return; }
   }
   status.textContent = t("testing");
@@ -1056,20 +1105,25 @@ function dnsTunnelHtml(): string {
 
 // ---------- MTU ----------
 
-const MTU_METHODS: { key: string; title: string; def: number }[] = [
+const MTU_METHODS: { key: string; title: string; def: number; fallbackKey?: string }[] = [
   { key: "mtu_masque", title: "MASQUE", def: 1304 },
   { key: "mtu_wireguard", title: "WireGuard", def: 1440 },
   { key: "mtu_wow", title: "WOW", def: 1280 },
   { key: "mtu_psiphon", title: "Psiphon", def: 1500 },
   { key: "mtu_tor", title: "Tor", def: 1500 },
-  { key: "mtu_foxy", title: "Foxy", def: 1400 },
+  // Foxy's canonical key is foxy_mtu (Android FoxySettings);
+  // mtu_foxy is the legacy MTU-screen key, read as fallback and
+  // mirrored on save so the two never disagree.
+  { key: "foxy_mtu", title: "Foxy", def: 1400, fallbackKey: "mtu_foxy" },
   { key: "mtu_shard", title: "SHARD", def: 1500 },
 ];
+const mtuValue = (m: (typeof MTU_METHODS)[number]): number =>
+  getNumber(m.key) || (m.fallbackKey ? getNumber(m.fallbackKey) : 0);
 
 function mtuHtml(): string {
   const auto = getBool("mtu_automatic_scan");
   const rows = MTU_METHODS.map((m) => {
-    const v = getNumber(m.key);
+    const v = mtuValue(m);
     const display = v > 0 ? String(v) : `${m.def} (${t("defaultWord").toLowerCase()})`;
     const open = state.openPicker === m.key && !auto;
     return `<div class="row-wrap${auto ? " dimmed" : ""}">
@@ -1118,7 +1172,7 @@ function warpHtml(): string {
   const modeKey = `warp_exit_mode_${transport}`;
   const customKey = `warp_exit_custom_${transport}`;
   const isCustom = getString(modeKey) === "custom";
-  const chain = getString("warp_exit_chain_mode");
+  const chain = getString(`warp_exit_chain_mode_${transport}`) || getString("warp_exit_chain_mode");
   const scanner = getString("warp_scanner_mode");
   const vaultMethod = getString("identity_method");
   const strategy = getString("identity_strategy");
@@ -1462,15 +1516,19 @@ function bindScreens(): void {
       state.langPicker = false;
       render();
     }));
-  document.querySelector<HTMLElement>("[data-dns-test]")?.addEventListener("click", () => void dnsTest());
+  document.querySelectorAll<HTMLElement>("[data-dns-test]").forEach((el) =>
+    el.addEventListener("click", () => void dnsTest(el.dataset.dnsTest as DnsKind)));
   document.querySelector<HTMLElement>("[data-dns-fetch]")?.addEventListener("click", () => void dnsRealFetch());
   document.querySelector<HTMLElement>("[data-dns-save]")?.addEventListener("click", () => {
-    const field = document.getElementById("dns-field") as HTMLInputElement | null;
-    if (!field) return;
-    const entries = dnsEntries(field.value);
-    for (const e of entries) {
-      const problem = validateDnsEntry(e);
-      if (problem) { toast(`${e}: ${problem}`); return; }
+    // Merge the three lists back into the single stored list;
+    // each entry must belong to the list it was typed into.
+    const entries: string[] = [];
+    for (const list of DNS_LISTS) {
+      for (const e of dnsListEntries(list.kind)) {
+        const problem = validateDnsEntryFor(list.kind, e);
+        if (problem) { toast(`${e}: ${problem}`); return; }
+        if (!entries.includes(e)) entries.push(e);
+      }
     }
     setSetting("dns_servers", entries.join(", "));
     logEvent(entries.length ? `Custom DNS saved: ${entries.join(", ")}` : "Custom DNS cleared (automatic)");
@@ -1493,11 +1551,13 @@ function bindScreens(): void {
       const raw = field.value.trim();
       if (raw === "") {
         setSetting(key, 0);
+        if (method.fallbackKey) setSetting(method.fallbackKey, 0);
         toast(t("mtuReset").replace("{method}", method.title).replace("{value}", String(method.def)));
       } else {
         const v = Number(raw);
         if (!Number.isInteger(v) || v < 68 || v > 1500) { toast(t("mtuInvalid")); return; }
         setSetting(key, v);
+        if (method.fallbackKey) setSetting(method.fallbackKey, v);
         toast(t("mtuSet").replace("{method}", method.title).replace("{value}", String(v)));
       }
       state.openPicker = null;
@@ -1513,6 +1573,7 @@ function bindScreens(): void {
         const { invoke } = await import("@tauri-apps/api/core");
         const best = await invoke<number>("mtu_scan");
         setSetting(key, best);
+        if (method.fallbackKey) setSetting(method.fallbackKey, best);
         toast(t("mtuSet").replace("{method}", method.title).replace("{value}", String(best)));
         state.openPicker = null;
         rerenderKeepScroll();
@@ -1533,7 +1594,7 @@ function bindScreens(): void {
       const group = raw.slice(0, sep);
       const value = raw.slice(sep + 1);
       if (group === "exitmode") setSetting(`warp_exit_mode_${state.warpTransport}`, value);
-      else if (group === "chainmode") setSetting("warp_exit_chain_mode", value);
+      else if (group === "chainmode") setSetting(`warp_exit_chain_mode_${state.warpTransport}`, value);
       else if (group === "scanner") { setSetting("warp_scanner_mode", value); toast(`Scanner: ${value === "normal" ? t("normal") : value}`); }
       else if (group === "strategy") setSetting("identity_strategy", value);
       rerenderKeepScroll();
@@ -2225,6 +2286,48 @@ const AUTO_SCAN_LADDER: ProtocolId[] = ["wireguard", "masque", "wow", "shard"];
 const AUTO_SCAN_BUDGET_MS: Record<string, number> = { wireguard: 32000, masque: 300000, wow: 55000, shard: 240000 };
 let autoScanAbort = false;
 
+// MTU Automatic Scan (Android MtuAutoScan): when the toggle is on,
+// measure the path MTU right before every connect and apply it to
+// this connect only — the manual per-method value is restored
+// afterwards, never overwritten. A failed scan (ICMP blocked)
+// falls back to the stored/default MTU, exactly like Android.
+const MTU_KEY_BY_PROTOCOL: Record<ProtocolId, string> = {
+  masque: "mtu_masque", wireguard: "mtu_wireguard", wow: "mtu_wow",
+  psiphon: "mtu_psiphon", tor: "mtu_tor", foxy: "foxy_mtu", shard: "mtu_shard",
+};
+async function connectWithMtuScan(
+  invoke: (c: string, args?: Record<string, unknown>) => Promise<unknown>,
+): Promise<void> {
+  if (!getBool("mtu_automatic_scan")) {
+    await invoke("connect_tunnel");
+    return;
+  }
+  const key = MTU_KEY_BY_PROTOCOL[protocol()];
+  const previous = getNumber(key);
+  const previousMirror = key === "foxy_mtu" ? getNumber("mtu_foxy") : null;
+  let scanned: number | null = null;
+  try {
+    scanned = await invoke("mtu_scan") as number;
+  } catch (e) {
+    logEvent(`MTU auto scan found nothing (${String(e)}) — using stored/default MTU`, "warn");
+  }
+  if (scanned === null || !Number.isInteger(scanned) || scanned < 68 || scanned > 1500) {
+    await invoke("connect_tunnel");
+    return;
+  }
+  logEvent(`MTU auto scan ${protocol()} → ${scanned} for this connect`);
+  await setSetting(key, scanned);
+  if (previousMirror !== null) await setSetting("mtu_foxy", scanned);
+  try {
+    await invoke("connect_tunnel");
+  } finally {
+    // Config was projected at connect start; restoring now keeps
+    // the scanned value session-only (Android session record).
+    await setSetting(key, previous);
+    if (previousMirror !== null) await setSetting("mtu_foxy", previousMirror);
+  }
+}
+
 async function runAutoScan(invoke: (c: string) => Promise<unknown>): Promise<void> {
   const before = protocol();
   const start = AUTO_SCAN_LADDER.indexOf(before);
@@ -2234,7 +2337,7 @@ async function runAutoScan(invoke: (c: string) => Promise<unknown>): Promise<voi
     setSetting("default_protocol", toCoreProtocol(rung));
     toast(t("autoScanTrying").replace("{p}", PROTOCOLS.find((p) => p.id === rung)?.label ?? rung));
     render();
-    try { await invoke("connect_tunnel"); } catch { /* failure surfaces via status */ }
+    try { await connectWithMtuScan(invoke); } catch { /* failure surfaces via status */ }
     const deadline = Date.now() + AUTO_SCAN_BUDGET_MS[rung];
     let won = false;
     while (Date.now() < deadline && !autoScanAbort) {
@@ -2264,7 +2367,7 @@ async function toggleTunnel(): Promise<void> {
     } else if (!getBool("auto_scan_done") && getString("tunnel_mode") !== "socks" && AUTO_SCAN_LADDER.includes(protocol())) {
       await runAutoScan(invoke as (c: string) => Promise<unknown>);
     } else {
-      await invoke("connect_tunnel");
+      await connectWithMtuScan(invoke as (c: string) => Promise<unknown>);
     }
     await pollStatus();
   } catch (e) {

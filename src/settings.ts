@@ -47,7 +47,7 @@ export const DEFAULTS: SettingsMap = {
   iran_bypass: false,
   perf_profile: "auto",
   log_level: "info",
-  tun_engine: "legacy",
+  tun_engine: "rust", // Windows ships one bridge (Rust/smoltcp); legacy/zeptun/hev are Android-only
   default_scan: "both",
   default_scan_mode: "balanced",
   endpoint_discovery: "cache",
@@ -91,13 +91,17 @@ export const DEFAULTS: SettingsMap = {
   mtu_tor: 0,
   mtu_foxy: 0,
   mtu_shard: 0,
+  foxy_mtu: 0, // Android FoxySettings key (1280–1500); wins over mtu_foxy when set
   warp_exit_mode_masque: "freedom",
   warp_exit_mode_wireguard: "freedom",
   warp_exit_mode_wow: "freedom",
   warp_exit_custom_masque: "",
   warp_exit_custom_wireguard: "",
   warp_exit_custom_wow: "",
-  warp_exit_chain_mode: "v2ray-over-warp",
+  warp_exit_chain_mode: "v2ray-over-warp", // legacy single key; per-transport below wins when set
+  warp_exit_chain_mode_masque: "",
+  warp_exit_chain_mode_wireguard: "",
+  warp_exit_chain_mode_wow: "",
   identity_method: "masque",
   identity_strategy: "plain",
   foxy_selected_country: "auto",
