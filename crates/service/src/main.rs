@@ -25,6 +25,7 @@ mod routes_win;
 mod service_install;
 mod win_util;
 mod dns_tunnel_transport;
+mod lantern_transport;
 mod foxy_h2;
 mod foxy_transport;
 mod shard_transport;

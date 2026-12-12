@@ -137,3 +137,36 @@ Still partial/missing: live Windows verification of everything
 above, Fastly 406 solver (deliberately not ported), per-app split
 routing (callout driver), Soar client, NoizDNS licence, and the
 user decisions (Psiphon/SHARD/Foxy/Lantern/signing).
+
+## Batch E2 Lantern hardening (2026-12-12)
+
+Lantern stays **partial** (permission decision + opt-in Windows
+spike + Pro sign-in outstanding; counts unchanged). Code-completable
+partials landed: transport split to
+`crates/service/src/lantern_transport.rs` (re-exported for existing
+callers) with fixed-IPC-pipe preflight (refuse to drive an official
+Lantern daemon), daemon-alive checks before/after every CLI step,
+IPC disconnect only for our own live radiance daemon, SOCKS-port
+free check for the legacy engine too, double-start refusal, CLI
+output captured to `lantern-cli.log` with bounded error summaries;
+core `start_gate` classification (Pro / missing engine / partial
+radiance install are distinct honest gates, no silent legacy
+downgrade) + exit-country normalisation; `scripts/build_lantern.py`
+toolchain check, fail-closed pinned-tree verification (env keys,
+CLI flags, Makefile TAGS, GPL-3.0 text, go.mod), pinned-build
+`common.Version` stamp, SHA-256 provenance manifest, `--self-test`.
+Opt-in gate unchanged: default installers contain no Lantern.
+
+## Batch E2-SHARD (2026-12-12, local)
+
+User-supplied node paths implemented end-to-end in the service
+(import file + own subscription URL, precedence over the public
+pool, no silent fallback — ownership decision itself unchanged
+and still gated); parallel slice racing; bounded/atomic/
+validated cache refresh; rotation watchdog; LAN/private traffic
+kept off the node; credential configs deleted after use;
+`fetch_xray.py` hardened (streamed cap, zip safety, PE check,
+`LICENSE` now staged under the name packaging expects).
+Remaining SHARD partials: settings UI for import/subscription,
+real-delay tester wiring, TUN-bridge UDP/DNS semantics, Windows
+runtime verification. Counts above not re-audited in this batch.

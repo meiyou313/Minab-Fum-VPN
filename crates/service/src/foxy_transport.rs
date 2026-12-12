@@ -1,166 +1,376 @@
 //! Foxy transport: Mozilla Guardian/Fastly HTTP/2 CONNECT client
 //! (Android `FoxyTunnel` + `H2UpstreamSession`).
 //!
-//! Implemented: prerequisite gating, control plane over OS curl
-//! (server-list fetch+7d cache, country choice, DoH edge resolve,
-//! Guardian pass mint with activate-retry using the DPAPI token),
-//! and a SOCKS front listener that parses greeting/CONNECT and
-//! refuses honestly until the rustls+h2 data plane lands. FxA
-//! browser sign-in (WebView2 + WebChannel) is still missing, so
-//! `start` never fakes a sign-in or a tunnel (docs/foxy-shard.md).
+//! Implemented: FxA sign-in state from the DPAPI token blob (the
+//! WebView2/WebChannel sign-in itself lives in the app), access
+//! token refresh via the stored refresh token, control plane over
+//! OS curl (server-list fetch + 7-day cache with stale fallback,
+//! country TCP ping for Automatic, DoH edge resolution, Guardian
+//! pass mint with activate-retry and timed re-mint before expiry),
+//! the rustls+h2 data plane (foxy_h2.rs) with edge-candidate
+//! fallback, and a SOCKS front whose reply reflects the real edge
+//! CONNECT verdict. `start` never fakes a sign-in or a tunnel:
+//! Connected is reported only after a data-plane probe through the
+//! front succeeds. The Fastly bot-challenge solver is deliberately
+//! not ported (docs/foxy-shard.md).
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use minab_fum_core::foxy::{
-    choose_country, is_fake_dns_address, is_local_destination, parse_proxy_pass,
-    parse_server_list, GuardianError, ProxyPass, FOXY_SOCKS_PORT, GUARDIAN_BASE,
-    SERVER_LIST_CACHE_SECS, SERVER_LIST_URL,
+    best_pings, choose_country, is_fake_dns_address, is_local_destination, oauth_refresh_body,
+    parse_doh_answers, parse_oauth_tokens, parse_proxy_pass, parse_server_list,
+    pass_refresh_delay_secs, quota_remaining_gib, token_needs_refresh, FoxyCountry, GuardianError,
+    ProxyPass, COUNTRY_PING_TIMEOUT_MS, COUNTRY_PING_TRIES, FOXY_SOCKS_PORT,
+    FXA_OAUTH_TOKEN_FALLBACK, FXA_OAUTH_TOKEN_URL, GUARDIAN_BASE, SERVER_LIST_CACHE_SECS,
+    SERVER_LIST_URL,
 };
 
 use minab_fum_core::{
-    CoreConfig, Protocol, StatusEvent, Transport, TransportError, TransportResult,
-    TransportState, TransportStatus,
+    CoreConfig, Protocol, StatusEvent, Transport, TransportError, TransportResult, TransportState,
+    TransportStatus,
 };
 
-/// HTTPS via OS curl.exe. Returns (status, headers, body).
+/// DPAPI seal/open for the token blob. Windows-only by design:
+/// off Windows this errors honestly instead of storing plaintext
+/// (and lets the crate compile/test on Linux CI hosts).
+#[cfg(windows)]
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    crate::identity::win_crypto::dpapi_protect(plain)
+}
+#[cfg(not(windows))]
+fn dpapi_protect(_plain: &[u8]) -> Result<Vec<u8>, String> {
+    Err("Foxy token storage needs Windows DPAPI".to_string())
+}
+#[cfg(windows)]
+fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
+    crate::identity::win_crypto::dpapi_unprotect(blob)
+}
+#[cfg(not(windows))]
+fn dpapi_unprotect(_blob: &[u8]) -> Result<Vec<u8>, String> {
+    Err("Foxy token storage needs Windows DPAPI".to_string())
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Escape one value for a curl `-K` config file (double-quoted).
+fn curl_config_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Build the curl config fed on stdin. Secrets (Authorization
+/// header, OAuth refresh body) live here, never in argv where any
+/// local process could read them from the command line.
+fn curl_config(
+    method: &str,
+    url: &str,
+    bearer: Option<&str>,
+    accept: &str,
+    json_body: Option<&str>,
+) -> String {
+    let mut cfg = String::new();
+    cfg.push_str("silent\nshow-error\ninclude\n");
+    cfg.push_str("max-time = 30\nconnect-timeout = 12\n");
+    cfg.push_str("proto = \"=https\"\nmax-filesize = 4194304\n");
+    cfg.push_str(&format!("request = \"{}\"\n", curl_config_escape(method)));
+    cfg.push_str(&format!(
+        "header = \"Accept: {}\"\n",
+        curl_config_escape(accept)
+    ));
+    if let Some(token) = bearer {
+        cfg.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            curl_config_escape(token)
+        ));
+    }
+    if let Some(body) = json_body {
+        cfg.push_str("header = \"Content-Type: application/json\"\n");
+        cfg.push_str(&format!("data = \"{}\"\n", curl_config_escape(body)));
+    }
+    cfg.push_str(&format!("url = \"{}\"\n", curl_config_escape(url)));
+    cfg
+}
+
+/// Parse `curl -i` output: skip interim 1xx header blocks (e.g.
+/// 100 Continue), return (status, headers, body) of the final one.
+fn parse_curl_response(text: &str) -> Result<(u16, Vec<(String, String)>, String), String> {
+    let mut rest = text;
+    loop {
+        let (head, body) = rest
+            .split_once("\r\n\r\n")
+            .or_else(|| rest.split_once("\n\n"))
+            .ok_or_else(|| "curl: no HTTP response".to_string())?;
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .ok_or_else(|| "curl: bad status line".to_string())?;
+        if (100..200).contains(&status) && body.starts_with("HTTP/") {
+            rest = body;
+            continue;
+        }
+        let headers = head
+            .lines()
+            .skip(1)
+            .filter_map(|l| {
+                l.split_once(':')
+                    .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            })
+            .collect();
+        return Ok((status, headers, body.to_string()));
+    }
+}
+
+/// HTTPS via OS curl.exe, config (and any secret) on stdin.
+/// Returns (status, headers, body).
 fn https(
     method: &str,
     url: &str,
     bearer: Option<&str>,
     accept: &str,
+    json_body: Option<&str>,
 ) -> Result<(u16, Vec<(String, String)>, String), String> {
-    let mut cmd = Command::new("curl.exe");
-    cmd.args(["-sS", "-i", "--max-time", "30", "--connect-timeout", "12",
-              "-X", method, "-H", &format!("Accept: {accept}")]);
-    if let Some(t) = bearer {
-        cmd.args(["-H", &format!("Authorization: Bearer {t}")]);
+    let mut child = Command::new("curl.exe")
+        .args(["-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(
+            curl_config(method, url, bearer, accept, json_body).as_bytes(),
+        );
     }
-    let out = cmd.arg(url).output().map_err(|e| format!("curl: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let (head, body) = text.split_once("\r\n\r\n").or_else(|| text.split_once("\n\n"))
-        .ok_or_else(|| "curl: no HTTP response".to_string())?;
-    let status: u16 = head.lines().next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse().ok())
-        .ok_or_else(|| "curl: bad status line".to_string())?;
-    let headers = head.lines().skip(1).filter_map(|l| {
-        l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-    }).collect();
-    Ok((status, headers, body.to_string()))
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() && out.stdout.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("curl: {}", err.trim().chars().take(300).collect::<String>()));
+    }
+    parse_curl_response(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Parse a SOCKS5 CONNECT request into `host:port` authority.
-/// Returns (authority, host_for_policy).
+/// Returns (authority, host_for_policy). Strict: port 0, empty or
+/// non-UTF8 domains and stray characters are refused.
 fn parse_socks_connect(buf: &[u8]) -> Option<(String, String)> {
     if buf.len() < 4 || buf[0] != 5 || buf[1] != 1 {
         return None;
     }
-    match buf[3] {
+    let (host, port, authority) = match buf[3] {
         1 if buf.len() >= 10 => {
             let ip = std::net::Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
             let port = u16::from_be_bytes([buf[8], buf[9]]);
-            Some((format!("{ip}:{port}"), ip.to_string()))
+            (ip.to_string(), port, format!("{ip}:{port}"))
         }
         3 if buf.len() > 5 => {
             let len = buf[4] as usize;
-            if buf.len() < 5 + len + 2 {
+            if len == 0 || buf.len() < 5 + len + 2 {
                 return None;
             }
-            let host = String::from_utf8_lossy(&buf[5..5 + len]).into_owned();
+            let host = std::str::from_utf8(&buf[5..5 + len]).ok()?.to_string();
+            if !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                return None;
+            }
             let port = u16::from_be_bytes([buf[5 + len], buf[6 + len]]);
-            Some((format!("{host}:{port}"), host))
+            let authority = format!("{host}:{port}");
+            (host, port, authority)
         }
         4 if buf.len() >= 22 => {
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&buf[4..20]);
             let ip = std::net::Ipv6Addr::from(octets);
             let port = u16::from_be_bytes([buf[20], buf[21]]);
-            Some((format!("[{ip}]:{port}"), ip.to_string()))
+            (ip.to_string(), port, format!("[{ip}]:{port}"))
         }
-        _ => None,
+        _ => return None,
+    };
+    if port == 0 {
+        return None;
     }
+    Some((authority, host))
 }
 
-/// SOCKS front: greeting/CONNECT parse, policy refusal for fake-DNS
-/// and local destinations, otherwise hand the flow to the h2
-/// session (CONNECT to the edge). Success reply is sent before the
-/// pump; an edge refusal closes the flow (documented).
+fn socks_reply(stream: &mut TcpStream, code: u8) {
+    let _ = stream.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
+}
+
+/// One SOCKS client: greeting, exact-length CONNECT request,
+/// policy refusal, then open the edge flow *before* replying so
+/// the reply code is the edge's real verdict.
+fn handle_socks_client(
+    mut stream: TcpStream,
+    runtime: tokio::runtime::Handle,
+    session: Arc<crate::foxy_h2::H2Session>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let mut greeting = [0u8; 2];
+    if stream.read_exact(&mut greeting).is_err() || greeting[0] != 5 {
+        return;
+    }
+    let mut methods = vec![0u8; greeting[1] as usize];
+    if methods.is_empty() || stream.read_exact(&mut methods).is_err() {
+        return;
+    }
+    if !methods.contains(&0) {
+        // No acceptable methods (we only do no-auth on loopback).
+        let _ = stream.write_all(&[5, 0xFF]);
+        return;
+    }
+    if stream.write_all(&[5, 0]).is_err() {
+        return;
+    }
+    let mut head = [0u8; 4];
+    if stream.read_exact(&mut head).is_err() || head[0] != 5 {
+        return;
+    }
+    if head[1] != 1 {
+        // Only CONNECT; UDP ASSOCIATE/BIND are not offered (the
+        // TUN bridge needs fake-IP semantics first, see docs).
+        socks_reply(&mut stream, 0x07);
+        return;
+    }
+    let mut request = head.to_vec();
+    let addr_len = match head[3] {
+        1 => 4 + 2,
+        4 => 16 + 2,
+        3 => {
+            let mut len = [0u8; 1];
+            if stream.read_exact(&mut len).is_err() {
+                return;
+            }
+            request.push(len[0]);
+            len[0] as usize + 2
+        }
+        _ => {
+            socks_reply(&mut stream, 0x08);
+            return;
+        }
+    };
+    let mut addr = vec![0u8; addr_len];
+    if stream.read_exact(&mut addr).is_err() {
+        return;
+    }
+    request.extend_from_slice(&addr);
+    let Some((authority, host)) = parse_socks_connect(&request) else {
+        socks_reply(&mut stream, 0x01);
+        return;
+    };
+    if is_fake_dns_address(&host) || is_local_destination(&host) {
+        socks_reply(&mut stream, 0x02);
+        return;
+    }
+    // Open first, reply second: no fake SOCKS success.
+    let flow = match runtime.block_on(session.open_flow(&authority)) {
+        Ok(flow) => flow,
+        Err(e) => {
+            socks_reply(&mut stream, e.socks_reply());
+            return;
+        }
+    };
+    if stream
+        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+        .is_err()
+    {
+        return;
+    }
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_nonblocking(true);
+    runtime.spawn(async move {
+        if let Ok(client) = tokio::net::TcpStream::from_std(stream) {
+            let _ = session.pump_opened(flow, client).await;
+        }
+    });
+}
+
+/// SOCKS front listener. Reports bind success/failure on `bound`
+/// so `start` cannot mistake another process's listener (or a
+/// stale front) for ours during the data-plane probe.
 fn run_socks_front(
     stop: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
     session: Arc<crate::foxy_h2::H2Session>,
+    bound: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
     let listener = match TcpListener::bind(("127.0.0.1", FOXY_SOCKS_PORT)) {
-        Ok(l) => l,
-        Err(_) => return,
+        Ok(l) => {
+            let _ = bound.send(Ok(()));
+            l
+        }
+        Err(e) => {
+            let _ = bound.send(Err(format!(
+                "foxy SOCKS front bind 127.0.0.1:{FOXY_SOCKS_PORT}: {e}"
+            )));
+            return;
+        }
     };
     let _ = listener.set_nonblocking(true);
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((stream, _)) => {
                 let runtime = runtime.clone();
                 let session = session.clone();
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 512];
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    if stream.read(&mut buf).unwrap_or(0) < 2 || buf[0] != 5 {
-                        return;
-                    }
-                    let _ = stream.write_all(&[5, 0]);
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let Some((authority, host)) = parse_socks_connect(&buf[..n]) else {
-                        let _ = stream.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
-                        return;
-                    };
-                    if is_fake_dns_address(&host) || is_local_destination(&host) {
-                        let _ = stream.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
-                        return;
-                    }
-                    if stream
-                        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
-                        .is_err()
-                    {
-                        return;
-                    }
-                    let _ = stream.set_read_timeout(None);
-                    let _ = stream.set_nonblocking(true);
-                    runtime.spawn(async move {
-                        match tokio::net::TcpStream::from_std(stream) {
-                            Ok(client) => {
-                                let _ = session.pump_flow(authority, client).await;
-                            }
-                            Err(_) => {}
-                        }
-                    });
-                });
+                std::thread::spawn(move || handle_socks_client(stream, runtime, session));
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
 }
 
 #[cfg(test)]
-mod socks_tests {
-    use super::parse_socks_connect;
+mod transport_tests {
+    use super::*;
 
     #[test]
-    fn parse_targets() {
+    fn parse_socks_targets_strict() {
         let mut domain = vec![5, 1, 0, 3, 11];
         domain.extend_from_slice(b"example.com");
         domain.extend_from_slice(&443u16.to_be_bytes());
-        assert_eq!(
-            parse_socks_connect(&domain).unwrap().0,
-            "example.com:443"
-        );
+        assert_eq!(parse_socks_connect(&domain).unwrap().0, "example.com:443");
         let v4 = [5, 1, 0, 1, 1, 2, 3, 4, 0, 80];
         assert_eq!(parse_socks_connect(&v4).unwrap().0, "1.2.3.4:80");
         assert!(parse_socks_connect(&[5, 3, 0, 1]).is_none());
+        // Port 0, empty domain, bad UTF-8, space in domain.
+        assert!(parse_socks_connect(&[5, 1, 0, 1, 1, 2, 3, 4, 0, 0]).is_none());
+        assert!(parse_socks_connect(&[5, 1, 0, 3, 0, 0, 80]).is_none());
+        assert!(parse_socks_connect(&[5, 1, 0, 3, 2, 0xFF, 0xFE, 0, 80]).is_none());
+        assert!(parse_socks_connect(&[5, 1, 0, 3, 3, b'a', b' ', b'b', 0, 80]).is_none());
+    }
+
+    #[test]
+    fn curl_response_skips_interim_and_config_escapes() {
+        let text = "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\nx-quota-remaining: 5\r\n\r\n{\"ok\":true}";
+        let (status, headers, body) = parse_curl_response(text).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(headers[0].0, "x-quota-remaining");
+        assert_eq!(body, "{\"ok\":true}");
+        let cfg = curl_config(
+            "POST",
+            "https://example.com/token",
+            Some("tok\"en"),
+            "application/json",
+            Some("{\"a\":\"b\\\\c\"}"),
+        );
+        assert!(cfg.contains("Authorization: Bearer tok\\\"en"));
+        assert!(cfg.contains("proto = \"=https\""));
+        assert!(cfg.contains("data = \"{\\\"a\\\":\\\"b\\\\\\\\c\\\"}\""));
     }
 }
 
@@ -182,10 +392,295 @@ impl FoxyPaths {
         FoxyPaths { data_dir }
     }
 
-    /// DPAPI-protected token blob (written by the sign-in flow
-    /// when it lands; plaintext tokens are never accepted).
+    /// DPAPI-protected token blob; plaintext tokens never accepted.
     fn token_blob(&self) -> PathBuf {
         self.data_dir.join("tokens.dpapi")
+    }
+
+    fn read_token_blob(&self) -> Result<serde_json::Value, String> {
+        let blob = std::fs::read(self.token_blob())
+            .map_err(|e| format!("read token blob: {e}"))?;
+        let plain = dpapi_unprotect(&blob)?;
+        serde_json::from_slice(&plain).map_err(|e| format!("token blob JSON: {e}"))
+    }
+
+    pub fn store_tokens(
+        &self,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        expires_in_secs: u64,
+    ) -> Result<(), String> {
+        if access_token.trim().is_empty() {
+            return Err("empty Foxy access token".to_string());
+        }
+        let plain = serde_json::json!({
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_in_secs": expires_in_secs,
+            "stored_at_unix": now_unix(),
+        })
+        .to_string();
+        let sealed = dpapi_protect(plain.as_bytes())?;
+        std::fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("foxy data dir: {e}"))?;
+        std::fs::write(self.token_blob(), sealed)
+            .map_err(|e| format!("write foxy token blob: {e}"))?;
+        let _ = std::fs::remove_file(self.data_dir.join("pending.dpapi"));
+        Ok(())
+    }
+
+    /// Stored access token, refreshed via the OAuth refresh token
+    /// when expired/near expiry (primary + fallback token endpoint).
+    /// A failed refresh only fails the call if the old token is
+    /// actually expired; otherwise the old token is used.
+    fn access_token(&self) -> Result<String, String> {
+        let value = self.read_token_blob()?;
+        let access = value
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "token blob has no access_token".to_string())?
+            .to_string();
+        let stored_at = value.get("stored_at_unix").and_then(|v| v.as_i64()).unwrap_or(0);
+        let expires_in = value
+            .get("expires_in_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let refresh = value
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        if !token_needs_refresh(stored_at, expires_in, now_unix()) {
+            return Ok(access);
+        }
+        let Some(refresh) = refresh else {
+            return Err(
+                "Foxy access token expired and no refresh token stored; sign in again"
+                    .to_string(),
+            );
+        };
+        let body = oauth_refresh_body(&refresh);
+        let mut last_err = String::new();
+        for url in [FXA_OAUTH_TOKEN_URL, FXA_OAUTH_TOKEN_FALLBACK] {
+            match https("POST", url, None, "application/json", Some(&body)) {
+                Ok((200, _, resp)) => match parse_oauth_tokens(&resp) {
+                    Ok(tokens) => {
+                        let keep_refresh =
+                            tokens.refresh_token.as_deref().or(Some(refresh.as_str()));
+                        self.store_tokens(
+                            &tokens.access_token,
+                            keep_refresh,
+                            tokens.expires_in_secs,
+                        )?;
+                        return Ok(tokens.access_token);
+                    }
+                    Err(e) => last_err = e,
+                },
+                Ok((status, _, _)) => last_err = format!("token refresh HTTP {status}"),
+                Err(e) => last_err = e,
+            }
+        }
+        if now_unix() >= stored_at + expires_in as i64 {
+            Err(format!(
+                "Foxy access token expired and refresh failed ({last_err}); sign in again"
+            ))
+        } else {
+            Ok(access)
+        }
+    }
+
+    /// Server list with 7-day cache (Android ServerListClient).
+    /// A failed refresh falls back to the stale cache instead of
+    /// failing the connect; writes are atomic (tmp + rename).
+    fn server_list(&self) -> Result<Vec<FoxyCountry>, String> {
+        let cache = self.data_dir.join("serverlist.json");
+        let fresh = std::fs::metadata(&cache)
+            .and_then(|m| m.modified())
+            .map(|t| {
+                t.elapsed()
+                    .map(|d| d.as_secs() < SERVER_LIST_CACHE_SECS)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !fresh {
+            if let Ok((200, _, body)) =
+                https("GET", SERVER_LIST_URL, None, "application/json", None)
+            {
+                if parse_server_list(&body).is_ok() {
+                    let _ = std::fs::create_dir_all(&self.data_dir);
+                    let tmp = self.data_dir.join("serverlist.json.tmp");
+                    if std::fs::write(&tmp, &body).is_ok() {
+                        let _ = std::fs::rename(&tmp, &cache);
+                    }
+                }
+            }
+        }
+        let body = std::fs::read_to_string(&cache)
+            .map_err(|e| format!("server list unavailable: {e}"))?;
+        parse_server_list(&body)
+    }
+
+    /// Guardian pass mint; 401/403 -> activate once -> retry
+    /// (Android mintPass). A failed activation is reported, not
+    /// silently retried into the same 401.
+    fn mint_pass(&self, access_token: &str) -> Result<ProxyPass, String> {
+        let token_url = format!("{GUARDIAN_BASE}/api/v1/fpn/token");
+        let attempt = |t: &str| -> Result<ProxyPass, GuardianError> {
+            let (status, headers, body) =
+                https("POST", &token_url, Some(t), "application/json", None)
+                    .map_err(GuardianError::Malformed)?;
+            parse_proxy_pass(status, &body, &|name| {
+                headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+            })
+        };
+        match attempt(access_token) {
+            Ok(pass) => Ok(pass),
+            Err(GuardianError::TokenInvalid) => {
+                let (status, _, _) = https(
+                    "POST",
+                    &format!("{GUARDIAN_BASE}/api/v1/fpn/activate"),
+                    Some(access_token),
+                    "application/json",
+                    None,
+                )
+                .map_err(|e| format!("guardian activate: {e}"))?;
+                if !(200..300).contains(&status) {
+                    return Err(format!(
+                        "guardian activate HTTP {status}; account may need \
+                         Mozilla VPN activation or a fresh sign-in"
+                    ));
+                }
+                attempt(access_token)
+                    .map_err(|e| format!("guardian mint after activate: {e:?}"))
+            }
+            Err(GuardianError::QuotaExceeded) => {
+                Err("guardian quota exceeded (HTTP 429)".to_string())
+            }
+            Err(e) => Err(format!("guardian mint: {e:?}")),
+        }
+    }
+
+    /// DoH edge resolution (Android FoxyDohDnsClient): validated
+    /// A+AAAA answers via Cloudflare JSON DoH.
+    fn doh_resolve(&self, host: &str) -> Vec<IpAddr> {
+        if !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return Vec::new();
+        }
+        let mut out: Vec<IpAddr> = Vec::new();
+        for rtype in ["A", "AAAA"] {
+            let url =
+                format!("https://cloudflare-dns.com/dns-query?name={host}&type={rtype}");
+            if let Ok((200, _, body)) =
+                https("GET", &url, None, "application/dns-json", None)
+            {
+                for ip in parse_doh_answers(&body) {
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// TCP-connect ping per country for Automatic selection: up to
+/// `COUNTRY_PING_TRIES` candidates per country, countries measured
+/// in parallel. Edge hostnames resolve via the system resolver
+/// here (the chosen edge itself is then DoH-resolved); a country
+/// that never answers simply has no ping and cannot be picked.
+fn measure_country_pings(countries: &[FoxyCountry]) -> HashMap<String, i64> {
+    let attempts: Vec<(String, Option<i64>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = countries
+            .iter()
+            .take(64)
+            .map(|country| {
+                scope.spawn(move || {
+                    let mut results = Vec::new();
+                    for candidate in country.candidates.iter().take(COUNTRY_PING_TRIES) {
+                        let port = if candidate.port == 0 { 443 } else { candidate.port };
+                        let started = Instant::now();
+                        let ping = (candidate.host.as_str(), port)
+                            .to_socket_addrs()
+                            .ok()
+                            .and_then(|mut addrs| addrs.next())
+                            .and_then(|addr| {
+                                TcpStream::connect_timeout(
+                                    &addr,
+                                    Duration::from_millis(COUNTRY_PING_TIMEOUT_MS),
+                                )
+                                .ok()
+                            })
+                            .map(|_| started.elapsed().as_millis() as i64);
+                        results.push((country.code.clone(), ping));
+                        if ping.is_some() {
+                            break;
+                        }
+                    }
+                    results
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    best_pings(&attempts)
+}
+
+/// Re-mint the Guardian pass before expiry (and immediately when
+/// the session latches 401/403/407), updating the bearer on the
+/// live session. Repeated mint failure marks the session dead so
+/// status stops claiming Connected.
+async fn pass_refresh_loop(
+    paths: FoxyPaths,
+    session: Arc<crate::foxy_h2::H2Session>,
+    stop: Arc<AtomicBool>,
+    mut expires_at: Option<i64>,
+) {
+    let mut failures = 0u32;
+    loop {
+        let delay = pass_refresh_delay_secs(expires_at, now_unix()).unwrap_or(3600);
+        // Sleep in short chunks so stop/latch are noticed promptly.
+        let mut waited = 0u64;
+        while waited < delay && !stop.load(Ordering::Relaxed) && !session.is_latched() {
+            let chunk = (delay - waited).min(30);
+            tokio::time::sleep(Duration::from_secs(chunk)).await;
+            waited += chunk;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let paths2 = paths.clone();
+        let minted = tokio::task::spawn_blocking(move || {
+            let token = paths2.access_token()?;
+            paths2.mint_pass(&token)
+        })
+        .await;
+        match minted {
+            Ok(Ok(pass)) => {
+                failures = 0;
+                expires_at = pass.expires_at;
+                session.update_bearer(pass.token);
+                session.clear_latch();
+            }
+            _ => {
+                failures += 1;
+                if failures >= 5 {
+                    session.mark_dead();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        }
     }
 }
 
@@ -223,105 +718,16 @@ impl FoxyTransport {
         }
     }
 
-    fn access_token(&self) -> Result<String, String> {
-        let blob = std::fs::read(self.paths.token_blob())
-            .map_err(|e| format!("read token blob: {e}"))?;
-        let plain = crate::identity::win_crypto::dpapi_unprotect(&blob)?;
-        let value: serde_json::Value = serde_json::from_slice(&plain)
-            .map_err(|e| format!("token blob JSON: {e}"))?;
-        value.get("access_token").and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .ok_or_else(|| "token blob has no access_token".to_string())
-    }
-
-    /// Server list with 7-day cache (Android ServerListClient).
-    fn server_list(&self) -> Result<Vec<minab_fum_core::foxy::FoxyCountry>, String> {
-        let cache = self.paths.data_dir.join("serverlist.json");
-        let fresh = std::fs::metadata(&cache)
-            .and_then(|m| m.modified())
-            .map(|t| t.elapsed().map(|d| d.as_secs() < SERVER_LIST_CACHE_SECS).unwrap_or(false))
-            .unwrap_or(false);
-        if !fresh {
-            let (status, _, body) = https("GET", SERVER_LIST_URL, None, "application/json")?;
-            if status == 200 && parse_server_list(&body).is_ok() {
-                let _ = std::fs::create_dir_all(&self.paths.data_dir);
-                let _ = std::fs::write(&cache, &body);
-            }
-        }
-        let body = std::fs::read_to_string(&cache)
-            .map_err(|e| format!("server list unavailable: {e}"))?;
-        parse_server_list(&body)
-    }
-
-    /// Guardian pass mint; 401/403 -> activate once -> retry
-    /// (Android mintPass).
-    fn mint_pass(&self, access_token: &str) -> Result<ProxyPass, String> {
-        let token_url = format!("{GUARDIAN_BASE}/api/v1/fpn/token");
-        let attempt = |t: &str| -> Result<ProxyPass, GuardianError> {
-            let (status, headers, body) = https("POST", &token_url, Some(t), "application/json")
-                .map_err(GuardianError::Malformed)?;
-            parse_proxy_pass(status, &body, &|name| {
-                headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v.clone())
-            })
-        };
-        match attempt(access_token) {
-            Ok(pass) => Ok(pass),
-            Err(GuardianError::TokenInvalid) => {
-                let _ = https("POST", &format!("{GUARDIAN_BASE}/api/v1/fpn/activate"),
-                              Some(access_token), "application/json");
-                attempt(access_token).map_err(|e| format!("guardian mint after activate: {e:?}"))
-            }
-            Err(e) => Err(format!("guardian mint: {e:?}")),
-        }
-    }
-
-    /// DoH edge resolution (Android FoxyDohDnsClient): A records
-    /// for the edge host via Cloudflare JSON DoH.
-    fn doh_resolve(&self, host: &str) -> Vec<String> {
-        let url = format!("https://cloudflare-dns.com/dns-query?name={host}&type=A");
-        let Ok((200, _, body)) = https("GET", &url, None, "application/dns-json") else {
-            return Vec::new();
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
-            return Vec::new();
-        };
-        value.get("Answer").and_then(|a| a.as_array())
-            .map(|answers| answers.iter()
-                .filter(|a| a.get("type").and_then(|t| t.as_u64()) == Some(1))
-                .filter_map(|a| a.get("data").and_then(|d| d.as_str()).map(|s| s.to_string()))
-                .collect())
-            .unwrap_or_default()
-    }
-
     /// Store OAuth tokens from the app sign-in flow, DPAPI-sealed
-    /// under the service account (same blob `access_token` reads).
+    /// under the service account.
     pub fn store_tokens(
         &self,
         access_token: &str,
         refresh_token: Option<&str>,
         expires_in_secs: u64,
     ) -> Result<(), String> {
-        if access_token.trim().is_empty() {
-            return Err("empty Foxy access token".to_string());
-        }
-        let plain = serde_json::json!({
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-            "expires_in_secs": expires_in_secs,
-            "stored_at_unix": std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-        })
-        .to_string();
-        let sealed = crate::identity::win_crypto::dpapi_protect(plain.as_bytes())?;
-        std::fs::create_dir_all(&self.paths.data_dir)
-            .map_err(|e| format!("foxy data dir: {e}"))?;
-        std::fs::write(self.paths.token_blob(), sealed)
-            .map_err(|e| format!("write foxy token blob: {e}"))?;
-        let _ = std::fs::remove_file(self.paths.data_dir.join("pending.dpapi"));
-        Ok(())
+        self.paths
+            .store_tokens(access_token, refresh_token, expires_in_secs)
     }
 
     pub fn sign_out(&self) -> Result<(), String> {
@@ -362,76 +768,128 @@ impl Transport for FoxyTransport {
                 "Foxy sign-in is pending verification; no tunnel was started".to_string(),
             )),
             FoxySignIn::Active => {
-                // Control plane first: proves account + pass + edge
-                // before naming the missing data plane honestly.
-                let token = self.access_token().map_err(TransportError::Failed)?;
-                let countries = self.server_list().map_err(TransportError::Failed)?;
+                // A restart must not leave the old front/session
+                // answering the probe for the new attempt.
+                let _ = self.stop();
+                let token = self.paths.access_token().map_err(TransportError::Failed)?;
+                let countries = self.paths.server_list().map_err(TransportError::Failed)?;
                 let pinned = config.foxy.country();
-                let country = choose_country(
-                    &countries, pinned.as_deref(), &std::collections::HashMap::new(),
-                ).map_err(TransportError::Failed)?;
-                let pass = self.mint_pass(&token).map_err(TransportError::Failed)?;
-                let edge = country.candidates.first().cloned().ok_or_else(|| {
-                    TransportError::Failed("Foxy country has no edge candidate".into())
-                })?;
-                let edge_host = edge.host.clone();
-                let edge_port = if edge.port == 0 { 443 } else { edge.port };
-                let edge_ips = self.doh_resolve(&edge_host);
-                let addr: std::net::SocketAddr = edge_ips
-                    .first()
-                    .and_then(|ip| format!("{ip}:{edge_port}").parse().ok())
-                    .or_else(|| {
-                        std::net::ToSocketAddrs::to_socket_addrs(&(
-                            edge_host.as_str(),
-                            edge_port,
-                        ))
-                        .ok()
-                        .and_then(|mut it| it.next())
-                    })
-                    .ok_or_else(|| {
-                        TransportError::Failed(format!(
-                            "could not resolve Foxy edge {edge_host}"
-                        ))
-                    })?;
+                let pings = if pinned.is_none() {
+                    measure_country_pings(&countries)
+                } else {
+                    HashMap::new()
+                };
+                let country = choose_country(&countries, pinned.as_deref(), &pings)
+                    .map_err(TransportError::Failed)?
+                    .clone();
+                let pass = self.paths.mint_pass(&token).map_err(TransportError::Failed)?;
+                if country.candidates.is_empty() {
+                    return Err(TransportError::Failed(
+                        "Foxy country has no edge candidate".into(),
+                    ));
+                }
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
                     .build()
                     .map_err(|e| TransportError::Failed(format!("foxy runtime: {e}")))?;
                 let settings = config.foxy.normalised();
-                let session = runtime
-                    .block_on(crate::foxy_h2::connect_session(
-                        addr,
-                        &edge_host,
-                        pass.token.clone(),
-                        settings.tls_split_mode,
-                        settings.multiplex_streams,
-                    ))
-                    .map_err(TransportError::Failed)?;
-                let session = Arc::new(session);
+                // Try every candidate (and its DoH addresses) until
+                // one completes TLS+h2; first candidate is not
+                // assumed healthy.
+                let mut session = None;
+                let mut edge_host = String::new();
+                let mut last_err = String::new();
+                'candidates: for candidate in &country.candidates {
+                    let port = if candidate.port == 0 { 443 } else { candidate.port };
+                    let mut addrs: Vec<SocketAddr> = self
+                        .paths
+                        .doh_resolve(&candidate.host)
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect();
+                    if addrs.is_empty() {
+                        if let Ok(resolved) =
+                            (candidate.host.as_str(), port).to_socket_addrs()
+                        {
+                            addrs = resolved.collect();
+                        }
+                    }
+                    if addrs.is_empty() {
+                        last_err = format!("could not resolve Foxy edge {}", candidate.host);
+                        continue;
+                    }
+                    for addr in addrs.into_iter().take(4) {
+                        match runtime.block_on(crate::foxy_h2::connect_session(
+                            addr,
+                            &candidate.host,
+                            pass.token.clone(),
+                            settings.tls_split_mode,
+                            settings.multiplex_streams,
+                        )) {
+                            Ok(established) => {
+                                edge_host = candidate.host.clone();
+                                session = Some(Arc::new(established));
+                                break 'candidates;
+                            }
+                            Err(e) => last_err = e,
+                        }
+                    }
+                }
+                let Some(session) = session else {
+                    return Err(TransportError::Failed(format!(
+                        "Foxy edge connect failed for {}: {last_err}",
+                        country.code
+                    )));
+                };
                 let stop = Arc::new(AtomicBool::new(false));
-                let flag = stop.clone();
-                let handle = runtime.handle().clone();
-                let front_session = session.clone();
-                std::thread::spawn(move || run_socks_front(flag, handle, front_session));
+                let (bound_tx, bound_rx) = std::sync::mpsc::channel();
+                {
+                    let flag = stop.clone();
+                    let handle = runtime.handle().clone();
+                    let front_session = session.clone();
+                    std::thread::spawn(move || {
+                        run_socks_front(flag, handle, front_session, bound_tx)
+                    });
+                }
+                match bound_rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(TransportError::Failed(e)),
+                    Err(_) => {
+                        stop.store(true, Ordering::Relaxed);
+                        return Err(TransportError::Failed(
+                            "foxy SOCKS front did not start".to_string(),
+                        ));
+                    }
+                }
+                runtime.spawn(pass_refresh_loop(
+                    self.paths.clone(),
+                    session.clone(),
+                    stop.clone(),
+                    pass.expires_at,
+                ));
                 self.front_stop = Some(stop);
                 self.session = Some(session);
                 self.runtime = Some(runtime);
                 // Connected only after real bytes through the front.
-                std::thread::sleep(Duration::from_millis(300));
                 match crate::supervisor::probe_data_plane(
-                    std::net::SocketAddr::from(([127, 0, 0, 1], FOXY_SOCKS_PORT)),
+                    SocketAddr::from(([127, 0, 0, 1], FOXY_SOCKS_PORT)),
                     Duration::from_secs(20),
                 ) {
                     crate::supervisor::ProbeOutcome::DataPlaneOk { .. } => {
                         self.state = TransportState::Connected;
                         self.connected_at = Some(Instant::now());
+                        let quota = match quota_remaining_gib(&pass.quota) {
+                            Some(gib) => format!("{gib:.1} GiB quota left"),
+                            None => "unlimited quota".to_string(),
+                        };
+                        let ping = pings
+                            .get(&country.code)
+                            .map(|p| format!(", ping {p} ms"))
+                            .unwrap_or_default();
                         self.message = Some(format!(
-                            "Foxy connected: {} via {} ({} edge IPs), pass expires {:?}",
-                            country.code,
-                            edge_host,
-                            edge_ips.len(),
-                            pass.expires_at
+                            "Foxy connected: {} via {edge_host}{ping}, {quota}",
+                            country.code
                         ));
                         Ok(())
                     }
@@ -450,7 +908,9 @@ impl Transport for FoxyTransport {
         if let Some(stop) = self.front_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
-        self.session = None;
+        if let Some(session) = self.session.take() {
+            session.mark_dead();
+        }
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(Duration::from_secs(2));
         }
@@ -460,6 +920,35 @@ impl Transport for FoxyTransport {
     }
 
     fn poll_status(&mut self) -> TransportStatus {
+        if self.state == TransportState::Connected {
+            match &self.session {
+                Some(session) if !session.is_alive() => {
+                    self.state = TransportState::Failed;
+                    self.message = Some(
+                        "Foxy h2 session died (edge closed or keepalive \
+                         unanswered); reconnect required"
+                            .to_string(),
+                    );
+                }
+                Some(session) if session.is_latched() => {
+                    self.state = TransportState::Degraded;
+                    self.message = Some(
+                        "Foxy pass rejected by edge; re-minting a fresh pass"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
+        } else if self.state == TransportState::Degraded {
+            // Recover once the refresh loop clears the latch.
+            if let Some(session) = &self.session {
+                if !session.is_alive() {
+                    self.state = TransportState::Failed;
+                } else if !session.is_latched() {
+                    self.state = TransportState::Connected;
+                }
+            }
+        }
         TransportStatus {
             state: self.state,
             session_secs: self

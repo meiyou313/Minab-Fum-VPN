@@ -1,12 +1,12 @@
-//! DNS-tunnel + Lantern service transports.
+//! DNS-tunnel service transports (Lantern lives in
+//! lantern_transport.rs and is re-exported below for callers).
 //!
 //! Supervision: spawn the staged engine sidecar (Master/Storm/
 //! Cotten with generated TOML, dnstt/VayDNS/NoizDNS with argv,
 //! Soar client), wait for its loopback SOCKS, and report Connected
 //! only after the shared data-plane probe returns real bytes.
 //! +SSH variants layer Windows OpenSSH dynamic forwarding over the
-//! tunnel's TCP forward. Lantern: radiance daemon (SOCKS env) or
-//! legacy headless argv, same probe gate. Missing material/engine
+//! tunnel's TCP forward. Missing material/engine
 //! stays honest NotImplemented. See docs/dns-tunnels.md.
 
 use std::net::SocketAddr;
@@ -15,18 +15,18 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use minab_fum_core::dns_tunnel::{
-    DnsTunnelMethod, EngineFamily, ResolverTransport, DNS_TUNNEL_SOCKS_PORT,
+    parse_ssh_keyscan_line, ssh_fingerprint_matches, ssh_host_key_fingerprint,
+    DnsTunnelMethod, EngineFamily, DNS_TUNNEL_SOCKS_PORT,
     DNS_TUNNEL_SSH_SOCKS_PORT,
-};
-use minab_fum_core::lantern::{
-    LANTERN_CLI_EXE, LANTERN_SOCKS_PORT, LANTERND_EXE, RADIANCE_ENV_REMOVE,
 };
 
 use crate::supervisor::{probe_data_plane, ProbeOutcome};
 
+pub use crate::lantern_transport::LanternTransport;
+
 /// Wait until the sidecar SOCKS proves the data plane, the child
 /// dies, or the budget expires. Connected requires real bytes.
-fn await_data_plane(
+pub(crate) fn await_data_plane(
     child: &mut Child,
     port: u16,
     budget: Duration,
@@ -49,22 +49,158 @@ fn await_data_plane(
     }
 }
 
+fn child_exited(child: &mut Child) -> Option<String> {
+    match child.try_wait() {
+        Ok(Some(status)) => Some(status.to_string()),
+        _ => None,
+    }
+}
+
+/// await_data_plane with a second liveness anchor (the ssh leg in
+/// +SSH variants): either child dying fails fast instead of
+/// burning the whole probe budget. The 3-arg form above stays for
+/// the Lantern transport.
+fn await_data_plane_pair(
+    child: &mut Child,
+    second: Option<&mut Child>,
+    port: u16,
+    budget: Duration,
+) -> Result<(Option<String>, Option<String>, u32), String> {
+    let deadline = Instant::now() + budget;
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut second = second;
+    loop {
+        if let Some(status) = child_exited(child) {
+            return Err(format!("engine exited early ({status})"));
+        }
+        if let Some(ssh) = second.as_deref_mut() {
+            if let Some(status) = child_exited(ssh) {
+                return Err(format!("ssh leg exited early ({status})"));
+            }
+        }
+        match probe_data_plane(addr, Duration::from_secs(8)) {
+            ProbeOutcome::DataPlaneOk { exit_ip, exit_country, latency_ms } => {
+                return Ok((exit_ip, exit_country, latency_ms));
+            }
+            _ if Instant::now() >= deadline => {
+                return Err("engine SOCKS never proved the data plane".to_string());
+            }
+            _ => std::thread::sleep(Duration::from_secs(2)),
+        }
+    }
+}
+
 fn spawn_engine(binary: &PathBuf, args: &[String], cwd: &PathBuf) -> Result<Child, String> {
+    // Engine output goes to a log in the service data dir instead
+    // of /dev/null: a failed resolver scan or bad config is
+    // otherwise undiagnosable. (Master-lineage key material lives
+    // in client_config.toml, not in argv/logs by design.)
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(cwd.join("engine.log"))
+        .ok();
+    let (stdout, stderr) = match log {
+        Some(file) => match file.try_clone() {
+            Ok(clone) => (Stdio::from(file), Stdio::from(clone)),
+            Err(_) => (Stdio::null(), Stdio::null()),
+        },
+        None => (Stdio::null(), Stdio::null()),
+    };
     Command::new(binary)
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", binary.display()))
+}
+
+/// Refuse to start when our loopback port is already taken: the
+/// probe could otherwise prove someone else's SOCKS and report a
+/// fake Connected, and the engine would fail to bind obscurely.
+fn ensure_port_free(port: u16) -> Result<(), String> {
+    std::net::TcpListener::bind(("127.0.0.1", port))
+        .map(|_| ())
+        .map_err(|_| format!("loopback port {port} already in use"))
+}
+
+/// Wait for the engine's loopback listener before layering ssh
+/// over it (ssh would otherwise race the bind and exit refused).
+fn wait_for_listen(child: &mut Child, port: u16, budget: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + budget;
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    loop {
+        if let Some(status) = child_exited(child) {
+            return Err(format!("engine exited early ({status})"));
+        }
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("engine never listened on 127.0.0.1:{port}"));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Pick the SSH host key to pin from ssh-keyscan output.
+/// A user-supplied fingerprint must match a scanned key; a stored
+/// TOFU pin must still match; with neither, the strongest scanned
+/// key becomes the TOFU pin (returned for persisting). The tunnel
+/// leg itself is already authenticated by the engine's server
+/// key, so first-use pinning here is defence in depth, and every
+/// later connect is strictly verified against the pin.
+fn select_host_key(
+    keyscan_output: &str,
+    supplied_pin: &str,
+    tofu_pin: Option<&str>,
+) -> Result<(String, String, Option<String>), String> {
+    let mut keys: Vec<(String, String, String)> = Vec::new(); // type, blob, fingerprint
+    for line in keyscan_output.lines() {
+        if let Some((_host, key_type, blob)) = parse_ssh_keyscan_line(line) {
+            if let Some(fp) = ssh_host_key_fingerprint(&blob) {
+                keys.push((key_type, blob, fp));
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Err("ssh-keyscan returned no host keys".to_string());
+    }
+    let pin = if !supplied_pin.trim().is_empty() {
+        Some(supplied_pin.trim())
+    } else {
+        tofu_pin
+    };
+    if let Some(pin) = pin {
+        for (key_type, blob, fp) in &keys {
+            if ssh_fingerprint_matches(pin, fp) {
+                return Ok((key_type.clone(), blob.clone(), None));
+            }
+        }
+        return Err(format!(
+            "SSH host key fingerprint mismatch: pinned {pin}, server presented {}",
+            keys.iter()
+                .map(|k| k.2.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for preferred in ["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512", "ssh-rsa"] {
+        if let Some((key_type, blob, fp)) = keys.iter().find(|k| k.0 == preferred) {
+            return Ok((key_type.clone(), blob.clone(), Some(fp.clone())));
+        }
+    }
+    let (key_type, blob, fp) = &keys[0];
+    Ok((key_type.clone(), blob.clone(), Some(fp.clone())))
 }
 use minab_fum_core::{
     CoreConfig, Protocol, StatusEvent, Transport, TransportError, TransportResult,
     TransportState, TransportStatus,
 };
 
-fn data_base() -> PathBuf {
+pub(crate) fn data_base() -> PathBuf {
     std::env::var_os("MINAB_FUM_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -127,6 +263,128 @@ impl DnsTunnelTransport {
         }
     }
 
+    /// Layer ssh -D over the engine's TCP forward: wait for the
+    /// forward to listen, pin/verify the SSH host key through the
+    /// tunnel (ssh-keyscan), then spawn ssh with strict checking
+    /// against a service-owned known_hosts. Previously the
+    /// fingerprint setting was read but never verified and
+    /// BatchMode ssh died on the unknown host key.
+    fn start_ssh_leg(
+        &mut self,
+        engine: &mut Child,
+        config: &CoreConfig,
+        ssh_key: &PathBuf,
+    ) -> Result<(), String> {
+        let settings = &config.dns_tunnel;
+        let ssh = &settings.ssh;
+        wait_for_listen(engine, DNS_TUNNEL_SOCKS_PORT, Duration::from_secs(60))?;
+        // The DNS tunnel session itself may take a while to come
+        // up; retry keyscan while the engine stays alive.
+        let pin_file = self.paths.data_dir.join("ssh_host_key.pin");
+        let tofu = std::fs::read_to_string(&pin_file)
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(150);
+        let (key_type, blob, new_tofu) = loop {
+            if let Some(status) = child_exited(engine) {
+                return Err(format!("engine exited early ({status})"));
+            }
+            let scan = Command::new("ssh-keyscan.exe")
+                .args([
+                    "-p",
+                    &DNS_TUNNEL_SOCKS_PORT.to_string(),
+                    "-T",
+                    "10",
+                    "-t",
+                    "ed25519,ecdsa,rsa",
+                    "127.0.0.1",
+                ])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+            match scan {
+                Ok(out) if out.status.success() || !out.stdout.is_empty() => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    match select_host_key(
+                        &text,
+                        &ssh.host_key_fingerprint,
+                        tofu.as_deref(),
+                    ) {
+                        Ok(selected) => break selected,
+                        // A fingerprint mismatch is final, not a
+                        // retryable "tunnel not up yet".
+                        Err(e) if e.contains("mismatch") => return Err(e),
+                        Err(_) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_secs(3));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                Ok(out) => {
+                    return Err(format!(
+                        "ssh-keyscan through the tunnel failed ({})",
+                        out.status
+                    ))
+                }
+                Err(e) => return Err(format!("spawn ssh-keyscan.exe: {e}")),
+            }
+        };
+        if let Some(fp) = new_tofu {
+            std::fs::write(&pin_file, format!("{fp}\n"))
+                .map_err(|e| format!("write ssh host-key pin: {e}"))?;
+        }
+        let known_hosts = self.paths.data_dir.join("ssh_known_hosts");
+        std::fs::write(
+            &known_hosts,
+            format!("[127.0.0.1]:{DNS_TUNNEL_SOCKS_PORT} {key_type} {blob}\n"),
+        )
+        .map_err(|e| format!("write ssh known_hosts: {e}"))?;
+        let mut cmd = Command::new("ssh.exe");
+        cmd.args([
+            "-N",
+            "-T",
+            "-D",
+            &format!("127.0.0.1:{DNS_TUNNEL_SSH_SOCKS_PORT}"),
+            "-p",
+            &DNS_TUNNEL_SOCKS_PORT.to_string(),
+            "-i",
+            &ssh_key.to_string_lossy(),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            &format!("UserKnownHostsFile={}", known_hosts.display()),
+            "-o",
+            "GlobalKnownHostsFile=none",
+            "-o",
+            &format!("HostKeyAlgorithms={key_type}"),
+            "-o",
+            "ConnectTimeout=30",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+        ]);
+        cmd.arg(format!("{}@127.0.0.1", ssh.user.trim()));
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        self.ssh_child = Some(
+            cmd.spawn()
+                .map_err(|e| format!("spawn ssh.exe: {e}"))?,
+        );
+        Ok(())
+    }
+
     /// Write generated client config for Master-lineage engines.
     /// Returns the config path. Key material lands only here.
     fn write_master_config(&self, config: &CoreConfig) -> Result<PathBuf, String> {
@@ -153,8 +411,21 @@ impl Transport for DnsTunnelTransport {
     }
 
     fn start(&mut self, config: &CoreConfig) -> TransportResult<()> {
+        // Never leak a previous engine/ssh child on re-connect.
+        let _ = self.stop();
         config.validate().map_err(TransportError::InvalidConfig)?;
         let settings = &config.dns_tunnel;
+        // Licence gate first: NoizDNS must report the gate, not
+        // "binary not installed", and a planted binary must not
+        // bypass it.
+        if matches!(
+            settings.method,
+            DnsTunnelMethod::NoizDns | DnsTunnelMethod::NoizDnsSsh
+        ) {
+            return Err(TransportError::NotImplemented(
+                "NoizDNS engine licence/origin is unverified; not shipped".to_string(),
+            ));
+        }
         let missing = settings.missing_prerequisites();
         if !missing.is_empty() {
             return Err(TransportError::NotImplemented(format!(
@@ -165,6 +436,9 @@ impl Transport for DnsTunnelTransport {
                 missing.join(", ")
             )));
         }
+        settings
+            .validate_for_connect()
+            .map_err(TransportError::InvalidConfig)?;
         let binary = self.paths.engine_binary(settings.method);
         if !binary.is_file() {
             return Err(TransportError::NotImplemented(format!(
@@ -173,18 +447,38 @@ impl Transport for DnsTunnelTransport {
                 binary.display()
             )));
         }
-        if settings.method == DnsTunnelMethod::NoizDns
-            || settings.method == DnsTunnelMethod::NoizDnsSsh
-        {
-            return Err(TransportError::NotImplemented(
-                "NoizDNS engine licence/origin is unverified; not shipped".to_string(),
-            ));
+        // +SSH needs the service-owned private key up front;
+        // BatchMode ssh with no key can only fail obscurely.
+        let ssh_key = self.paths.data_dir.join("ssh_key");
+        if settings.method.uses_ssh() && !ssh_key.is_file() {
+            return Err(TransportError::NotImplemented(format!(
+                "{} + SSH needs a private key at {} (put the matching \
+                 public key in the SSH server's authorized_keys)",
+                settings.method.display_name(),
+                ssh_key.display()
+            )));
         }
+        ensure_port_free(DNS_TUNNEL_SOCKS_PORT).map_err(TransportError::Failed)?;
+        if settings.method.uses_ssh() {
+            ensure_port_free(DNS_TUNNEL_SSH_SOCKS_PORT).map_err(TransportError::Failed)?;
+        }
+        std::fs::create_dir_all(&self.paths.data_dir).map_err(|e| {
+            TransportError::Failed(format!("create dns-tunnel data dir: {e}"))
+        })?;
         self.state = TransportState::Connecting;
+        self.message = None;
         let args: Vec<String> = match settings.method.family() {
             EngineFamily::MasterLineage => {
                 let cfg = self.write_master_config(config).map_err(TransportError::Failed)?;
-                vec!["-config".to_string(), cfg.to_string_lossy().into_owned()]
+                // -resolvers pins the file we just wrote instead of
+                // relying on the engine's cwd-relative default.
+                let resolvers = self.paths.data_dir.join("client_resolvers.txt");
+                vec![
+                    "-config".to_string(),
+                    cfg.to_string_lossy().into_owned(),
+                    "-resolvers".to_string(),
+                    resolvers.to_string_lossy().into_owned(),
+                ]
             }
             EngineFamily::DnsttLineage => {
                 // TCP forward target: SSH server for +SSH, else the
@@ -195,20 +489,7 @@ impl Transport for DnsTunnelTransport {
                 // Our wrapper over the getlantern/soar library
                 // (third_party/soar-client): SOCKS5 front, or a
                 // TCP forward to the SSH endpoint for Soar + SSH.
-                // The library has UDP/TCP resolver paths only, so
-                // DoH/DoT settings are refused, never silently
-                // downgraded to plain DNS.
-                if matches!(
-                    settings.resolver_transport,
-                    ResolverTransport::Doh | ResolverTransport::Dot
-                ) {
-                    self.state = TransportState::Disconnected;
-                    return Err(TransportError::NotImplemented(
-                        "Soar does not support DoH/DoT resolvers; \
-                         choose UDP or TCP resolver transport"
-                            .to_string(),
-                    ));
-                }
+                // DoH/DoT refusal lives in validate_for_connect.
                 settings.soar_argv(DNS_TUNNEL_SOCKS_PORT)
             }
         };
@@ -216,48 +497,31 @@ impl Transport for DnsTunnelTransport {
             .map_err(TransportError::Failed)?;
         // +SSH: OpenSSH dynamic forward over the tunnel TCP forward.
         let probe_port = if settings.method.uses_ssh() {
-            let ssh = &settings.ssh;
-            if ssh.host.trim().is_empty() || ssh.user.trim().is_empty() {
-                let _ = child.kill();
-                return Err(TransportError::InvalidConfig(
-                    "SSH host/user required for +SSH method".to_string(),
-                ));
-            }
-            let key = self.paths.data_dir.join("ssh_key");
-            let mut cmd = Command::new("ssh.exe");
-            cmd.args([
-                "-N", "-T",
-                "-D", &format!("127.0.0.1:{DNS_TUNNEL_SSH_SOCKS_PORT}"),
-                "-p", &DNS_TUNNEL_SOCKS_PORT.to_string(),
-                "-o", "BatchMode=yes",
-                "-o", "ExitOnForwardFailure=yes",
-                "-o", "ServerAliveInterval=15",
-            ]);
-            if key.is_file() {
-                cmd.args(["-i", &key.to_string_lossy()]);
-            }
-            if !ssh.host_key_fingerprint.trim().is_empty() {
-                cmd.args(["-o", &format!("HostKeyAlgorithms=ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512")]);
-            }
-            cmd.arg(format!("{}@127.0.0.1", ssh.user.trim()));
-            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            match cmd.spawn() {
-                Ok(c) => { self.ssh_child = Some(c); }
+            match self.start_ssh_leg(&mut child, config, &ssh_key) {
+                Ok(()) => DNS_TUNNEL_SSH_SOCKS_PORT,
                 Err(e) => {
                     let _ = child.kill();
-                    return Err(TransportError::Failed(format!("spawn ssh.exe: {e}")));
+                    let _ = child.wait();
+                    self.state = TransportState::Failed;
+                    return Err(TransportError::Failed(format!(
+                        "{}: {e}",
+                        settings.method.display_name()
+                    )));
                 }
             }
-            DNS_TUNNEL_SSH_SOCKS_PORT
         } else {
             DNS_TUNNEL_SOCKS_PORT
         };
-        // Probe the outermost SOCKS (SSH leg when chained). The
-        // engine child is the liveness anchor for the wait.
-        let mut probe_child = self.ssh_child.take();
-        let anchor = probe_child.as_mut().unwrap_or(&mut child);
-        let result = await_data_plane(anchor, probe_port, Duration::from_secs(180));
-        self.ssh_child = probe_child;
+        // Probe the outermost SOCKS (SSH leg when chained), with
+        // both children as liveness anchors.
+        let mut ssh_child = self.ssh_child.take();
+        let result = await_data_plane_pair(
+            &mut child,
+            ssh_child.as_mut(),
+            probe_port,
+            Duration::from_secs(180),
+        );
+        self.ssh_child = ssh_child;
         match result {
             Ok((ip, country, latency)) => {
                 self.child = Some(child);
@@ -270,10 +534,16 @@ impl Transport for DnsTunnelTransport {
             }
             Err(e) => {
                 let _ = child.kill();
-                if let Some(mut c) = self.ssh_child.take() { let _ = c.kill(); }
+                let _ = child.wait();
+                if let Some(mut c) = self.ssh_child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
                 self.state = TransportState::Failed;
+                self.message = Some(e.clone());
                 Err(TransportError::Failed(format!(
-                    "{}: {e}", settings.method.display_name()
+                    "{}: {e}",
+                    settings.method.display_name()
                 )))
             }
         }
@@ -289,267 +559,22 @@ impl Transport for DnsTunnelTransport {
 
     fn poll_status(&mut self) -> TransportStatus {
         if self.state == TransportState::Connected {
-            let dead = self.child.as_mut()
-                .map(|c| matches!(c.try_wait(), Ok(Some(_))))
-                .unwrap_or(false);
-            if dead {
-                self.state = TransportState::Degraded;
-                self.message = Some("DNS tunnel engine exited".to_string());
-            }
-        }
-        TransportStatus {
-            state: self.state,
-            message: self.message.clone(),
-            exit_ip: self.exit_ip.clone(),
-            exit_country: self.exit_country.clone(),
-            latency_ms: self.latency_ms,
-            session_secs: self
-                .connected_at
-                .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0),
-            ..Default::default()
-        }
-    }
-
-    fn drain_events(&mut self) -> Vec<StatusEvent> {
-        std::mem::take(&mut self.events)
-    }
-}
-
-pub struct LanternTransport {
-    bin_dir: PathBuf,
-    data_dir: PathBuf,
-    state: TransportState,
-    message: Option<String>,
-    events: Vec<StatusEvent>,
-    child: Option<Child>,
-    connected_at: Option<Instant>,
-    exit_ip: Option<String>,
-    exit_country: Option<String>,
-    latency_ms: Option<u32>,
-}
-
-impl LanternTransport {
-    pub fn new() -> LanternTransport {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."));
-        LanternTransport {
-            bin_dir: exe_dir.join("engines"),
-            // Isolated from any official Lantern install
-            // (%ProgramData%\Lantern): our daemon's account/config
-            // state lives under MinabFum like every other engine.
-            data_dir: data_base().join("lantern"),
-            state: TransportState::Disconnected,
-            message: None,
-            events: Vec::new(),
-            child: None,
-            connected_at: None,
-            exit_ip: None,
-            exit_country: None,
-            latency_ms: None,
-        }
-    }
-
-    fn log_dir(&self) -> PathBuf {
-        self.data_dir.join("logs")
-    }
-
-    /// Run the radiance CLI once with a hard timeout; Ok on exit 0.
-    fn run_cli(&self, cli: &PathBuf, args: &[String], budget: Duration) -> Result<(), String> {
-        let mut child = Command::new(cli)
-            .args(args)
-            .current_dir(&self.data_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn lantern cli: {e}"))?;
-        let deadline = Instant::now() + budget;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(status)) => {
-                    return Err(format!("lantern {} exited {status}", args.join(" ")))
-                }
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("lantern {} timed out", args.join(" ")));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(250)),
-                Err(e) => return Err(format!("lantern cli wait: {e}")),
-            }
-        }
-    }
-
-    /// Drive daemon IPC until connected: apply smart-routing, then
-    /// connect. The daemon needs time to fetch config first, and
-    /// its IPC pipe is fixed (\\.\pipe\Lantern\lantern), so retry
-    /// while our daemon child is alive; a dead daemon (e.g. pipe
-    /// already owned by an official Lantern install) fails fast
-    /// instead of talking to someone else's daemon.
-    fn cli_connect(
-        &self,
-        cli: &PathBuf,
-        daemon: &mut Child,
-        config: &CoreConfig,
-    ) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(150);
-        let mut last = String::from("daemon IPC never answered");
-        loop {
-            if let Ok(Some(status)) = daemon.try_wait() {
-                return Err(format!(
-                    "lanternd exited early ({status}); if official Lantern                      is installed its daemon owns the fixed IPC pipe"
-                ));
-            }
-            match self.run_cli(cli, &config.lantern.cli_set_argv(), Duration::from_secs(20)) {
-                Ok(()) => {
-                    match self.run_cli(
-                        cli,
-                        &config.lantern.cli_connect_argv(),
-                        Duration::from_secs(90),
-                    ) {
-                        Ok(()) => return Ok(()),
-                        Err(e) => last = e,
-                    }
-                }
-                Err(e) => last = e,
-            }
-            if Instant::now() >= deadline {
-                return Err(last);
-            }
-            std::thread::sleep(Duration::from_secs(3));
-        }
-    }
-}
-
-impl Default for LanternTransport {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Transport for LanternTransport {
-    fn protocol(&self) -> Protocol {
-        Protocol::Lantern
-    }
-
-    fn start(&mut self, config: &CoreConfig) -> TransportResult<()> {
-        config.validate().map_err(TransportError::InvalidConfig)?;
-        if config.lantern.use_pro_account {
-            // Never silently fall back to the free tier.
-            return Err(TransportError::NotImplemented(
-                "Lantern Pro sign-in is not wired headless yet;                  disable the Pro account option to use the free tier"
-                    .to_string(),
-            ));
-        }
-        // Opt-in engine (permission gate, docs/dns-tunnels.md):
-        // default installers ship no Lantern binaries at all.
-        let daemon = self.bin_dir.join(LANTERND_EXE);
-        let cli = self.bin_dir.join(LANTERN_CLI_EXE);
-        let headless = self.bin_dir.join("lantern-headless.exe");
-        self.state = TransportState::Connecting;
-        let mut child;
-        if daemon.is_file() && cli.is_file() {
-            // Refuse a false-positive probe: the SOCKS port must be
-            // free before our daemon claims it.
-            if std::net::TcpListener::bind(("127.0.0.1", LANTERN_SOCKS_PORT)).is_err() {
-                self.state = TransportState::Failed;
-                return Err(TransportError::Failed(format!(
-                    "Lantern SOCKS port {LANTERN_SOCKS_PORT} already in use"
-                )));
-            }
-            let log_dir = self.log_dir();
-            for dir in [&self.data_dir, &log_dir] {
-                std::fs::create_dir_all(dir).map_err(|e| {
-                    TransportError::Failed(format!("create lantern dir {}: {e}", dir.display()))
-                })?;
-            }
-            let data = self.data_dir.to_string_lossy().to_string();
-            let logs = log_dir.to_string_lossy().to_string();
-            let mut cmd = Command::new(&daemon);
-            cmd.args(config.lantern.daemon_argv(&data, &logs))
-                .current_dir(&self.data_dir);
-            for key in RADIANCE_ENV_REMOVE {
-                cmd.env_remove(key);
-            }
-            for (k, v) in config.lantern.radiance_env(&data, &logs) {
-                cmd.env(k, v);
-            }
-            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            child = cmd.spawn()
-                .map_err(|e| TransportError::Failed(format!("spawn lanternd: {e}")))?;
-            if let Err(e) = self.cli_connect(&cli, &mut child, config) {
-                let _ = child.kill();
-                let _ = child.wait();
-                self.state = TransportState::Failed;
-                return Err(TransportError::Failed(format!("Lantern: {e}")));
-            }
-        } else if headless.is_file() {
-            // Legacy flashlight headless client (unverified against
-            // today's network; test candidate only).
-            let mut cmd = Command::new(&headless);
-            cmd.args(config.lantern.headless_argv());
-            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            child = cmd.spawn()
-                .map_err(|e| TransportError::Failed(format!("spawn lantern: {e}")))?;
-        } else {
-            self.state = TransportState::Disconnected;
-            return Err(TransportError::NotImplemented(
-                "Lantern engine is not installed: it is opt-in only,                  gated on the Lantern network-access permission                  decision (docs/dns-tunnels.md)"
-                    .to_string(),
-            ));
-        }
-        match await_data_plane(&mut child, LANTERN_SOCKS_PORT, Duration::from_secs(180)) {
-            Ok((ip, country, latency)) => {
-                self.child = Some(child);
-                self.exit_ip = ip;
-                self.exit_country = country;
-                self.latency_ms = Some(latency);
-                self.state = TransportState::Connected;
-                self.connected_at = Some(Instant::now());
-                Ok(())
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                self.state = TransportState::Failed;
-                Err(TransportError::Failed(format!("Lantern: {e}")))
-            }
-        }
-    }
-
-    fn stop(&mut self) -> TransportResult<()> {
-        if self.child.is_some() {
-            // Best-effort graceful disconnect over IPC first; the
-            // daemon's babysitter then shuts its child down when
-            // killed (child stdin pipe closes).
-            let cli = self.bin_dir.join(LANTERN_CLI_EXE);
-            if cli.is_file() && self.data_dir.is_dir() {
-                let _ = self.run_cli(
-                    &cli,
-                    &minab_fum_core::lantern::LanternSettings::default()
-                        .cli_disconnect_argv(),
-                    Duration::from_secs(10),
-                );
-            }
-        }
-        if let Some(mut c) = self.child.take() { let _ = c.kill(); let _ = c.wait(); }
-        self.state = TransportState::Disconnected;
-        self.connected_at = None;
-        Ok(())
-    }
-
-    fn poll_status(&mut self) -> TransportStatus {
-        if self.state == TransportState::Connected {
-            let dead = self.child.as_mut()
+            let engine_dead = self.child.as_mut()
                 .map(|c| matches!(c.try_wait(), Ok(Some(_))))
                 .unwrap_or(true);
-            if dead {
+            let ssh_dead = self.ssh_child.as_mut()
+                .map(|c| matches!(c.try_wait(), Ok(Some(_))))
+                .unwrap_or(false);
+            if engine_dead || ssh_dead {
                 self.state = TransportState::Degraded;
-                self.message = Some("Lantern daemon exited".to_string());
+                self.message = Some(
+                    if ssh_dead && !engine_dead {
+                        "DNS tunnel ssh leg exited"
+                    } else {
+                        "DNS tunnel engine exited"
+                    }
+                    .to_string(),
+                );
             }
         }
         TransportStatus {
@@ -595,26 +620,79 @@ mod tests {
     }
 
     #[test]
-    fn lantern_without_engine_is_honest() {
-        let mut t = LanternTransport {
-            bin_dir: PathBuf::from("nonexistent-test-dir"),
+    fn noizdns_licence_gate_comes_first() {
+        // Even with full material and no binary, the answer is the
+        // licence gate, not "not installed".
+        let mut t = DnsTunnelTransport::new(DnsTunnelPaths {
             data_dir: PathBuf::from("nonexistent-test-dir"),
-            state: TransportState::Disconnected,
-            message: None,
-            events: Vec::new(),
-            child: None,
-            connected_at: None,
-            exit_ip: None,
-            exit_country: None,
-            latency_ms: None,
-        };
-        let config = CoreConfig {
-            protocol: Protocol::Lantern,
+            bin_dir: PathBuf::from("nonexistent-test-dir"),
+        });
+        let mut config = CoreConfig {
+            protocol: Protocol::DnsTunnel,
             ..CoreConfig::default()
         };
-        assert!(matches!(
-            t.start(&config),
-            Err(TransportError::NotImplemented(_))
+        config.dns_tunnel.method = DnsTunnelMethod::NoizDns;
+        config.dns_tunnel.domain = "t.example.com".into();
+        config.dns_tunnel.key =
+            "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff".into();
+        match t.start(&config) {
+            Err(TransportError::NotImplemented(msg)) => {
+                assert!(msg.contains("licence"), "{msg}");
+            }
+            other => panic!("expected licence gate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_key_selection_tofu_pin_and_mismatch() {
+        let blob = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let scan = format!("# comment\n[127.0.0.1]:1824 ssh-ed25519 {blob}\n");
+        // First use: strongest key becomes the TOFU pin.
+        let (key_type, _, tofu) = select_host_key(&scan, "", None).unwrap();
+        assert_eq!(key_type, "ssh-ed25519");
+        let tofu = tofu.expect("tofu pin returned");
+        // Stored pin still matches: no new pin.
+        let (_, _, new) = select_host_key(&scan, "", Some(&tofu)).unwrap();
+        assert!(new.is_none());
+        // Supplied pin matches; wrong pin is a hard mismatch.
+        assert!(select_host_key(&scan, &tofu, None).is_ok());
+        let err = select_host_key(&scan, "SHA256:AAAA", None).unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+        assert!(select_host_key("", "", None).is_err());
+    }
+
+    #[test]
+    fn ssh_variant_without_key_file_is_honest() {
+        let base = std::env::temp_dir().join(format!(
+            "minab-fum-dns-test-{}",
+            std::process::id()
         ));
+        let bin = base.join("engines");
+        let data = base.join("data");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(bin.join("vaydns-client.exe"), b"fake").unwrap();
+        let mut t = DnsTunnelTransport::new(DnsTunnelPaths {
+            data_dir: data.clone(),
+            bin_dir: bin,
+        });
+        let mut config = CoreConfig {
+            protocol: Protocol::DnsTunnel,
+            ..CoreConfig::default()
+        };
+        config.dns_tunnel.method = DnsTunnelMethod::VayDnsSsh;
+        config.dns_tunnel.domain = "t.example.com".into();
+        config.dns_tunnel.key =
+            "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff".into();
+        config.dns_tunnel.ssh.host = "203.0.113.10".into();
+        config.dns_tunnel.ssh.user = "tunnel".into();
+        let result = t.start(&config);
+        let _ = std::fs::remove_dir_all(&base);
+        match result {
+            Err(TransportError::NotImplemented(msg)) => {
+                assert!(msg.contains("ssh_key"), "{msg}");
+            }
+            other => panic!("expected ssh_key gate, got {other:?}"),
+        }
     }
 }

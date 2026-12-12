@@ -128,12 +128,34 @@ Two generations must not be confused (research 2026-12-12):
     the free tier.
   - IPC is the fixed pipe `\\.\pipe\Lantern\lantern`: an official
     Lantern daemon would collide (our daemon exits / CLI would talk
-    to theirs). Supervisor checks the SOCKS port is free and the
-    daemon child is alive during CLI connect; full isolation needs
-    an upstream pipe-name option — spike item.
-  - Version string: build leaves `common.Version=dev` (only Commit
-    is stamped); whether the config API accepts that is unverified
-    until an opt-in CI build is run on Windows.
+    to theirs). Supervisor (batch E2,
+    `crates/service/src/lantern_transport.rs`) now preflights the
+    pipe directory and refuses to start while the pipe is owned,
+    checks the SOCKS port is free for either engine (no
+    false-positive probe against someone else's proxy), verifies
+    our daemon child is alive before *and after* every CLI step
+    (a success after our daemon died may have reached a foreign
+    daemon and is not trusted), captures CLI output to
+    `lantern-cli.log` with a bounded summary in errors, and only
+    IPC-disconnects on stop when our own radiance daemon started
+    and is still alive — never for the legacy headless client.
+    Full isolation still needs an upstream pipe-name option —
+    spike item.
+  - Version string: the build stamps `common.Commit` and
+    `common.Version=0.0.0-pinned.<short>` (an honest pinned-build
+    identifier, not an upstream release) instead of leaving
+    upstream's `dev` default; whether the config API accepts it
+    is unverified until an opt-in CI build is run on Windows.
+  - Build hardening (batch E2): `scripts/build_lantern.py` checks
+    the Go toolchain against the go.mod requirement before
+    building, verifies the pinned tree beyond file presence
+    (common/env keys, CLI `connect`/`smart-routing`, Makefile
+    TAGS, GPL-3.0 licence text, go.mod version — all fail-closed
+    for re-review), refuses a work dir whose origin is not the
+    pinned repo, and writes `radiance-manifest.json` (pin, tags,
+    toolchain, SHA-256/size per binary) beside the sidecars.
+    `--self-test` runs the pure parsing/gate checks with no
+    network and no build; it does not bypass the opt-in gate.
 - **Legacy (pre-v9):** flashlight core + lantern-headless-client
   (GPL-3.0) with ready Windows binaries and documented
   `start --http-proxy-addr --socks-proxy-addr` flags; compatibility
@@ -157,9 +179,14 @@ Two generations must not be confused (research 2026-12-12):
   `lanternd`/`lantern-cli` are optional. Default installers contain
   no Lantern. Recording the permission decision = enabling that
   flag in the release build.
-- Settings/supervisor contract: `crates/core/src/lantern.rs`;
-  transport in `crates/service/src/dns_tunnel_transport.rs`
-  (daemon+CLI supervision, honest missing-engine/Pro gates).
+- Settings/supervisor contract: `crates/core/src/lantern.rs`
+  (incl. the pure `start_gate` classification: Pro refusal,
+  missing engine, and partial radiance installs — daemon without
+  CLI or vice versa — are distinct honest gates, and a partial
+  install never silently downgrades to the legacy client);
+  transport in `crates/service/src/lantern_transport.rs`
+  (daemon+CLI supervision; re-exported from
+  `dns_tunnel_transport.rs` for existing callers).
 
 ## Transport support matrix (verified 2026-12-12)
 
@@ -217,8 +244,11 @@ deletes stale optional sidecars before rebuilding them.
   implemented; see +SSH above).
 - Lantern: permission decision (opt-in flag above), then opt-in CI
   build (Go 1.26.10) + Windows run spike: novpn SOCKS semantics,
-  smart-routing, `Version=dev` config acceptance, official-install
-  pipe collision, Pro login.
+  smart-routing, pinned-`Version` config acceptance,
+  official-install pipe collision (preflight implemented, live
+  behaviour unverified), Pro login. Exit-country selection stays
+  auto (config-fetch simulation only) until upstream exposes
+  country-tagged server selection.
 - Server-material UX: profile import links (`stormdns://` etc.)
   if desired; project-operated servers are a product decision,
   not assumed.

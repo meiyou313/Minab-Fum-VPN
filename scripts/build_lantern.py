@@ -35,10 +35,24 @@ review; the build itself is verified by the opt-in CI run):
 - GPL-3.0: licence text + a SOURCE note (repo, pinned commit, tags)
   ship beside the binaries; corresponding source must be published
   with any build that bundles them.
+- Hardening (batch E2): the Go toolchain is checked against the
+  go.mod requirement before building (an older toolchain would
+  silently download another), the pinned tree is verified beyond
+  file presence (env keys, CLI smart-routing flag, Makefile TAGS,
+  GPL-3.0 licence text, go.mod version), `common.Version` is
+  stamped with a pinned-build identifier instead of upstream's
+  `dev` default (config-API acceptance still needs the opt-in
+  Windows spike), and a SHA-256 manifest ships beside the
+  binaries. `--self-test` runs the pure parsing checks with no
+  network and no build; it does not bypass the opt-in gate, which
+  still guards every actual build.
 """
 import argparse
+import hashlib
+import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -53,7 +67,83 @@ DAEMON_TAGS = "novpn,with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,wi
 # Strings that must be in the built daemon, proving the novpn SOCKS
 # inbound (not a TUN-only build) was compiled in.
 DAEMON_REQUIRED_STRINGS = (b"RADIANCE_SOCKS_ADDRESS", b"http-socks-in")
-CLI_REQUIRED_STRINGS = (b"connect",)
+CLI_REQUIRED_STRINGS = (b"connect", b"smart-routing")
+# go.mod at the pin requires Go 1.26.10; CI must provide at least
+# this. verify_tree fails closed if go.mod ever requires more, so
+# the pin review bumps this and the CI toolchain together.
+MIN_GO = (1, 26, 10)
+# Env keys the supervisor sets (crates/core/src/lantern.rs) that
+# must exist in common/env at the pin.
+REQUIRED_ENV_KEYS = (
+    "RADIANCE_SOCKS_ADDRESS",
+    "RADIANCE_DATA_PATH",
+    "RADIANCE_LOG_PATH",
+    "RADIANCE_COUNTRY",
+)
+
+
+def parse_go_version(text):
+    """'go version go1.26.10 windows/amd64' / 'go 1.26.10' -> tuple."""
+    match = re.search(r"go\s*(\d+)\.(\d+)(?:\.(\d+))?", text)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)),
+            int(match.group(3) or 0))
+
+
+def parse_go_mod_version(text):
+    """The `go x.y[.z]` directive of a go.mod, or None."""
+    for line in text.splitlines():
+        match = re.match(r"\s*go\s+(\d+)\.(\d+)(?:\.(\d+))?\s*$", line)
+        if match:
+            return (int(match.group(1)), int(match.group(2)),
+                    int(match.group(3) or 0))
+    return None
+
+
+def parse_makefile_tags(text):
+    """The TAGS assignment of the upstream Makefile as a set."""
+    for line in text.splitlines():
+        match = re.match(r"\s*TAGS\s*[:?+]?=\s*(\S+)", line)
+        if match:
+            return {tag for tag in match.group(1).split(",") if tag}
+    return None
+
+
+def opt_in_ok(flag, env):
+    return bool(flag) or env.get("MINAB_FUM_LANTERN_OPT_IN") == "1"
+
+
+def ldflags():
+    # Stamp Commit and a pinned-build Version: upstream defaults
+    # common.Version to "dev", which the config API may reject.
+    # The stamp is an honest build identifier, not an upstream
+    # release version; acceptance is part of the Windows spike.
+    return ("-s -w "
+            "-X github.com/getlantern/radiance/common.Commit="
+            + PINNED_COMMIT[:7]
+            + " -X github.com/getlantern/radiance/common.Version="
+            + "0.0.0-pinned." + PINNED_COMMIT[:7])
+
+
+def check_go_toolchain():
+    try:
+        out = subprocess.run(["go", "version"], check=True,
+                             capture_output=True, text=True).stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"build_lantern: Go toolchain not runnable ({exc}); "
+              f"CI must set up Go >= {'.'.join(map(str, MIN_GO))} first",
+              file=sys.stderr)
+        raise SystemExit(2)
+    version = parse_go_version(out)
+    if version is None or version < MIN_GO:
+        print(f"build_lantern: {out.strip()!r} is older than the "
+              f"pinned go.mod requirement "
+              f"{'.'.join(map(str, MIN_GO))}; refusing (an older "
+              "toolchain would silently download another)",
+              file=sys.stderr)
+        raise SystemExit(2)
+    return out.strip()
 
 
 def run(cmd, cwd=None, env=None):
@@ -67,6 +157,15 @@ def fetch_pinned(work: pathlib.Path) -> None:
         work.mkdir(parents=True, exist_ok=True)
         run(["git", "init", str(work)])
         run(["git", "-C", str(work), "remote", "add", "origin", REPO])
+    else:
+        remote = subprocess.run(
+            ["git", "-C", str(work), "remote", "get-url", "origin"],
+            capture_output=True, text=True).stdout.strip()
+        if remote != REPO:
+            print(f"build_lantern: existing work dir origin {remote!r} "
+                  f"!= {REPO!r}; refusing to build from it",
+                  file=sys.stderr)
+            raise SystemExit(2)
     run(["git", "-C", str(work), "fetch", "--depth", "1", "origin",
          PINNED_COMMIT])
     run(["git", "-C", str(work), "checkout", "--detach", "FETCH_HEAD"])
@@ -94,9 +193,48 @@ def verify_tree(work: pathlib.Path) -> pathlib.Path:
               "changed the SOCKS route, re-review before building",
               file=sys.stderr)
         raise SystemExit(2)
+    env_go = (work / "common/env/env.go").read_text(
+        encoding="utf-8", errors="replace")
+    missing_keys = [k for k in REQUIRED_ENV_KEYS if k not in env_go]
+    if missing_keys:
+        print(f"build_lantern: common/env lacks {missing_keys}; the "
+              "supervisor env contract changed, re-review before "
+              "building", file=sys.stderr)
+        raise SystemExit(2)
+    cli_src = "\n".join(
+        f.read_text(encoding="utf-8", errors="replace")
+        for f in sorted((work / "cmd/lantern").glob("*.go")))
+    if "smart-routing" not in cli_src or "connect" not in cli_src:
+        print("build_lantern: cmd/lantern lacks connect/smart-routing; "
+              "the CLI supervision contract changed, re-review "
+              "before building", file=sys.stderr)
+        raise SystemExit(2)
+    go_mod = work / "go.mod"
+    required = (parse_go_mod_version(go_mod.read_text(
+        encoding="utf-8", errors="replace")) if go_mod.is_file() else None)
+    if required is None or required > MIN_GO:
+        print(f"build_lantern: go.mod requires {required}, pin review "
+              f"expects <= {MIN_GO}; bump MIN_GO and the CI toolchain "
+              "together after re-review", file=sys.stderr)
+        raise SystemExit(2)
+    makefile = work / "Makefile"
+    tags = (parse_makefile_tags(makefile.read_text(
+        encoding="utf-8", errors="replace")) if makefile.is_file() else None)
+    expected = set(DAEMON_TAGS.split(",")) - {"novpn"}
+    if tags != expected:
+        print(f"build_lantern: Makefile TAGS {tags} != expected "
+              f"{expected}; upstream build tags changed, re-review "
+              "before building", file=sys.stderr)
+        raise SystemExit(2)
     for name in ("LICENSE", "LICENSE.md", "COPYING"):
         src = work / name
         if src.is_file():
+            text = src.read_text(encoding="utf-8", errors="replace")
+            if "GNU GENERAL PUBLIC LICENSE" not in text or \
+                    "Version 3" not in text:
+                print("build_lantern: radiance licence is not GPL-3.0 "
+                      "text; re-review before building", file=sys.stderr)
+                raise SystemExit(2)
             return src
     print("build_lantern: no licence file in radiance tree",
           file=sys.stderr)
@@ -105,10 +243,8 @@ def verify_tree(work: pathlib.Path) -> pathlib.Path:
 
 def build_one(work, out, exe_name, package, tags, required, env):
     exe = out / exe_name
-    ldflags = ("-s -w "
-               "-X github.com/getlantern/radiance/common.Commit="
-               + PINNED_COMMIT[:7])
-    cmd = ["go", "build", "-trimpath", "-ldflags", ldflags]
+    cmd = ["go", "build", "-trimpath", "-buildvcs=false",
+           "-ldflags", ldflags()]
     if tags:
         cmd += ["-tags", tags]
     cmd += ["-o", str(exe.resolve()), package]
@@ -127,16 +263,49 @@ def build_one(work, out, exe_name, package, tags, required, env):
     return exe
 
 
+def self_test() -> int:
+    """Pure parsing/gate checks; no network, no build, no opt-in
+    needed because nothing is built or bundled."""
+    assert parse_go_version("go version go1.26.10 windows/amd64") == (1, 26, 10)
+    assert parse_go_version("go1.25.0") == (1, 25, 0)
+    assert parse_go_version("no version here") is None
+    assert parse_go_mod_version("module x\n\ngo 1.26.10\n") == (1, 26, 10)
+    assert parse_go_mod_version("module x\n") is None
+    assert parse_makefile_tags("TAGS=with_gvisor,with_quic\n") == {
+        "with_gvisor", "with_quic"}
+    assert parse_makefile_tags("TAGS := with_gvisor\n") == {"with_gvisor"}
+    assert parse_makefile_tags("OTHER=1\n") is None
+    assert opt_in_ok(True, {})
+    assert opt_in_ok(False, {"MINAB_FUM_LANTERN_OPT_IN": "1"})
+    assert not opt_in_ok(False, {})
+    assert not opt_in_ok(False, {"MINAB_FUM_LANTERN_OPT_IN": "yes"})
+    flags = ldflags()
+    assert "common.Commit=" + PINNED_COMMIT[:7] in flags
+    assert "common.Version=0.0.0-pinned." + PINNED_COMMIT[:7] in flags
+    # The daemon tag set is upstream Makefile TAGS + novpn only.
+    assert DAEMON_TAGS.split(",")[0] == "novpn"
+    print("build_lantern self-test ok (no build performed; the "
+          "opt-in gate still guards every build)")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", required=True, help="output directory (engines/)")
+    ap.add_argument("--out", help="output directory (engines/)")
     ap.add_argument("--work", default="target/lantern-src")
     ap.add_argument(
         "--opt-in", action="store_true",
         help="acknowledge the Lantern network-access permission gate "
              "(docs/dns-tunnels.md); without it this script refuses")
+    ap.add_argument(
+        "--self-test", action="store_true",
+        help="run pure parsing/gate checks only (no network, no build)")
     args = ap.parse_args()
-    if not args.opt_in and os.environ.get("MINAB_FUM_LANTERN_OPT_IN") != "1":
+    if args.self_test:
+        return self_test()
+    if not args.out:
+        ap.error("--out is required unless --self-test")
+    if not opt_in_ok(args.opt_in, os.environ):
         print("build_lantern: refusing — Lantern is opt-in only. "
               "Bundling a client for Lantern's production network "
               "needs the permission decision in docs/dns-tunnels.md; "
@@ -148,17 +317,40 @@ def main() -> int:
               "unreviewed Lantern code", file=sys.stderr)
         return 2
 
+    go_version = check_go_toolchain()
     work = pathlib.Path(args.work)
     fetch_pinned(work)
     licence = verify_tree(work)
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, GOOS="windows", GOARCH="amd64",
-               CGO_ENABLED="0")
-    build_one(work, out, "lanternd.exe", "./cmd/lanternd",
-              DAEMON_TAGS, DAEMON_REQUIRED_STRINGS, env)
-    build_one(work, out, "lantern.exe", "./cmd/lantern",
-              "", CLI_REQUIRED_STRINGS, env)
+               CGO_ENABLED="0", GOFLAGS="-mod=readonly", GOWORK="off")
+    built = [
+        build_one(work, out, "lanternd.exe", "./cmd/lanternd",
+                  DAEMON_TAGS, DAEMON_REQUIRED_STRINGS, env),
+        build_one(work, out, "lantern.exe", "./cmd/lantern",
+                  "", CLI_REQUIRED_STRINGS, env),
+    ]
+    # Provenance manifest beside the binaries: exactly what was
+    # built, from what pin, with what hashes (opt-in acknowledged).
+    manifest = {
+        "component": "lantern-radiance",
+        "opt_in": True,
+        "repo": REPO,
+        "pinned_commit": PINNED_COMMIT,
+        "daemon_tags": DAEMON_TAGS,
+        "go_toolchain": go_version,
+        "licence": "GPL-3.0",
+        "files": {
+            exe.name: {
+                "sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
+                "size": exe.stat().st_size,
+            }
+            for exe in built
+        },
+    }
+    (out / "radiance-manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     # GPL-3.0 licence text + source offer note ship beside the binaries.
     (out / "radiance-licence.txt").write_bytes(licence.read_bytes())
     (out / "radiance-SOURCE.txt").write_text(

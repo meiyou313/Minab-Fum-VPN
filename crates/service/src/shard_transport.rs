@@ -1,14 +1,18 @@
 //! SHARD transport: supervises an `xray.exe` sidecar over the
 //! public node pool (Android `ShardManager`).
 //!
-//! Implemented here: subscription cache loading, health ranking,
-//! diversification, probe-config generation, the hand-written
-//! SOCKS5+HTTP probe, slice racing, winner tunnel launch and
-//! health persistence. Honest gaps: the Xray sidecar binary is
-//! not packaged yet (fork features `finalmask`/`fp=unsafe`/ECH
-//! need the pinned fork — docs/foxy-shard.md), the subscription
-//! fetcher and SmartSplit measurement are not wired, and nothing
-//! has run on Windows. Absent binary or empty pool reports
+//! Implemented here: node-pool loading (user import file / user
+//! subscription URL take precedence over the built-in third-party
+//! pool and never silently fall back to it — node ownership is
+//! still an open decision, docs/foxy-shard.md), bounded atomic
+//! ETag cache refresh, health ranking, diversification,
+//! probe-config generation, the hand-written SOCKS5+HTTP probe,
+//! parallel slice racing, winner tunnel launch, health
+//! persistence and a rotation watchdog (periodic re-probe of the
+//! live winner; sustained failure fails the transport so the
+//! supervisor reconnects onto a fresh race). Honest gaps: nothing
+//! has run on Windows, and the full SmartSplit geosite/geoip
+//! direct set is not ported. Absent binary or empty pool reports
 //! `NotImplemented`/failure, never a fake tunnel.
 
 use std::collections::HashMap;
@@ -16,13 +20,16 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use minab_fum_core::shard::{
-    classify_probe, diversify, parse_batch, probe_config_json, rank_nodes,
-    smart_split_outbounds, tunnel_config_json, Health, ProbeOutcome, ShardNode,
+    classify_probe, diversify, parse_batch, parse_import, probe_config_json,
+    apply_smart_split, probe_timeout_for_budget, rank_nodes, select_node_source,
+    smart_split_outbounds, tunnel_config_json, validate_subscription_url, Health,
+    NodeSourceKind, ProbeOutcome, RotationWatchdog, ShardNode, MAX_IMPORT_BYTES,
     PROBE_BASE_PORT, PROBE_TARGETS, PROBE_TIMEOUT_MS, RACE_BUDGET_MS, RACE_WIDTH,
-    SHARD_SOCKS_PORT,
+    ROTATION_PROBE_INTERVAL_SECS, SHARD_SOCKS_PORT,
 };
 use minab_fum_core::shard_fetch::{
     decide_measurement, parse_profiles, refresh_due, Measurement, PROBE_HOSTS,
@@ -35,10 +42,25 @@ use minab_fum_core::{
 
 pub const XRAY_EXE_NAME: &str = "xray.exe";
 
+#[cfg(windows)]
+const CURL_EXE: &str = "curl.exe";
+#[cfg(not(windows))]
+const CURL_EXE: &str = "curl";
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
+
 #[derive(Debug, Clone)]
 pub struct ShardPaths {
     pub xray_exe: PathBuf,
     pub data_dir: PathBuf,
+    /// User import file: `MINAB_FUM_SHARD_NODES_FILE` override,
+    /// else `<data_dir>/shard-user-nodes.txt` when present.
+    pub user_nodes_file: PathBuf,
+    pub user_nodes_file_explicit: bool,
+    /// User subscription: `MINAB_FUM_SHARD_SUBSCRIPTION_URL`.
+    pub user_subscription_url: Option<String>,
 }
 
 impl ShardPaths {
@@ -55,16 +77,28 @@ impl ShardPaths {
                     .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
                 base.join("MinabFum").join("shard")
             });
+        let explicit_nodes = std::env::var_os("MINAB_FUM_SHARD_NODES_FILE").map(PathBuf::from);
         ShardPaths {
             xray_exe: std::env::var_os("MINAB_FUM_XRAY_EXE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| exe_dir.join("xray").join(XRAY_EXE_NAME)),
+            user_nodes_file: explicit_nodes
+                .clone()
+                .unwrap_or_else(|| data_dir.join("shard-user-nodes.txt")),
+            user_nodes_file_explicit: explicit_nodes.is_some(),
+            user_subscription_url: std::env::var("MINAB_FUM_SHARD_SUBSCRIPTION_URL")
+                .ok()
+                .filter(|u| !u.trim().is_empty()),
             data_dir,
         }
     }
 
     fn subscription_cache(&self) -> PathBuf {
         self.data_dir.join("shard-configs.txt")
+    }
+
+    fn user_subscription_cache(&self) -> PathBuf {
+        self.data_dir.join("shard-user-subscription.txt")
     }
 
     fn health_file(&self) -> PathBuf {
@@ -165,27 +199,68 @@ fn probe_once(
 /// HTTPS GET via the OS curl (Windows ships curl.exe; no TLS stack
 /// is vendored for two small text fetches). Returns (status, etag,
 /// body). Fail-closed: any error is Err, cache stays untouched.
+/// The URL and ETag travel in a curl config on stdin, never in
+/// argv, so a user subscription token is not visible in the
+/// process list. Redirects are followed only to HTTPS, and the
+/// body is size-capped by curl itself.
 fn https_get(url: &str, etag: Option<&str>) -> Result<(u16, Option<String>, String), String> {
-    let mut cmd = Command::new("curl.exe");
-    cmd.args([
-        "-sS", "-i", "--max-time", "32", "--connect-timeout", "12",
-        "-A", "MinabFumVPN/0.1",
-    ]);
-    if let Some(e) = etag {
-        cmd.args(["-H", &format!("If-None-Match: {e}")]);
+    if url.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+        return Err("refusing URL with illegal characters".to_string());
     }
-    let out = cmd.arg(url).output().map_err(|e| format!("curl: {e}"))?;
+    let mut config = format!("url = \"{url}\"\nuser-agent = \"MinabFumVPN/0.1\"\n");
+    if let Some(e) = etag {
+        if !e.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+            config.push_str(&format!("header = \"If-None-Match: {e}\"\n"));
+        }
+    }
+    let mut child = Command::new(CURL_EXE)
+        .args([
+            "-sS", "-i", "-L",
+            "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "3",
+            "--max-time", "32", "--connect-timeout", "12",
+            "--max-filesize", &MAX_IMPORT_BYTES.to_string(),
+            "-K", "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("curl: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| "curl: no stdin".to_string())?
+        .write_all(config.as_bytes())
+        .map_err(|e| format!("curl: {e}"))?;
+    let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
+    if out.stdout.len() > MAX_IMPORT_BYTES + 64 * 1024 {
+        return Err("curl: response too large".to_string());
+    }
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let (head, body) = text.split_once("\r\n\r\n").or_else(|| text.split_once("\n\n"))
-        .ok_or_else(|| "curl: no HTTP response".to_string())?;
-    let status: u16 = head.lines().next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse().ok())
-        .ok_or_else(|| "curl: bad status line".to_string())?;
-    let new_etag = head.lines()
-        .find(|l| l.to_ascii_lowercase().starts_with("etag:"))
-        .map(|l| l[5..].trim().to_string());
-    Ok((status, new_etag, body.to_string()))
+    // With redirects, -i emits one header block per hop; the last
+    // block is the real response.
+    let mut rest = text.as_str();
+    loop {
+        let (head, body) = rest
+            .split_once("\r\n\r\n")
+            .or_else(|| rest.split_once("\n\n"))
+            .ok_or_else(|| "curl: no HTTP response".to_string())?;
+        if body.starts_with("HTTP/") {
+            rest = body;
+            continue;
+        }
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .ok_or_else(|| "curl: bad status line".to_string())?;
+        let new_etag = head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("etag:"))
+            .map(|l| l[5..].trim().to_string());
+        return Ok((status, new_etag, body.to_string()));
+    }
 }
 
 fn now_ms() -> u64 {
@@ -204,9 +279,19 @@ impl ShardPaths {
     }
 
     /// Refresh one cached body if due (Android refreshIfDue):
-    /// ETag conditional GET, 304 keeps cache, 200 replaces it.
-    /// Returns true when a usable cache exists afterwards.
-    fn refresh_cache(&self, name: &str, url: &str, cache: &PathBuf, force: bool) -> bool {
+    /// ETag conditional GET, 304 keeps cache, 200 replaces it
+    /// only when `validate` accepts the body (a captive-portal
+    /// HTML page must never evict a working node list), written
+    /// atomically via tmp+rename. Returns true when a usable
+    /// cache exists afterwards.
+    fn refresh_cache(
+        &self,
+        name: &str,
+        url: &str,
+        cache: &PathBuf,
+        force: bool,
+        validate: &dyn Fn(&str) -> bool,
+    ) -> bool {
         let meta: serde_json::Value = std::fs::read_to_string(self.meta_file(name))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
@@ -216,27 +301,118 @@ impl ShardPaths {
             return cache.is_file();
         }
         let etag = meta.get("etag").and_then(|v| v.as_str());
+        let mut etag_to_store = meta.get("etag").cloned().unwrap_or(serde_json::Value::Null);
         match https_get(url, etag) {
             Ok((304, _, _)) => {}
-            Ok((200, new_etag, body)) if !body.trim().is_empty() => {
+            Ok((200, new_etag, body))
+                if body.len() <= MAX_IMPORT_BYTES && validate(&body) =>
+            {
                 let _ = std::fs::create_dir_all(&self.data_dir);
-                if std::fs::write(cache, &body).is_err() {
+                let tmp = cache.with_extension("tmp");
+                if std::fs::write(&tmp, &body).is_err()
+                    || std::fs::rename(&tmp, cache).is_err()
+                {
+                    let _ = std::fs::remove_file(&tmp);
                     return cache.is_file();
                 }
-                let meta = serde_json::json!({
-                    "last_check": now_ms(), "etag": new_etag,
-                });
-                let _ = std::fs::write(self.meta_file(name), meta.to_string());
+                etag_to_store = new_etag
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null);
             }
             _ => return cache.is_file(),
         }
         let meta = serde_json::json!({
-            "last_check": now_ms(),
-            "etag": meta.get("etag").cloned().unwrap_or(serde_json::Value::Null),
+            "last_check": now_ms(), "etag": etag_to_store,
         });
         let _ = std::fs::create_dir_all(&self.data_dir);
         let _ = std::fs::write(self.meta_file(name), meta.to_string());
         cache.is_file()
+    }
+
+    /// Load the node pool by precedence: user import file, then
+    /// user subscription URL, then the built-in third-party pool.
+    /// A configured-but-broken user source is an error, never a
+    /// silent fallback to strangers' nodes.
+    fn load_pool(&self) -> TransportResult<(Vec<ShardNode>, NodeSourceKind)> {
+        let user_file_present =
+            self.user_nodes_file_explicit || self.user_nodes_file.is_file();
+        match select_node_source(user_file_present, self.user_subscription_url.as_deref()) {
+            NodeSourceKind::UserFile => {
+                let meta = std::fs::metadata(&self.user_nodes_file).map_err(|e| {
+                    TransportError::Failed(format!(
+                        "SHARD user node file {} could not be read: {e}; no tunnel was started",
+                        self.user_nodes_file.display()
+                    ))
+                })?;
+                if meta.len() > MAX_IMPORT_BYTES as u64 {
+                    return Err(TransportError::Failed(format!(
+                        "SHARD user node file is larger than {} bytes; no tunnel was started",
+                        MAX_IMPORT_BYTES
+                    )));
+                }
+                let body = std::fs::read_to_string(&self.user_nodes_file).map_err(|e| {
+                    TransportError::Failed(format!(
+                        "SHARD user node file could not be read: {e}; no tunnel was started"
+                    ))
+                })?;
+                let report = parse_import(&body);
+                if report.nodes.is_empty() {
+                    return Err(TransportError::Failed(format!(
+                        "SHARD user node file has no usable nodes ({} lines, {} unsupported); \
+                         fix the import instead of falling back to the public pool",
+                        report.lines_seen, report.unsupported
+                    )));
+                }
+                Ok((report.nodes, NodeSourceKind::UserFile))
+            }
+            NodeSourceKind::UserSubscription => {
+                let url = self.user_subscription_url.clone().unwrap_or_default();
+                validate_subscription_url(&url).map_err(|e| {
+                    TransportError::InvalidConfig(format!("SHARD subscription: {e}"))
+                })?;
+                self.refresh_cache(
+                    "shard-user",
+                    &url,
+                    &self.user_subscription_cache(),
+                    false,
+                    &|body| !parse_import(body).nodes.is_empty(),
+                );
+                let body =
+                    std::fs::read_to_string(self.user_subscription_cache()).map_err(|_| {
+                        TransportError::Failed(
+                            "SHARD user subscription could not be fetched and no cache \
+                             exists; not falling back to the public pool"
+                                .to_string(),
+                        )
+                    })?;
+                let report = parse_import(&body);
+                if report.nodes.is_empty() {
+                    return Err(TransportError::Failed(
+                        "SHARD user subscription has no usable nodes; not falling back \
+                         to the public pool"
+                            .to_string(),
+                    ));
+                }
+                Ok((report.nodes, NodeSourceKind::UserSubscription))
+            }
+            NodeSourceKind::DefaultPool => {
+                self.refresh_cache(
+                    "shard",
+                    SUBSCRIPTION_URL,
+                    &self.subscription_cache(),
+                    false,
+                    &|body| !parse_batch(body).is_empty(),
+                );
+                let body = std::fs::read_to_string(self.subscription_cache()).map_err(|_| {
+                    TransportError::NotImplemented(
+                        "SHARD node subscription could not be fetched and no cache exists; \
+                         no tunnel was started"
+                            .to_string(),
+                    )
+                })?;
+                Ok((parse_batch(&body), NodeSourceKind::DefaultPool))
+            }
+        }
     }
 }
 
@@ -249,6 +425,9 @@ pub struct ShardTransport {
     connected_at: Option<Instant>,
     latency_ms: Option<u32>,
     events: Vec<StatusEvent>,
+    watchdog: RotationWatchdog,
+    last_rotation_probe: Option<Instant>,
+    rotation_rx: Option<Receiver<bool>>,
 }
 
 impl ShardTransport {
@@ -262,6 +441,9 @@ impl ShardTransport {
             connected_at: None,
             latency_ms: None,
             events: Vec::new(),
+            watchdog: RotationWatchdog::default(),
+            last_rotation_probe: None,
+            rotation_rx: None,
         }
     }
 
@@ -289,7 +471,13 @@ impl ShardTransport {
             .arg("run")
             .arg("-c")
             .arg(&config_path)
-            .env("XRAY_LOCATION_ASSET", &self.paths.data_dir)
+            .env(
+                "XRAY_LOCATION_ASSET",
+                self.paths
+                    .xray_exe
+                    .parent()
+                    .unwrap_or(&self.paths.data_dir),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -305,26 +493,56 @@ impl ShardTransport {
     ) -> Option<(ShardNode, u32)> {
         let config = probe_config_json(slice, PROBE_BASE_PORT, custom_cf_ip);
         let mut probe_child = self.spawn_xray("probe.json", &config).ok()?;
-        // Wait for the first probe inbound (Android: up to 4 s).
+        // Wait for the first probe inbound (Android: up to 4 s);
+        // bail early if xray died on a bad config.
         let deadline = Instant::now() + Duration::from_secs(4);
+        let mut listening = false;
         while Instant::now() < deadline {
             if TcpStream::connect(("127.0.0.1", PROBE_BASE_PORT)).is_ok() {
+                listening = true;
+                break;
+            }
+            if matches!(probe_child.try_wait(), Ok(Some(_))) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(120));
         }
+        if !listening {
+            let _ = probe_child.kill();
+            let _ = probe_child.wait();
+            let _ = std::fs::remove_file(self.paths.data_dir.join("probe.json"));
+            return None;
+        }
+        // Race the whole slice in parallel (Android is 24-wide);
+        // each candidate's ladder is capped by the slice budget.
         let slice_started = Instant::now();
+        let results: Vec<(usize, Result<u32, ProbeOutcome>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = slice
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    scope.spawn(move || {
+                        let remaining = RACE_BUDGET_MS
+                            .saturating_sub(slice_started.elapsed().as_millis() as u64);
+                        let port = PROBE_BASE_PORT + index as u16;
+                        (index, probe_through_socks(port, probe_timeout_for_budget(remaining)))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        let _ = probe_child.kill();
+        let _ = probe_child.wait();
+        // probe.json carries node credentials; do not leave it.
+        let _ = std::fs::remove_file(self.paths.data_dir.join("probe.json"));
         let mut best: Option<(ShardNode, u32)> = None;
-        // Sequential probing keeps this code simple; Android races
-        // 24-wide. Parallelising is a follow-up, not a correctness
-        // issue, and the slice budget still bounds the wait.
-        for (index, node) in slice.iter().enumerate() {
-            if slice_started.elapsed() > Duration::from_millis(RACE_BUDGET_MS) {
-                break;
-            }
-            let port = PROBE_BASE_PORT + index as u16;
+        for (index, result) in results {
+            let node = &slice[index];
             let entry = health.entry(node.health_key()).or_default();
-            match probe_through_socks(port, PROBE_TIMEOUT_MS) {
+            match result {
                 Ok(latency) => {
                     entry.record_success(latency);
                     if best.as_ref().map(|(_, l)| latency < *l).unwrap_or(true) {
@@ -334,8 +552,6 @@ impl ShardTransport {
                 Err(_) => entry.record_failure(),
             }
         }
-        let _ = probe_child.kill();
-        let _ = probe_child.wait();
         best
     }
 
@@ -345,7 +561,11 @@ impl ShardTransport {
     /// inbound. Returns winning masks, or None (unavailable/off).
     fn measure_smart_split(&mut self) -> Option<serde_json::Value> {
         self.paths.refresh_cache(
-            "smart-split", SMART_SPLIT_URL, &self.paths.smart_split_cache(), false,
+            "smart-split",
+            SMART_SPLIT_URL,
+            &self.paths.smart_split_cache(),
+            false,
+            &|body| parse_profiles(body).is_some(),
         );
         let body = std::fs::read_to_string(self.paths.smart_split_cache()).ok()?;
         let profiles = parse_profiles(&body)?;
@@ -362,8 +582,8 @@ impl ShardTransport {
             std::thread::sleep(Duration::from_millis(600));
             let mut statuses = Vec::new();
             for host in PROBE_HOSTS {
-                let out = Command::new("curl.exe")
-                    .args(["-sS", "-o", "NUL", "-w", "%{http_code}",
+                let out = Command::new(CURL_EXE)
+                    .args(["-sS", "-o", NULL_DEVICE, "-w", "%{http_code}",
                            "--max-time", "10",
                            "--socks5-hostname", &format!("127.0.0.1:{port}"),
                            &format!("https://{host}/")])
@@ -378,6 +598,7 @@ impl ShardTransport {
             }
             let _ = child.kill();
             let _ = child.wait();
+            let _ = std::fs::remove_file(self.paths.data_dir.join("smart-split-probe.json"));
             results.push((profile.key.clone(), statuses));
             if matches!(decide_measurement(&results), Measurement::Profile(_)) {
                 break;
@@ -393,6 +614,57 @@ impl ShardTransport {
     }
 }
 
+impl ShardTransport {
+    /// Rotation watchdog tick, driven by poll_status: re-probe
+    /// the live winner on a background thread every
+    /// ROTATION_PROBE_INTERVAL_SECS; sustained failure kills the
+    /// sidecar and fails the transport so the supervisor
+    /// reconnects onto a fresh race (a new winner), instead of
+    /// sitting Connected on a dead node forever.
+    fn rotation_tick(&mut self) {
+        if let Some(rx) = &self.rotation_rx {
+            match rx.try_recv() {
+                Ok(ok) => {
+                    self.rotation_rx = None;
+                    if self.watchdog.record_probe(ok) {
+                        if let Some(mut child) = self.child.take() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        self.state = TransportState::Failed;
+                        self.connected_at = None;
+                        self.message = Some(
+                            "SHARD node stopped passing traffic; reconnect to rotate"
+                                .to_string(),
+                        );
+                        self.events.push(StatusEvent::Failed {
+                            reason: "SHARD node degraded; rotation due".to_string(),
+                        });
+                        return;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.rotation_rx = None;
+                }
+            }
+        }
+        let due = self
+            .last_rotation_probe
+            .map(|at| at.elapsed() >= Duration::from_secs(ROTATION_PROBE_INTERVAL_SECS))
+            .unwrap_or(true);
+        if due && self.rotation_rx.is_none() {
+            self.last_rotation_probe = Some(Instant::now());
+            let (tx, rx): (Sender<bool>, Receiver<bool>) = std::sync::mpsc::channel();
+            self.rotation_rx = Some(rx);
+            std::thread::spawn(move || {
+                let ok = probe_through_socks(SHARD_SOCKS_PORT, PROBE_TIMEOUT_MS).is_ok();
+                let _ = tx.send(ok);
+            });
+        }
+    }
+}
+
 impl Transport for ShardTransport {
     fn protocol(&self) -> Protocol {
         Protocol::Shard
@@ -400,28 +672,33 @@ impl Transport for ShardTransport {
 
     fn start(&mut self, config: &CoreConfig) -> TransportResult<()> {
         config.validate().map_err(TransportError::InvalidConfig)?;
+        if self.child.is_some() {
+            let _ = self.stop();
+        }
         if !self.paths.xray_exe.is_file() {
             return Err(TransportError::NotImplemented(
                 "SHARD xray sidecar is not packaged in this build; no tunnel was started"
                     .to_string(),
             ));
         }
-        // Subscription fetch (6 h floor, ETag) before reading cache.
-        self.paths.refresh_cache(
-            "shard", SUBSCRIPTION_URL, &self.paths.subscription_cache(), false,
-        );
-        let body = std::fs::read_to_string(self.paths.subscription_cache()).map_err(|_| {
-            TransportError::NotImplemented(
-                "SHARD node subscription could not be fetched and no cache exists; no tunnel was started"
-                    .to_string(),
-            )
-        })?;
-        let pool = parse_batch(&body);
+        let (pool, source) = self.paths.load_pool()?;
         if pool.is_empty() {
             return Err(TransportError::Failed(
                 "no SHARD nodes available".to_string(),
             ));
         }
+        self.events.push(StatusEvent::Log {
+            level: "info".to_string(),
+            message: format!(
+                "SHARD pool: {} nodes from {}",
+                pool.len(),
+                match source {
+                    NodeSourceKind::UserFile => "user import file",
+                    NodeSourceKind::UserSubscription => "user subscription",
+                    NodeSourceKind::DefaultPool => "built-in public pool",
+                }
+            ),
+        });
         self.state = TransportState::Connecting;
         let mut health = self.load_health();
         let ranked = diversify(rank_nodes(pool, &|node| {
@@ -464,20 +741,11 @@ impl Transport for ShardTransport {
             config.log_level == "debug" || config.log_level == "trace",
         );
         if let Some(masks) = &smart_masks {
-            if let Some(outbounds) = tunnel.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
-                outbounds.extend(smart_split_outbounds(masks));
-            }
-            if let Some(rules) = tunnel
-                .get_mut("routing")
-                .and_then(|r| r.get_mut("rules"))
-                .and_then(|r| r.as_array_mut())
-            {
-                rules.insert(0, serde_json::json!({
-                    "type": "field",
-                    "domain": ["domain:instagram.com", "domain:youtube.com", "domain:twitter.com"],
-                    "outboundTag": "direct-frag"
-                }));
-            }
+            let geoblocked: Vec<String> = minab_fum_core::shard::BUILTIN_GEOBLOCKED_HOSTS
+                .iter()
+                .map(|h| h.to_string())
+                .collect();
+            apply_smart_split(&mut tunnel, masks, &[], &geoblocked);
         }
         let child = self.spawn_xray("tunnel.json", &tunnel)?;
         self.child = Some(child);
@@ -485,10 +753,22 @@ impl Transport for ShardTransport {
         self.latency_ms = Some(latency);
         // Connected only after the live listener passes the same
         // real-traffic probe (handshake alone is not evidence).
+        // Wait for xray to bind first; probing a not-yet-listening
+        // port would fail a healthy winner.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline
+            && TcpStream::connect(("127.0.0.1", SHARD_SOCKS_PORT)).is_err()
+        {
+            std::thread::sleep(Duration::from_millis(120));
+        }
         match probe_through_socks(SHARD_SOCKS_PORT, PROBE_TIMEOUT_MS) {
             Ok(_) => {
                 self.state = TransportState::Connected;
                 self.connected_at = Some(Instant::now());
+                self.watchdog = RotationWatchdog::default();
+                self.last_rotation_probe = Some(Instant::now());
+                self.rotation_rx = None;
+                self.message = None;
                 self.events.push(StatusEvent::StateChanged {
                     state: TransportState::Connected,
                 });
@@ -512,6 +792,10 @@ impl Transport for ShardTransport {
         self.state = TransportState::Disconnected;
         self.connected_at = None;
         self.active_node = None;
+        self.latency_ms = None;
+        self.rotation_rx = None;
+        // tunnel.json carries the winner's credentials.
+        let _ = std::fs::remove_file(self.paths.data_dir.join("tunnel.json"));
         Ok(())
     }
 
@@ -525,6 +809,8 @@ impl Transport for ShardTransport {
             if !alive {
                 self.state = TransportState::Failed;
                 self.message = Some("xray sidecar exited".to_string());
+            } else {
+                self.rotation_tick();
             }
         }
         TransportStatus {
@@ -541,5 +827,45 @@ impl Transport for ShardTransport {
 
     fn drain_events(&mut self) -> Vec<StatusEvent> {
         std::mem::take(&mut self.events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths_in(dir: &std::path::Path) -> ShardPaths {
+        ShardPaths {
+            xray_exe: dir.join("xray.exe"),
+            data_dir: dir.to_path_buf(),
+            user_nodes_file: dir.join("shard-user-nodes.txt"),
+            user_nodes_file_explicit: false,
+            user_subscription_url: None,
+        }
+    }
+
+    #[test]
+    fn user_import_file_wins_and_broken_import_never_falls_back() {
+        let dir = std::env::temp_dir().join(format!("shard-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = paths_in(&dir);
+        std::fs::write(
+            &paths.user_nodes_file,
+            "trojan://mine@203.0.113.9:443#mine\n",
+        )
+        .unwrap();
+        let (pool, source) = paths.load_pool().unwrap();
+        assert_eq!(source, NodeSourceKind::UserFile);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].credential, "mine");
+        // Broken import: error, not the public pool.
+        std::fs::write(&paths.user_nodes_file, "garbage\n").unwrap();
+        assert!(paths.load_pool().is_err());
+        // Explicit-but-missing file: error too.
+        let mut explicit = paths_in(&dir);
+        explicit.user_nodes_file = dir.join("missing.txt");
+        explicit.user_nodes_file_explicit = true;
+        assert!(explicit.load_pool().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

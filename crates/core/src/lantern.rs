@@ -38,6 +38,14 @@ pub const LANTERN_HTTP_PORT: u16 = 1827;
 pub const LANTERND_EXE: &str = "lanternd.exe";
 /// Staged radiance IPC CLI binary name (engines/).
 pub const LANTERN_CLI_EXE: &str = "lantern.exe";
+/// Legacy flashlight headless client binary name (engines/);
+/// unverified against today's network, test candidate only.
+pub const LANTERN_HEADLESS_EXE: &str = "lantern-headless.exe";
+/// Fixed radiance IPC pipe. Not configurable at the pin, so an
+/// official Lantern daemon owns the same pipe: the supervisor
+/// preflights for it and refuses to start (its CLI would otherwise
+/// talk to the official daemon) instead of colliding silently.
+pub const LANTERN_IPC_PIPE: &str = r"\\.\pipe\Lantern\lantern";
 /// Pinned radiance commit the supervisor contract was verified
 /// against (scripts/build_lantern.py PINNED_COMMIT).
 pub const RADIANCE_PINNED_COMMIT: &str =
@@ -89,15 +97,140 @@ impl Default for LanternSettings {
     }
 }
 
-impl LanternSettings {
-    pub fn validate(&self) -> Result<(), String> {
-        let c = self.exit_country.trim();
-        if c != "auto"
-            && !(c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic()))
-        {
-            return Err(format!("invalid exit country: {c}"));
+/// Which staged Lantern engine a start would use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanternEngine {
+    /// radiance daemon + IPC CLI (the pinned, supervised route).
+    Radiance,
+    /// Legacy flashlight headless client (no IPC; stop is kill-only
+    /// and must never run the radiance CLI disconnect, which would
+    /// talk to whatever daemon owns the fixed pipe).
+    LegacyHeadless,
+}
+
+impl LanternEngine {
+    pub fn uses_ipc(self) -> bool {
+        matches!(self, LanternEngine::Radiance)
+    }
+}
+
+/// Presence of the staged engine binaries (engines/), probed by the
+/// service and classified here so the gate logic stays testable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LanternEnginePresence {
+    pub daemon: bool,
+    pub cli: bool,
+    pub headless: bool,
+}
+
+/// Why a Lantern start is refused before any process spawns. Every
+/// variant is an honest NotImplemented in the transport: the opt-in
+/// permission gate is never bypassed or faked around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanternGate {
+    /// Pro requested but headless sign-in is not wired; never fall
+    /// back to the free tier silently.
+    ProNotWired,
+    /// No engine staged: default installers ship no Lantern at all.
+    EngineNotInstalled,
+    /// Half a radiance install (daemon without CLI or vice versa).
+    /// Refused rather than silently downgrading to the legacy
+    /// headless client, which would hide a broken opt-in staging.
+    PartialRadianceInstall { daemon: bool, cli: bool },
+}
+
+impl LanternGate {
+    pub fn message(self) -> String {
+        match self {
+            LanternGate::ProNotWired => "Lantern Pro sign-in is not wired \
+                headless yet; disable the Pro account option to use the \
+                free tier"
+                .to_string(),
+            LanternGate::EngineNotInstalled => "Lantern engine is not \
+                installed: it is opt-in only, gated on the Lantern \
+                network-access permission decision (docs/dns-tunnels.md)"
+                .to_string(),
+            LanternGate::PartialRadianceInstall { daemon, .. } => format!(
+                "Lantern radiance install is incomplete ({} present, {} \
+                 missing); re-stage the opt-in sidecars instead of \
+                 falling back to the legacy client",
+                if daemon { LANTERND_EXE } else { LANTERN_CLI_EXE },
+                if daemon { LANTERN_CLI_EXE } else { LANTERND_EXE },
+            ),
         }
-        Ok(())
+    }
+}
+
+impl LanternEnginePresence {
+    pub fn classify(self) -> Result<LanternEngine, LanternGate> {
+        match (self.daemon, self.cli) {
+            (true, true) => Ok(LanternEngine::Radiance),
+            (false, false) if self.headless => Ok(LanternEngine::LegacyHeadless),
+            (false, false) => Err(LanternGate::EngineNotInstalled),
+            (daemon, cli) => Err(LanternGate::PartialRadianceInstall { daemon, cli }),
+        }
+    }
+}
+
+/// Short, safe summary of radiance CLI output for error messages:
+/// control characters stripped, last three non-empty lines, capped.
+/// CLI output is diagnostics only; it never carries credentials in
+/// our invocation (no account material is passed on argv).
+pub fn summarize_cli_output(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|ch| match ch {
+            '\n' => '\n',
+            '\t' | '\r' => ' ',
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        })
+        .collect();
+    let lines: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(3)..].join(" | ");
+    if tail.chars().count() > 300 {
+        let capped: String = tail.chars().take(297).collect();
+        format!("{capped}...")
+    } else {
+        tail
+    }
+}
+
+impl LanternSettings {
+    /// Normalised exit country: `None` = auto (empty or "auto" in
+    /// any case), `Some("de")` = lowercase two-letter code. `Err`
+    /// carries the offending value for the validation message.
+    pub fn normalized_exit_country(&self) -> Result<Option<String>, String> {
+        let c = self.exit_country.trim();
+        if c.is_empty() || c.eq_ignore_ascii_case("auto") {
+            Ok(None)
+        } else if c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic()) {
+            Ok(Some(c.to_ascii_lowercase()))
+        } else {
+            Err(format!("invalid exit country: {c}"))
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.normalized_exit_country().map(|_| ())
+    }
+
+    /// Pre-spawn gate: Pro refusal first (never silently free-tier),
+    /// then engine classification. The permission/opt-in gate lives
+    /// in staging (no binaries in default installers), so a missing
+    /// engine is reported, never worked around.
+    pub fn start_gate(
+        &self,
+        presence: LanternEnginePresence,
+    ) -> Result<LanternEngine, LanternGate> {
+        if self.use_pro_account {
+            return Err(LanternGate::ProNotWired);
+        }
+        presence.classify()
     }
 
     /// Legacy headless-client argv (documented flags:
@@ -155,11 +288,13 @@ impl LanternSettings {
             ("RADIANCE_LOG_LEVEL".to_string(), "info".to_string()),
             ("RADIANCE_ENV".to_string(), "prod".to_string()),
         ];
-        let c = self.exit_country.trim();
-        if c != "auto" && !c.is_empty() {
+        // Invalid values are refused by validate() before start;
+        // here they simply add no simulation rather than passing a
+        // malformed country to the daemon.
+        if let Ok(Some(country)) = self.normalized_exit_country() {
             // Simulates country for config fetch (upstream example
             // is lowercase, e.g. RADIANCE_COUNTRY=cn).
-            env.push(("RADIANCE_COUNTRY".to_string(), c.to_ascii_lowercase()));
+            env.push(("RADIANCE_COUNTRY".to_string(), country));
         }
         env
     }
@@ -248,5 +383,106 @@ mod tests {
         };
         assert_eq!(env_map(&s)["RADIANCE_COUNTRY"], "de");
         assert_eq!(s.cli_set_argv(), vec!["set", "--smart-routing", "false"]);
+    }
+
+    #[test]
+    fn exit_country_normalisation() {
+        for auto in ["auto", "AUTO", " Auto ", ""] {
+            let s = LanternSettings {
+                exit_country: auto.into(),
+                ..Default::default()
+            };
+            assert_eq!(s.normalized_exit_country(), Ok(None), "{auto:?}");
+            assert!(s.validate().is_ok());
+            assert!(!env_map(&s).contains_key("RADIANCE_COUNTRY"));
+        }
+        let s = LanternSettings {
+            exit_country: " dE ".into(),
+            ..Default::default()
+        };
+        assert_eq!(s.normalized_exit_country(), Ok(Some("de".to_string())));
+        assert_eq!(env_map(&s)["RADIANCE_COUNTRY"], "de");
+        for bad in ["d", "deu", "d1", "d-"] {
+            let s = LanternSettings {
+                exit_country: bad.into(),
+                ..Default::default()
+            };
+            assert!(s.validate().is_err(), "{bad}");
+            // Malformed country never reaches the daemon env.
+            assert!(!env_map(&s).contains_key("RADIANCE_COUNTRY"));
+        }
+    }
+
+    #[test]
+    fn start_gate_matrix() {
+        let free = LanternSettings::default();
+        let presence = |daemon, cli, headless| LanternEnginePresence {
+            daemon,
+            cli,
+            headless,
+        };
+        assert_eq!(
+            free.start_gate(presence(true, true, false)),
+            Ok(LanternEngine::Radiance)
+        );
+        // Radiance wins over a also-staged legacy client.
+        assert_eq!(
+            free.start_gate(presence(true, true, true)),
+            Ok(LanternEngine::Radiance)
+        );
+        assert_eq!(
+            free.start_gate(presence(false, false, true)),
+            Ok(LanternEngine::LegacyHeadless)
+        );
+        assert_eq!(
+            free.start_gate(presence(false, false, false)),
+            Err(LanternGate::EngineNotInstalled)
+        );
+        // Half a radiance install never downgrades to legacy.
+        for p in [presence(true, false, true), presence(false, true, true)] {
+            match free.start_gate(p) {
+                Err(gate @ LanternGate::PartialRadianceInstall { .. }) => {
+                    assert!(gate.message().contains("incomplete"), "{}", gate.message());
+                }
+                other => panic!("expected partial-install gate, got {other:?}"),
+            }
+        }
+        // Pro is refused before engine classification, even with a
+        // complete engine staged and even with none.
+        let pro = LanternSettings {
+            use_pro_account: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            pro.start_gate(presence(true, true, false)),
+            Err(LanternGate::ProNotWired)
+        );
+        assert_eq!(
+            pro.start_gate(presence(false, false, false)),
+            Err(LanternGate::ProNotWired)
+        );
+        assert!(LanternGate::EngineNotInstalled
+            .message()
+            .contains("opt-in only"));
+        assert!(LanternEngine::Radiance.uses_ipc());
+        assert!(!LanternEngine::LegacyHeadless.uses_ipc());
+    }
+
+    #[test]
+    fn cli_output_summary_is_bounded_and_clean() {
+        assert_eq!(summarize_cli_output(""), "");
+        assert_eq!(summarize_cli_output("\n \n\t\n"), "");
+        assert_eq!(
+            summarize_cli_output("one\ntwo\nthree\nfour\n"),
+            "two | three | four"
+        );
+        // ANSI/control bytes never reach an error message raw.
+        let summary = summarize_cli_output("\u{1b}[31mfailed\u{7}\r\nretry\r\n");
+        assert!(!summary.contains('\u{1b}'), "{summary:?}");
+        assert!(summary.contains("failed"), "{summary:?}");
+        let long = "x".repeat(1000);
+        let summary = summarize_cli_output(&long);
+        assert_eq!(summary.chars().count(), 300);
+        assert!(summary.ends_with("..."));
     }
 }

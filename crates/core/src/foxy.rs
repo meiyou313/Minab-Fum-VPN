@@ -657,11 +657,22 @@ pub fn is_local_destination(host: &str) -> bool {
                 v6.is_loopback()
                     || v6.is_multicast()
                     || v6.is_unspecified()
+                    // ULA fc00::/7 and link-local fe80::/10.
                     || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    // IPv4-mapped loopback/private (::ffff:127.0.0.1).
+                    || v6
+                        .to_ipv4_mapped()
+                        .map(|v4| {
+                            v4.is_loopback() || v4.is_private() || v4.is_link_local()
+                        })
+                        .unwrap_or(false)
             }
         };
     }
-    false
+    // Names that must never be handed to the edge to resolve.
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
 }
 
 /// SOCKS reply code for an upstream CONNECT status (Android map).
@@ -998,6 +1009,132 @@ pub fn base64url_nopad(bytes: &[u8]) -> String {
     base64_encode(bytes, true, false)
 }
 
+// ---------------------------------------------------------------------
+// Control-plane helpers used by the service transport: DoH answer
+// parsing, country-ping aggregation, unreachable-target cache and
+// token/pass refresh timing. Pure + clock-injected for tests.
+// ---------------------------------------------------------------------
+
+/// Parse a Cloudflare/Google JSON DoH response into validated,
+/// deduplicated A/AAAA addresses (answer order kept, cap 16).
+/// CNAME/other records and non-IP `data` values are dropped, so a
+/// hostile or broken resolver cannot inject a dial string.
+pub fn parse_doh_answers(body: &str) -> Vec<std::net::IpAddr> {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(answers) = value.get("Answer").and_then(|a| a.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<std::net::IpAddr> = Vec::new();
+    for answer in answers {
+        let rtype = answer.get("type").and_then(|t| t.as_u64());
+        if rtype != Some(1) && rtype != Some(28) {
+            continue;
+        }
+        let Some(data) = answer.get("data").and_then(|d| d.as_str()) else {
+            continue;
+        };
+        if let Ok(ip) = data.trim().parse::<std::net::IpAddr>() {
+            // Family must match the record type.
+            if (rtype == Some(1)) != ip.is_ipv4() {
+                continue;
+            }
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    out
+}
+
+/// Best (minimum) measured ping per country code from raw attempts;
+/// `None` attempts (timeout/refused) are ignored. Feeds
+/// [`choose_country`] for Automatic selection.
+pub fn best_pings(attempts: &[(String, Option<i64>)]) -> HashMap<String, i64> {
+    let mut best: HashMap<String, i64> = HashMap::new();
+    for (code, ping) in attempts {
+        if let Some(ping) = ping.filter(|p| *p >= 0) {
+            best.entry(code.clone())
+                .and_modify(|cur| *cur = (*cur).min(ping))
+                .or_insert(ping);
+        }
+    }
+    best
+}
+
+/// Cache of targets the edge refused with 502/503/504, so repeat
+/// flows fail fast instead of re-dialling through the session.
+/// TTL per target follows [`unreachable_ttl_secs`] by strike count.
+#[derive(Debug, Default)]
+pub struct UnreachableCache {
+    entries: HashMap<String, (u32, i64)>, // authority -> (strikes, until_unix)
+}
+
+impl UnreachableCache {
+    pub fn new() -> UnreachableCache {
+        UnreachableCache::default()
+    }
+
+    /// Remember a refusal; returns true only for 502/503/504.
+    pub fn record_refusal(&mut self, authority: &str, status: Option<u16>, now_unix: i64) -> bool {
+        if !matches!(status, Some(502) | Some(503) | Some(504)) {
+            return false;
+        }
+        // Bound memory: expired entries keep their strike count
+        // (so repeat refusals keep doubling), pruned only at cap.
+        if self.entries.len() >= 512 && !self.entries.contains_key(authority) {
+            self.entries.retain(|_, (_, until)| *until > now_unix);
+            if self.entries.len() >= 512 {
+                return true;
+            }
+        }
+        let strikes = self
+            .entries
+            .get(authority)
+            .map(|(s, _)| s.saturating_add(1))
+            .unwrap_or(1);
+        let until = now_unix + unreachable_ttl_secs(strikes) as i64;
+        self.entries.insert(authority.to_string(), (strikes, until));
+        true
+    }
+
+    pub fn is_blocked(&self, authority: &str, now_unix: i64) -> bool {
+        self.entries
+            .get(authority)
+            .map(|(_, until)| *until > now_unix)
+            .unwrap_or(false)
+    }
+
+    /// A successful CONNECT clears any remembered refusal.
+    pub fn record_success(&mut self, authority: &str) {
+        self.entries.remove(authority);
+    }
+}
+
+/// Seconds from `now_unix` until the Guardian pass should be
+/// re-minted: 5 minutes before expiry, immediately if already
+/// inside that window, `None` when expiry is unknown (caller then
+/// relies on 401/403 health latching instead of a timer).
+pub fn pass_refresh_delay_secs(expires_at: Option<i64>, now_unix: i64) -> Option<u64> {
+    let expires_at = expires_at?;
+    Some((expires_at - 300 - now_unix).max(0) as u64)
+}
+
+/// Whether the stored FxA access token is expired or within the
+/// 120 s skew window and should be refreshed before use. Unknown
+/// timestamps (`stored_at_unix == 0`) count as needing refresh
+/// only when a lifetime was recorded.
+pub fn token_needs_refresh(stored_at_unix: i64, expires_in_secs: u64, now_unix: i64) -> bool {
+    if stored_at_unix <= 0 || expires_in_secs == 0 {
+        return false;
+    }
+    now_unix + 120 >= stored_at_unix + expires_in_secs as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1259,5 +1396,71 @@ mod tests {
         assert!(parse_verified_status(r#"{"verified":true}"#));
         assert!(!parse_verified_status(r#"{"verified":false}"#));
         assert_eq!(base64url_nopad(&[0xff, 0xee]), "_-4");
+    }
+
+    #[test]
+    fn doh_answers_validated_and_deduped() {
+        let body = r#"{"Answer":[
+            {"type":5,"data":"edge.example.net."},
+            {"type":1,"data":"203.0.113.7"},
+            {"type":1,"data":"203.0.113.7"},
+            {"type":1,"data":"not-an-ip"},
+            {"type":1,"data":"2001:db8::1"},
+            {"type":28,"data":"2001:db8::1"},
+            {"type":28,"data":"203.0.113.9"}
+        ]}"#;
+        let ips = parse_doh_answers(body);
+        assert_eq!(ips.len(), 2);
+        assert_eq!(ips[0].to_string(), "203.0.113.7");
+        assert_eq!(ips[1].to_string(), "2001:db8::1");
+        assert!(parse_doh_answers("nope").is_empty());
+        assert!(parse_doh_answers(r#"{"Status":3}"#).is_empty());
+    }
+
+    #[test]
+    fn best_pings_and_refresh_timing() {
+        let attempts = vec![
+            ("DE".to_string(), Some(80)),
+            ("DE".to_string(), Some(45)),
+            ("DE".to_string(), None),
+            ("NL".to_string(), None),
+            ("FR".to_string(), Some(-1)),
+        ];
+        let best = best_pings(&attempts);
+        assert_eq!(best.get("DE"), Some(&45));
+        assert!(!best.contains_key("NL"));
+        assert!(!best.contains_key("FR"));
+
+        assert_eq!(pass_refresh_delay_secs(None, 1_000), None);
+        assert_eq!(pass_refresh_delay_secs(Some(2_000), 1_000), Some(700));
+        assert_eq!(pass_refresh_delay_secs(Some(1_100), 1_000), Some(0));
+        assert!(token_needs_refresh(1_000, 3_600, 4_500));
+        assert!(!token_needs_refresh(1_000, 3_600, 2_000));
+        assert!(!token_needs_refresh(0, 3_600, 9_999_999));
+    }
+
+    #[test]
+    fn unreachable_cache_ttl_and_clear() {
+        let mut cache = UnreachableCache::new();
+        assert!(!cache.record_refusal("a.example:443", Some(404), 1_000));
+        assert!(!cache.is_blocked("a.example:443", 1_000));
+        assert!(cache.record_refusal("a.example:443", Some(503), 1_000));
+        assert!(cache.is_blocked("a.example:443", 1_029));
+        assert!(!cache.is_blocked("a.example:443", 1_031));
+        // Second strike doubles the TTL.
+        assert!(cache.record_refusal("a.example:443", Some(502), 2_000));
+        assert!(cache.is_blocked("a.example:443", 2_059));
+        cache.record_success("a.example:443");
+        assert!(!cache.is_blocked("a.example:443", 2_001));
+    }
+
+    #[test]
+    fn local_destination_names_and_v6() {
+        assert!(is_local_destination("localhost"));
+        assert!(is_local_destination("foo.localhost."));
+        assert!(is_local_destination("fe80::1"));
+        assert!(is_local_destination("::ffff:127.0.0.1"));
+        assert!(!is_local_destination("example.com"));
+        assert!(!is_local_destination("notlocalhost.example"));
     }
 }

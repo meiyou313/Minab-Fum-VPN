@@ -1055,6 +1055,9 @@ pub fn tunnel_config_json(
         "outbounds": [
             outbound_json(node, custom_cf_ip, true),
             {"tag": "dns-out", "protocol": "dns", "settings": {"userLevel": 1}},
+            // Explicit CIDRs below instead of geoip:private, so the
+            // config loads even when geo data files are absent.
+            {"tag": "direct", "protocol": "freedom"},
             {"tag": "blackhole", "protocol": "blackhole"}
         ],
         "dns": {
@@ -1063,7 +1066,15 @@ pub fn tunnel_config_json(
         },
         "fakedns": {"ipPool": "198.18.0.0/16", "poolSize": 1024},
         "routing": {"rules": [
-            {"type": "field", "port": "53", "outboundTag": "dns-out"}
+            {"type": "field", "port": "53", "outboundTag": "dns-out"},
+            // LAN/private destinations must never ride the node:
+            // the operator would see (and could answer) local
+            // traffic, and LAN services are unreachable via exit.
+            {"type": "field", "ip": [
+                "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                "127.0.0.0/8", "169.254.0.0/16",
+                "::1/128", "fc00::/7", "fe80::/10"
+            ], "outboundTag": "direct"}
         ]},
         "policy": {"levels": {
             "0": {"uplinkOnly": 0, "downlinkOnly": 0},
@@ -1079,7 +1090,6 @@ pub fn smart_split_outbounds(masks: &Value) -> Vec<Value> {
         json!({
             "tag": "direct-frag",
             "protocol": "freedom",
-            "settings": {"domainStrategy": "ForceIP"},
             "streamSettings": {
                 "sockopt": {
                     "domainStrategy": "ForceIP",
@@ -1115,13 +1125,618 @@ pub fn smart_split_budget_ms(masks: &Value) -> u64 {
                         .or_else(|| delay.as_u64())
                         .unwrap_or(0);
                     if value > 1 {
-                        stall += value;
+                        stall = stall.saturating_add(value);
                     }
                 }
             }
         }
     }
     (stall + 8_000).max(12_000).min(45_000)
+}
+
+// ---------------------------------------------------------------------
+// User-supplied nodes (import file / own subscription)
+// ---------------------------------------------------------------------
+//
+// Node ownership is an open product decision (docs/foxy-shard.md):
+// the default pool is scraped third-party configs. The paths below
+// let a user run SHARD entirely on nodes they supply, and the
+// service must prefer them and never silently fall back to the
+// default pool when a user source is configured but broken —
+// falling back would send traffic through strangers' servers the
+// user explicitly replaced.
+
+/// Hard cap for an import file / subscription body (4 MiB is
+/// ~50k share links; anything larger is not a node list).
+pub const MAX_IMPORT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Where the node pool came from, in precedence order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeSourceKind {
+    /// User import file (`shard-user-nodes.txt` / env override).
+    UserFile,
+    /// User-configured subscription URL (env override).
+    UserSubscription,
+    /// Built-in third-party pool (ownership decision still open).
+    DefaultPool,
+}
+
+/// Pick the pool source. A present user file wins over a user
+/// URL, which wins over the default pool.
+pub fn select_node_source(user_file_present: bool, user_url: Option<&str>) -> NodeSourceKind {
+    if user_file_present {
+        NodeSourceKind::UserFile
+    } else if user_url.map(|u| !u.trim().is_empty()).unwrap_or(false) {
+        NodeSourceKind::UserSubscription
+    } else {
+        NodeSourceKind::DefaultPool
+    }
+}
+
+/// Validate a user subscription URL before it reaches curl.
+/// HTTPS only (the body carries credentials), no userinfo (it
+/// would leak via process lists/logs; tokens belong in the query
+/// the provider issued), no whitespace/quotes/backslashes (the
+/// URL is written into a curl config on stdin).
+pub fn validate_subscription_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "subscription URL must start with https://".to_string())?;
+    if url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\') {
+        return Err("subscription URL contains illegal characters".to_string());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("subscription URL has no host".to_string());
+    }
+    if authority.contains('@') {
+        return Err(
+            "subscription URL must not embed a username/password; use the provider token URL"
+                .to_string(),
+        );
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || port.parse::<u16>().is_err() {
+            return Err("subscription URL has an invalid host:port".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Result of parsing a user import: usable nodes plus honest
+/// counts so the UI/log can say why lines were dropped.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImportReport {
+    pub nodes: Vec<ShardNode>,
+    /// Non-blank, non-comment lines seen.
+    pub lines_seen: usize,
+    /// Lines that are not a supported share link (incl. vmess://,
+    /// which Android excludes too).
+    pub unsupported: usize,
+    /// Lines dropped as exact or node-key duplicates.
+    pub duplicates: usize,
+}
+
+/// Parse a user-supplied node list. Accepts the same shapes as a
+/// subscription body (plain share links, whole-body base64) plus
+/// a JSON array of share-link strings (common export shape).
+/// Bounded by [`MAX_IMPORT_BYTES`]; oversize input yields an
+/// empty report rather than a partial parse.
+pub fn parse_import(body: &str) -> ImportReport {
+    if body.len() > MAX_IMPORT_BYTES {
+        return ImportReport::default();
+    }
+    let trimmed = body.trim();
+    let text: String = if trimmed.starts_with('[') {
+        match serde_json::from_str::<Vec<String>>(trimmed) {
+            Ok(links) => links.join("\n"),
+            Err(_) => body.to_string(),
+        }
+    } else {
+        // Whole-body base64 first, same order as parse_batch.
+        let decoded = base64_decode(trimmed)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        if !decoded.is_empty() && !try_parse_batch(&decoded).is_empty() {
+            decoded
+        } else {
+            body.to_string()
+        }
+    };
+    let mut report = ImportReport::default();
+    let mut seen_lines: Vec<&str> = Vec::new();
+    // Reversed publisher order, matching parse_batch.
+    for raw in text.lines().rev() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        report.lines_seen += 1;
+        if seen_lines.contains(&line) {
+            report.duplicates += 1;
+            continue;
+        }
+        seen_lines.push(line);
+        match parse_one(line) {
+            Some(node) => {
+                if node.address.contains('[') || node.address.contains(']') || node.port == 0 {
+                    report.unsupported += 1;
+                } else if report.nodes.iter().any(|n| n.key() == node.key()) {
+                    report.duplicates += 1;
+                } else {
+                    report.nodes.push(node);
+                }
+            }
+            None => report.unsupported += 1,
+        }
+    }
+    report
+}
+
+// ---------------------------------------------------------------------
+// Rotation watchdog (pure decision; service owns the probing)
+// ---------------------------------------------------------------------
+
+/// How often the live winner is re-probed while connected.
+pub const ROTATION_PROBE_INTERVAL_SECS: u64 = 60;
+/// Consecutive failed re-probes before the node is declared
+/// degraded and rotation (reconnect onto a fresh race) is due.
+pub const ROTATION_FAILURE_THRESHOLD: u32 = 3;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RotationWatchdog {
+    pub consecutive_failures: u32,
+}
+
+impl RotationWatchdog {
+    /// Record one re-probe; returns true when rotation is due.
+    /// A single success resets the streak, so transient loss
+    /// never tears down a working tunnel.
+    pub fn record_probe(&mut self, ok: bool) -> bool {
+        if ok {
+            self.consecutive_failures = 0;
+            false
+        } else {
+            self.consecutive_failures += 1;
+            self.consecutive_failures >= ROTATION_FAILURE_THRESHOLD
+        }
+    }
+}
+
+/// Per-candidate probe timeout inside a race slice: never let
+/// one candidate's ladder overrun the slice budget.
+pub fn probe_timeout_for_budget(remaining_ms: u64) -> u64 {
+    remaining_ms.min(PROBE_TIMEOUT_MS)
+}
+
+// ---------------------------------------------------------------------
+// SmartSplit rules / DNS / measurement (Android ShardConfigs
+// .smartSplitRules + .smartSplitDns, SmartSplit.kt, RemotePolicy
+// builtins). Pure rendering + verdicts; the service fetches remote
+// policy/profile data, runs probes and persists measurements.
+// ---------------------------------------------------------------------
+
+/// Domains that must never take the direct path: an Iranian exit
+/// IP is refused at the far end (sanctioned), or the service is
+/// blocked hard enough that only the node reaches it (Telegram /
+/// WhatsApp). Upstream `SANCTIONED_DOMAINS`, verbatim.
+pub const SANCTIONED_DOMAINS: [&str; 8] = [
+    "geosite:openai",
+    "geosite:anthropic",
+    "geosite:xai",
+    "geosite:google-deepmind",
+    "domain:clients6.google.com",
+    "full:content.googleapis.com",
+    "geosite:telegram",
+    "geosite:whatsapp",
+];
+
+/// The three Google hosts that must share Gemini's exit IP.
+pub const GOOGLE_SESSION_HOSTS: [&str; 3] = [
+    "full:accounts.google.com",
+    "full:www.google.com",
+    "full:ogs.google.com",
+];
+
+/// Builtin geoblocked hosts (upstream `RemotePolicy
+/// .BUILTIN_GEOBLOCKED`): sites refusing Iranian source IPs.
+/// Remote policy may replace this list; rendering wraps `full:`.
+pub const BUILTIN_GEOBLOCKED_HOSTS: [&str; 7] = [
+    "www.nvidia.com",
+    "nvidia.com",
+    "images.nvidia.com",
+    "www.avast.com",
+    "avast.com",
+    "www.android.com",
+    "android.com",
+];
+
+/// Meta address space for WhatsApp's hostname-less Noise sockets,
+/// plus the AWS Global Accelerator prefixes its edges live on.
+pub const WHATSAPP_TRANSPORT_IPS: [&str; 3] = [
+    "geoip:facebook",
+    "15.197.128.0/17",
+    "3.33.128.0/17",
+];
+
+/// A remote-policy hostname is bare or `*.`-prefixed, nothing else:
+/// the policy file must never inject a `geosite:` token or CIDR
+/// into the config (upstream RemotePolicy validator).
+fn valid_policy_host(host: &str) -> bool {
+    let bare = host.strip_prefix("*.").unwrap_or(host);
+    !bare.is_empty()
+        && bare.len() <= 253
+        && bare.contains('.')
+        && bare.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
+/// Sanctioned rule domains: compiled list plus remote-policy
+/// additions (`*.x` → `domain:x`, bare → `full:x`, invalid
+/// dropped). Additive only — policy can never remove a geosite.
+pub fn sanctioned_rule_domains(extra_hosts: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = SANCTIONED_DOMAINS.iter().map(|s| s.to_string()).collect();
+    for host in extra_hosts {
+        let host = host.trim().to_ascii_lowercase();
+        if !valid_policy_host(&host) {
+            continue;
+        }
+        let rule = match host.strip_prefix("*.") {
+            Some(rest) => format!("domain:{rest}"),
+            None => format!("full:{host}"),
+        };
+        if !out.contains(&rule) {
+            out.push(rule);
+        }
+    }
+    out
+}
+
+/// Geoblocked rule domains: `full:` per host, invalid dropped.
+pub fn geo_blocked_rule_domains(hosts: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for host in hosts {
+        let host = host.trim().to_ascii_lowercase();
+        if valid_policy_host(&host) && !host.starts_with("*.") {
+            let rule = format!("full:{host}");
+            if !out.contains(&rule) {
+                out.push(rule);
+            }
+        }
+    }
+    out
+}
+
+fn field_rule(extra: Value, outbound_tag: &str) -> Value {
+    let mut rule = Map::new();
+    rule.insert("type".to_string(), json!("field"));
+    if let Value::Object(map) = extra {
+        rule.extend(map);
+    }
+    rule.insert("outboundTag".to_string(), json!(outbound_tag));
+    Value::Object(rule)
+}
+
+/// The SmartSplit rule table, in upstream order — order IS the
+/// behaviour (each position was decided by a field failure; see
+/// docs/foxy-shard.md). `extra_sanctioned` / `geoblocked_hosts`
+/// are remote-policy host lists (pass
+/// [`BUILTIN_GEOBLOCKED_HOSTS`] when no policy was fetched).
+pub fn smart_split_rules(extra_sanctioned: &[String], geoblocked_hosts: &[String]) -> Vec<Value> {
+    let probe_hosts: Vec<String> = PROBE_TARGETS
+        .iter()
+        .map(|(host, _, _)| format!("full:{host}"))
+        .collect();
+    let mut telegram_whatsapp_ips: Vec<String> = vec!["geoip:telegram".to_string()];
+    telegram_whatsapp_ips.extend(WHATSAPP_TRANSPORT_IPS.iter().map(|s| s.to_string()));
+    vec![
+        // 1. The DoH resolver's own TLS, through the fragmenter.
+        field_rule(json!({"inboundTag": ["doh"]}), "direct-frag"),
+        // 2. Sanctioned names' DoH lookups leave through the node.
+        field_rule(json!({"inboundTag": ["shard-dns"]}), "proxy"),
+        // 3. Everything else on port 53: answered by the dns module.
+        field_rule(json!({"port": 53}), "dns-out"),
+        // 3b. Health-probe endpoints through the node, or the
+        // watchdog measures the carrier instead of the node.
+        field_rule(
+            json!({"domain": probe_hosts, "network": "tcp", "port": "80"}),
+            "proxy",
+        ),
+        // 4. Sanctioned + Telegram + WhatsApp by name.
+        field_rule(
+            json!({"domain": sanctioned_rule_domains(extra_sanctioned)}),
+            "proxy",
+        ),
+        // 4b. Google session hosts, TCP/443 only (push must survive
+        // a dead node).
+        field_rule(
+            json!({"domain": GOOGLE_SESSION_HOSTS, "network": "tcp", "port": "443"}),
+            "proxy",
+        ),
+        // 4c. Geoblocked hosts, TCP/443, before the Iranian rules.
+        field_rule(
+            json!({
+                "domain": geo_blocked_rule_domains(geoblocked_hosts),
+                "network": "tcp",
+                "port": "443"
+            }),
+            "proxy",
+        ),
+        // 4d. Meta QUIC killed so Instagram/Facebook fall back to
+        // fragmented TCP (the fragmenter is a TCP mask).
+        field_rule(
+            json!({
+                "domain": ["geosite:instagram", "geosite:facebook"],
+                "network": "udp",
+                "port": "443"
+            }),
+            "blackhole",
+        ),
+        // 5. Meta with a sniffed hostname: direct-frag, claimed
+        // before geoip:facebook below can swallow it.
+        field_rule(
+            json!({"domain": ["geosite:instagram", "geosite:facebook"]}),
+            "direct-frag",
+        ),
+        // 6. Telegram/WhatsApp by address (no SNI to sniff).
+        field_rule(json!({"ip": telegram_whatsapp_ips}), "proxy"),
+        // 7-8. Iranian and private: direct, never fragmented.
+        field_rule(
+            json!({"domain": ["domain:ir", "geosite:category-ir"]}),
+            "direct-plain",
+        ),
+        field_rule(
+            json!({"ip": ["geoip:ir", "geoip:private"]}),
+            "direct-plain",
+        ),
+        // 9. The censor's block-page host.
+        field_rule(json!({"ip": ["10.10.34.0/24"]}), "blackhole"),
+        // 10. Foreign QUIC: kill so TCP fallback gets fragmented.
+        field_rule(json!({"network": "udp", "port": "443"}), "blackhole"),
+        // 11-12. Foreign TLS / TCP 443: the fragmenter's job.
+        field_rule(
+            json!({"network": "tcp", "protocol": ["tls"]}),
+            "direct-frag",
+        ),
+        field_rule(json!({"network": "tcp", "port": "443"}), "direct-frag"),
+        // 13-14. Anything else: direct and unfragmented, not blocked.
+        field_rule(json!({"network": "tcp"}), "direct-plain"),
+        field_rule(json!({"network": "udp"}), "direct-plain"),
+    ]
+}
+
+/// SmartSplit DNS (upstream `smartSplitDns`): sanctioned names via
+/// DoH through the node (`shard-dns`), Iranian names via the system
+/// resolver, everything else via fronted DoH (`doh`). Scoped
+/// servers are `skipFallback` + `finalQuery` so a miss cannot leak
+/// onto the wrong path.
+pub fn smart_split_dns(extra_sanctioned: &[String]) -> Value {
+    json!({
+        "queryStrategy": "UseSystem",
+        "useSystemHosts": true,
+        "serveStale": true,
+        "hosts": {"cloudflare-dns.com": "challenges.cloudflare.com"},
+        "servers": [
+            {
+                "tag": "shard-dns",
+                "address": "https://1.1.1.1/dns-query",
+                "domains": sanctioned_rule_domains(extra_sanctioned),
+                "skipFallback": true,
+                "finalQuery": true,
+                "timeoutMs": 12000
+            },
+            {
+                "address": "localhost",
+                "domains": [
+                    "domain:ir",
+                    "geosite:category-ir",
+                    "full:challenges.cloudflare.com"
+                ],
+                "skipFallback": true,
+                "finalQuery": true
+            },
+            {
+                "tag": "doh",
+                "address": "https://cloudflare-dns.com/dns-query",
+                "timeoutMs": 12000
+            }
+        ]
+    })
+}
+
+/// Apply SmartSplit to a rendered tunnel config: append the direct
+/// legs, swap in the SmartSplit DNS + rule table, make sniffing
+/// route-only (sniffed name decides the route, original IP is
+/// dialled), and mark `dns-out` non-IP-drop. Idempotent: applying
+/// twice does not duplicate outbounds. Upstream appends a second
+/// `dns-out` outbound; xray tags must be unique, so the existing
+/// one's settings are upgraded instead.
+pub fn apply_smart_split(
+    tunnel: &mut Value,
+    masks: &Value,
+    extra_sanctioned: &[String],
+    geoblocked_hosts: &[String],
+) {
+    let Some(root) = tunnel.as_object_mut() else {
+        return;
+    };
+    if let Some(outbounds) = root.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
+        for outbound in outbounds.iter_mut() {
+            if outbound.get("tag").and_then(|t| t.as_str()) == Some("dns-out") {
+                outbound["settings"] = json!({"nonIPQuery": "drop", "userLevel": 1});
+            }
+        }
+        for leg in smart_split_outbounds(masks) {
+            let tag = leg.get("tag").and_then(|t| t.as_str()).unwrap_or("");
+            if !outbounds
+                .iter()
+                .any(|o| o.get("tag").and_then(|t| t.as_str()) == Some(tag))
+            {
+                outbounds.push(leg);
+            }
+        }
+    }
+    if let Some(inbound) = root
+        .get_mut("inbounds")
+        .and_then(|i| i.as_array_mut())
+        .and_then(|i| i.first_mut())
+    {
+        inbound["sniffing"]["routeOnly"] = json!(true);
+    }
+    root.insert("dns".to_string(), smart_split_dns(extra_sanctioned));
+    root.insert(
+        "routing".to_string(),
+        json!({"rules": smart_split_rules(extra_sanctioned, geoblocked_hosts)}),
+    );
+}
+
+/// Measurement probe hosts: SNI-blocked, three operators. A pass
+/// on an unblocked host would measure latency, not fragmentation.
+pub const SMART_SPLIT_PROBE_HOSTS: [&str; 3] =
+    ["www.instagram.com", "www.youtube.com", "twitter.com"];
+/// Stored sentinel for "measured, fragmentation does not work on
+/// this network" — distinct from absent ("not yet measured").
+pub const SMART_SPLIT_NO_PROFILE: &str = "none";
+/// Per-network measurement prefs key prefix.
+pub const SMART_SPLIT_PROFILE_PREFIX: &str = "smart_split_profile_";
+
+/// Per-network measurement key (upstream `networkKey`): carrier
+/// MCC+MNC on cellular, one shared key for Wi-Fi / Ethernet.
+pub fn smart_split_network_key(kind: &str, operator: &str) -> String {
+    match kind {
+        "wifi" => "wifi".to_string(),
+        "ethernet" | "eth" => "eth".to_string(),
+        "cellular" | "cell" => {
+            if operator.trim().is_empty() {
+                "cell".to_string()
+            } else {
+                format!("cell:{}", operator.trim())
+            }
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
+pub fn smart_split_profile_key(kind: &str, operator: &str) -> String {
+    format!(
+        "{SMART_SPLIT_PROFILE_PREFIX}{}",
+        smart_split_network_key(kind, operator)
+    )
+}
+
+/// Measurement state for one network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmartSplitMeasurement {
+    /// Never probed: measure on next connect.
+    NotMeasured,
+    /// Probed, no profile worked: do not re-probe every connect.
+    Unavailable,
+    /// Winning profile key (index into the mirror list).
+    Profile(String),
+}
+
+impl SmartSplitMeasurement {
+    pub fn from_stored(stored: Option<&str>) -> SmartSplitMeasurement {
+        match stored {
+            None | Some("") => SmartSplitMeasurement::NotMeasured,
+            Some(SMART_SPLIT_NO_PROFILE) => SmartSplitMeasurement::Unavailable,
+            Some(key) => SmartSplitMeasurement::Profile(key.to_string()),
+        }
+    }
+
+    /// Value to persist; `None` clears the measurement.
+    pub fn stored_value(&self) -> Option<String> {
+        match self {
+            SmartSplitMeasurement::NotMeasured => None,
+            SmartSplitMeasurement::Unavailable => {
+                Some(SMART_SPLIT_NO_PROFILE.to_string())
+            }
+            SmartSplitMeasurement::Profile(key) => Some(key.clone()),
+        }
+    }
+
+    /// Whether a connect should run the measurement probe.
+    pub fn needs_measurement(&self) -> bool {
+        matches!(self, SmartSplitMeasurement::NotMeasured)
+    }
+}
+
+/// A measurement probe counts when any HTTP response arrived: the
+/// fragmented TLS handshake completed past the DPI. (Upstream
+/// `probeOne` accepts any `HTTP/` status line; 200/301 are just
+/// the expected answers.)
+pub fn smart_split_probe_passes(status: Option<u16>) -> bool {
+    matches!(status, Some(100..=599))
+}
+
+/// Measurement verdict: first profile with any passing probe wins;
+/// none passing = measured unavailable, not "try again next time".
+pub fn decide_smart_split_measurement(
+    results: &[(String, Vec<Option<u16>>)],
+) -> SmartSplitMeasurement {
+    for (key, statuses) in results {
+        if statuses.iter().any(|s| smart_split_probe_passes(*s)) {
+            return SmartSplitMeasurement::Profile(key.clone());
+        }
+    }
+    SmartSplitMeasurement::Unavailable
+}
+
+/// One profile's measurement step: budget from its own mask stalls
+/// (a stalling profile judged by a plain profile's clock fails
+/// everywhere), hosts in order, user-visible attempt label that
+/// never prints the profile key/name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartSplitProbePlan {
+    pub key: String,
+    pub budget_ms: u64,
+    pub hosts: Vec<&'static str>,
+    pub attempt_label: String,
+}
+
+pub fn smart_split_measurement_plan(
+    profiles: &[(String, Value)],
+) -> Vec<SmartSplitProbePlan> {
+    let total = profiles.len();
+    profiles
+        .iter()
+        .enumerate()
+        .map(|(index, (key, masks))| SmartSplitProbePlan {
+            key: key.clone(),
+            budget_ms: smart_split_budget_ms(masks),
+            hosts: SMART_SPLIT_PROBE_HOSTS.to_vec(),
+            attempt_label: format!("attempt {} of {}", index + 1, total),
+        })
+        .collect()
+}
+
+/// Xray config for measuring one profile: loopback SOCKS inbound
+/// routed only to the fragmented direct leg. The probe itself must
+/// be HTTPS/443 to a blocked SNI (see [`SMART_SPLIT_PROBE_HOSTS`]);
+/// a port-80 probe never fires the tlshello mask.
+pub fn smart_split_probe_config(masks: &Value, socks_port: u16) -> Value {
+    json!({
+        "log": {"loglevel": "warning", "access": "none"},
+        "inbounds": [{
+            "tag": "socks-in",
+            "listen": "127.0.0.1",
+            "port": socks_port,
+            "protocol": "socks",
+            "settings": {"auth": "noauth", "udp": false}
+        }],
+        "outbounds": smart_split_outbounds(masks),
+        "routing": {"rules": [
+            {"type": "field", "inboundTag": ["socks-in"], "outboundTag": "direct-frag"}
+        ]}
+    })
 }
 
 /// Settings surface mirroring Android keys.
@@ -1283,6 +1898,76 @@ mod tests {
     }
 
     #[test]
+    fn import_report_counts_honestly() {
+        let body = "# my nodes\ntrojan://a@203.0.113.1:443#one\nvmess://eyJhZGQiOiJ4In0=\nnot a link\ntrojan://a@203.0.113.1:443#one\n\nsocks5://user:pass@203.0.113.2:1080#two\n";
+        let report = parse_import(body);
+        assert_eq!(report.nodes.len(), 2);
+        assert_eq!(report.lines_seen, 5);
+        assert_eq!(report.unsupported, 2);
+        assert_eq!(report.duplicates, 1);
+        // JSON array export shape.
+        let json_body = r#"["trojan://a@203.0.113.1:443#one"]"#;
+        assert_eq!(parse_import(json_body).nodes.len(), 1);
+        // Oversize input is refused whole, not partially parsed.
+        let big = "x".repeat(MAX_IMPORT_BYTES + 1);
+        assert!(parse_import(&big).nodes.is_empty());
+    }
+
+    #[test]
+    fn node_source_precedence_and_url_validation() {
+        assert_eq!(
+            select_node_source(true, Some("https://example.com/sub")),
+            NodeSourceKind::UserFile
+        );
+        assert_eq!(
+            select_node_source(false, Some("https://example.com/sub")),
+            NodeSourceKind::UserSubscription
+        );
+        assert_eq!(select_node_source(false, Some("  ")), NodeSourceKind::DefaultPool);
+        assert_eq!(select_node_source(false, None), NodeSourceKind::DefaultPool);
+        assert!(validate_subscription_url("https://example.com/sub?token=abc").is_ok());
+        assert!(validate_subscription_url("http://example.com/sub").is_err());
+        assert!(validate_subscription_url("https://user:pass@example.com/sub").is_err());
+        assert!(validate_subscription_url("https://exa mple.com/sub").is_err());
+        assert!(validate_subscription_url("https://example.com:99999/sub").is_err());
+        assert!(validate_subscription_url("https:///sub").is_err());
+    }
+
+    #[test]
+    fn rotation_watchdog_needs_consecutive_failures() {
+        let mut dog = RotationWatchdog::default();
+        assert!(!dog.record_probe(false));
+        assert!(!dog.record_probe(false));
+        assert!(!dog.record_probe(true)); // success resets
+        assert!(!dog.record_probe(false));
+        assert!(!dog.record_probe(false));
+        assert!(dog.record_probe(false));
+        assert_eq!(probe_timeout_for_budget(60_000), PROBE_TIMEOUT_MS);
+        assert_eq!(probe_timeout_for_budget(900), 900);
+    }
+
+    #[test]
+    fn tunnel_config_keeps_private_traffic_off_node() {
+        let node = parse_one("trojan://secret@203.0.113.10:443#x").unwrap();
+        let config = tunnel_config_json(&node, SHARD_SOCKS_PORT, false, "", false);
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["outboundTag"], json!("dns-out"));
+        assert_eq!(rules[1]["outboundTag"], json!("direct"));
+        assert!(config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == json!("direct")));
+        let mut split_config = config.clone();
+        apply_smart_split(&mut split_config, &json!([]), &[], &[]);
+        assert!(split_config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == json!("direct-frag")));
+    }
+
+    #[test]
     fn settings_validate_custom_ip() {
         assert!(ShardSettings::default().validate().is_ok());
         let bad = ShardSettings {
@@ -1290,5 +1975,162 @@ mod tests {
             smart_split_enabled: false,
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn smart_split_rule_table_order_and_policy_mapping() {
+        let extra = vec![
+            "*.perplexity.ai".to_string(),
+            "claude.ai".to_string(),
+            "geosite:evil".to_string(),
+            "10.0.0.0/8".to_string(),
+        ];
+        let sanctioned = sanctioned_rule_domains(&extra);
+        assert!(sanctioned.contains(&"geosite:telegram".to_string()));
+        assert!(sanctioned.contains(&"domain:perplexity.ai".to_string()));
+        assert!(sanctioned.contains(&"full:claude.ai".to_string()));
+        // Policy can never inject geosite/CIDR tokens.
+        assert!(!sanctioned.iter().any(|d| d.contains("evil")));
+        assert!(!sanctioned.iter().any(|d| d.contains("10.0.0.0")));
+
+        let geoblocked: Vec<String> =
+            BUILTIN_GEOBLOCKED_HOSTS.iter().map(|s| s.to_string()).collect();
+        let rules = smart_split_rules(&extra, &geoblocked);
+        assert_eq!(rules.len(), 18);
+        let tags: Vec<&str> = rules
+            .iter()
+            .map(|r| r["outboundTag"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tags,
+            vec![
+                "direct-frag", "proxy", "dns-out", "proxy", "proxy", "proxy",
+                "proxy", "blackhole", "direct-frag", "proxy", "direct-plain",
+                "direct-plain", "blackhole", "blackhole", "direct-frag",
+                "direct-frag", "direct-plain", "direct-plain"
+            ]
+        );
+        // Probe rule names the probe hosts on port 80 only.
+        assert_eq!(rules[3]["port"], json!("80"));
+        assert!(rules[3]["domain"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("full:cp.cloudflare.com")));
+        // Geoblocked hosts are full: wrapped.
+        assert!(rules[6]["domain"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("full:www.nvidia.com")));
+        // Telegram/WhatsApp by address.
+        assert!(rules[9]["ip"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("geoip:telegram")));
+        assert!(rules[9]["ip"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("15.197.128.0/17")));
+    }
+
+    #[test]
+    fn smart_split_dns_and_apply_to_tunnel() {
+        let dns = smart_split_dns(&[]);
+        assert_eq!(dns["queryStrategy"], json!("UseSystem"));
+        assert_eq!(dns["servers"][0]["tag"], json!("shard-dns"));
+        assert_eq!(dns["servers"][0]["skipFallback"], json!(true));
+        assert_eq!(dns["servers"][2]["tag"], json!("doh"));
+
+        let node = parse_one("trojan://secret@203.0.113.10:443#x").unwrap();
+        let mut tunnel = tunnel_config_json(&node, SHARD_SOCKS_PORT, false, "", false);
+        assert_eq!(tunnel["fakedns"]["ipPool"], json!("198.18.0.0/16"));
+        let masks = json!([{"type": "fragment", "settings": {"delays": ["0"]}}]);
+        let geoblocked: Vec<String> =
+            BUILTIN_GEOBLOCKED_HOSTS.iter().map(|s| s.to_string()).collect();
+        apply_smart_split(&mut tunnel, &masks, &[], &geoblocked);
+        apply_smart_split(&mut tunnel, &masks, &[], &geoblocked); // idempotent
+        let outbounds = tunnel["outbounds"].as_array().unwrap();
+        let tags: Vec<&str> = outbounds
+            .iter()
+            .map(|o| o["tag"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tags,
+            vec![
+                "proxy", "dns-out", "direct", "blackhole", "direct-frag",
+                "direct-plain"
+            ]
+        );
+        // dns-out upgraded in place, not duplicated.
+        assert_eq!(outbounds[1]["settings"]["nonIPQuery"], json!("drop"));
+        // direct-frag: sockopt ForceIP only, no settings block.
+        assert!(outbounds[4].get("settings").is_none());
+        assert_eq!(
+            outbounds[4]["streamSettings"]["sockopt"]["domainStrategy"],
+            json!("ForceIP")
+        );
+        assert_eq!(tunnel["inbounds"][0]["sniffing"]["routeOnly"], json!(true));
+        assert_eq!(tunnel["routing"]["rules"].as_array().unwrap().len(), 18);
+        assert_eq!(tunnel["dns"]["servers"][0]["tag"], json!("shard-dns"));
+    }
+
+    #[test]
+    fn smart_split_measurement_logic() {
+        assert_eq!(
+            SmartSplitMeasurement::from_stored(None),
+            SmartSplitMeasurement::NotMeasured
+        );
+        assert_eq!(
+            SmartSplitMeasurement::from_stored(Some("none")),
+            SmartSplitMeasurement::Unavailable
+        );
+        assert_eq!(
+            SmartSplitMeasurement::from_stored(Some("1")),
+            SmartSplitMeasurement::Profile("1".to_string())
+        );
+        assert!(SmartSplitMeasurement::NotMeasured.needs_measurement());
+        assert!(!SmartSplitMeasurement::Unavailable.needs_measurement());
+        assert_eq!(
+            SmartSplitMeasurement::Unavailable.stored_value().as_deref(),
+            Some("none")
+        );
+        assert_eq!(smart_split_profile_key("wifi", ""), "smart_split_profile_wifi");
+        assert_eq!(
+            smart_split_profile_key("cellular", "43211"),
+            "smart_split_profile_cell:43211"
+        );
+        assert_eq!(smart_split_network_key("cellular", ""), "cell");
+
+        // Any HTTP response proves the handshake got through.
+        assert!(smart_split_probe_passes(Some(403)));
+        assert!(!smart_split_probe_passes(None));
+        assert!(!smart_split_probe_passes(Some(0)));
+        assert_eq!(
+            decide_smart_split_measurement(&[
+                ("0".to_string(), vec![None, None]),
+                ("1".to_string(), vec![Some(301)]),
+            ]),
+            SmartSplitMeasurement::Profile("1".to_string())
+        );
+        assert_eq!(
+            decide_smart_split_measurement(&[("0".to_string(), vec![None])]),
+            SmartSplitMeasurement::Unavailable
+        );
+
+        let plan = smart_split_measurement_plan(&[
+            ("0".to_string(), json!([{"settings": {"delays": ["0"]}}])),
+            ("1".to_string(), json!([{"settings": {"delays": [2000, "3000", 1]}}])),
+        ]);
+        assert_eq!(plan[0].budget_ms, 12_000);
+        assert_eq!(plan[1].budget_ms, 13_000);
+        assert_eq!(plan[1].attempt_label, "attempt 2 of 2");
+        assert_eq!(plan[0].hosts, SMART_SPLIT_PROBE_HOSTS.to_vec());
+
+        let probe = smart_split_probe_config(&json!([]), 21_450);
+        assert_eq!(probe["inbounds"][0]["listen"], json!("127.0.0.1"));
+        assert_eq!(probe["outbounds"][0]["tag"], json!("direct-frag"));
+        assert_eq!(
+            probe["routing"]["rules"][0]["outboundTag"],
+            json!("direct-frag")
+        );
     }
 }
