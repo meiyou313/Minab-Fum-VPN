@@ -16,8 +16,13 @@ import subprocess
 import sys
 
 FORK_REPO = "https://github.com/shirokhorshid/psiphon-tunnel-core"
-# Pin a full commit SHA after fork verification; empty = refuse.
-FORK_COMMIT = ""
+# Pinned 2026-12-12 after verifying the fork at this commit carries
+# the CDN-fronting config keys (psiphon/config.go:
+# FrontedMeekDialOverrides / FrontedMeekCDNScanSpec) and a
+# ConsoleClient main package. Network use remains gated by the
+# Psiphon terms decision in docs/tor-psiphon.md; this pin only makes
+# the build reproducible.
+FORK_COMMIT = "520f37c980df6909830ad541b42c305e648ed60d"
 REQUIRED_STRINGS = (
     b"FrontedMeekDialOverrides",
     b"FrontedMeekCDNScanSpec",

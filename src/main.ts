@@ -1,3 +1,4 @@
+import "./assets/fonts.css";
 import "./styles.css";
 import { t, setLang, getLang, LANGS, type Lang, type StringKey } from "./i18n";
 import {
