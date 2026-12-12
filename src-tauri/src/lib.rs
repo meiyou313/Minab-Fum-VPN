@@ -53,10 +53,10 @@ pub struct LogEntry {
 /// tooltip / status line / item enablement in place.
 struct TrayHandles {
     tray: TrayIcon,
-    status: MenuItem,
-    connect: MenuItem,
-    disconnect: MenuItem,
-    autostart: CheckMenuItem,
+    status: MenuItem<tauri::Wry>,
+    connect: MenuItem<tauri::Wry>,
+    disconnect: MenuItem<tauri::Wry>,
+    autostart: CheckMenuItem<tauri::Wry>,
 }
 
 pub struct AppState {
