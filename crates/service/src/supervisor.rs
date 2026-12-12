@@ -180,7 +180,6 @@ pub enum ProbeOutcome {
     /// SOCKS handshake + HTTP fetch returned real bytes.
     DataPlaneOk {
         exit_ip: Option<String>,
-    endpoint_ip: Option<String>,
         exit_country: Option<String>,
         latency_ms: u32,
     },
@@ -345,6 +344,10 @@ pub struct SidecarTransport {
     state: TransportState,
     message: Option<String>,
     exit_ip: Option<String>,
+    /// Engine endpoint IP parsed from engine logs (see
+    /// `parse_engine_endpoint`); reported via `TransportStatus` for
+    /// the TUN bypass host route.
+    endpoint_ip: Option<String>,
     exit_country: Option<String>,
     latency_ms: Option<u32>,
     started_at: Option<Instant>,
@@ -627,6 +630,7 @@ impl Transport for SidecarTransport {
         self.restarts_used = 0;
         self.probe_failures = 0;
         self.exit_ip = None;
+        self.endpoint_ip = None;
         self.exit_country = None;
         self.latency_ms = None;
         self.connected_at = None;
