@@ -238,3 +238,29 @@ sampled, AI Mode unmapped.
 
 Release rule stands: no public release until blockers resolve
 and Windows testing passes.
+
+## Wiring-gap pass (2026-12-12, after recount)
+
+Four parallel batches fixed the code-completable wiring gaps and
+pushed to main: settings projection (662145d: iran_bypass via
+domain:ir routing + named refusal off-WARP, TUN-engine honesty,
+obfuscation projection/validation + retries executed, custom Warp
+exit socks5/upstream execution + named refusal for xray-chain
+modes, DNS 3-list UI, MTU auto-scan pre-connect, foxy_mtu);
+gateway-cache clear via service IPC, Core log tab merged from
+service ring + Log Key encrypted export, monthly traffic single
+source in service, backup secret stripping + restore validation
+both layers (1dff036); Foxy quota/sign-in/country-ping status UI,
+SHARD user-node import/subscription/update UI + AnyTLS parser,
+Psiphon live region merge (996aa8f); Tor non-DNS UDP honest
+drop counters + DNS-over-TCP retry, Foxy UDP ASSOCIATE (DNS) +
+redial watchdog, generate_204 health-probe ladder all transports,
+DNS +SSH key provisioning/fingerprint, LAN-share front +
+firewall rule (1d3ac06). Tests: core 139, ipc 7, service 110
+passing locally; tsc/i18n/wiring green. Tauri crate + Windows
+runtime still CI/real-Windows proof only.
+
+Estimated recount pending full re-audit: ~116 done / 64 partial /
+9 missing (Log Key missing→done; warp-exit xray chain,
+obfuscation engine-internal params, Tor/Foxy non-DNS UDP remain
+partial by design). Release rule stands.
