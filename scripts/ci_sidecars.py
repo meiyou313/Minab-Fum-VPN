@@ -47,6 +47,7 @@ def main() -> int:
     run([py, "scripts/fetch_wintun.py", "--out", "staging"], True)
     run([py, "scripts/fetch_tor.py", "--out", str(sidecars / "tor")], True)
     run([py, "scripts/fetch_xray.py", "--out", str(sidecars / "xray")], True)
+    run([py, "scripts/fetch_dns_engines.py", "--out", str(engines)], True)
     psiphon_ok = run(
         [py, "scripts/build_psiphon.py", "--out", str(sidecars)],
         args.require_psiphon,
@@ -56,7 +57,8 @@ def main() -> int:
         args.require_lantern,
     )
 
-    require = ["tor", "lyrebird", "xray"]
+    require = ["tor", "lyrebird", "xray", "masterdns", "stormdns",
+               "cottendns", "dnstt", "vaydns"]
     if psiphon_ok:
         require.append("psiphon")
     if lantern_ok:
