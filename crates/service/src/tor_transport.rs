@@ -558,6 +558,7 @@ impl Transport for TorTransport {
             session_down_bytes: 0,
             session_up_bytes: 0,
             message: self.message.clone(),
+            endpoint_ip: None,
         }
     }
 

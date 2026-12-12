@@ -397,7 +397,7 @@ impl ServiceState {
         self.last_config = Some(config.clone());
 
         let session_result = match config.tunnel_mode {
-            TunnelMode::Vpn => self.build_vpn_session(&config, &split, &mut notes),
+            TunnelMode::Vpn => self.build_vpn_session(&config, &split, proven.endpoint_ip.as_deref(), &mut notes),
             TunnelMode::Socks => self.build_socks_session(&config, &split, &mut notes),
         };
         let session = match session_result {
@@ -504,6 +504,7 @@ impl ServiceState {
         &mut self,
         config: &CoreConfig,
         split: &SplitTunnelConfig,
+        engine_endpoint: Option<&str>,
         notes: &mut Vec<String>,
     ) -> Result<ActiveSession, String> {
         let mtu = config.mtu.get(config.protocol);
@@ -559,7 +560,7 @@ impl ServiceState {
                     None
                 }
             };
-            let endpoint = manual_endpoint_ip(config);
+            let endpoint = manual_endpoint_ip(config).or_else(|| engine_endpoint.and_then(|e| e.parse().ok()));
             let bypass = match (endpoint, physical) {
                 (Some(endpoint), Some(physical)) => {
                     Some((endpoint, physical.gateway, physical.interface_index))
@@ -573,9 +574,9 @@ impl ServiceState {
                 }
                 (None, _) => {
                     notes.push(
-                        "endpoint bypass route not pinned: scanned endpoint IP is unknown \
-                         to the service, so core endpoint traffic may be captured by the \
-                         TUN routes (verify on Windows; pin a manual endpoint to pin the bypass)"
+                        "endpoint bypass route not pinned: engine endpoint IP unknown \
+                         (no manual endpoint and no endpoint line in engine logs), so \
+                         core endpoint traffic may be captured by the TUN routes"
                             .to_string(),
                     );
                     None

@@ -375,6 +375,35 @@ fn apply_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
+
+/// MTU auto-scan: ICMP echo with DF set via the system ping
+/// (payload = mtu - 28 byte IP/ICMP headers). Returns the
+/// recommended tunnel MTU, or an honest error when ICMP is
+/// blocked / the path does not answer.
+#[tauri::command]
+fn mtu_scan() -> Result<u16, String> {
+    let probe = |mtu: u16| -> bool {
+        let payload = mtu.saturating_sub(28).to_string();
+        #[cfg(windows)]
+        let args = ["-n", "1", "-w", "1200", "-f", "-l", &payload, "1.1.1.1"];
+        #[cfg(not(windows))]
+        let args = ["-c", "1", "-W", "2", "-M", "do", "-s", &payload, "1.1.1.1"];
+        std::process::Command::new("ping")
+            .args(args)
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && !String::from_utf8_lossy(&o.stdout)
+                        .to_lowercase()
+                        .contains("fragment")
+            })
+            .unwrap_or(false)
+    };
+    minab_fum_ipc::mtu_scan::scan_mtu(probe)
+        .map(minab_fum_ipc::mtu_scan::recommended_tunnel_mtu)
+        .ok_or_else(|| "MTU scan got no answer (ICMP may be blocked)".to_string())
+}
+
 /// Service presence/version for the repair flow: `Ping` over IPC.
 /// Returns the service version, or an honest error when absent.
 #[tauri::command]
@@ -968,6 +997,7 @@ pub fn run() {
             tunnel_status,
             connect_tunnel,
             disconnect_tunnel,
+            mtu_scan,
             service_version,
             install_service_elevated,
             uninstall_service_elevated,

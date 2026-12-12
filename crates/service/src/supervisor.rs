@@ -180,6 +180,7 @@ pub enum ProbeOutcome {
     /// SOCKS handshake + HTTP fetch returned real bytes.
     DataPlaneOk {
         exit_ip: Option<String>,
+    endpoint_ip: Option<String>,
         exit_country: Option<String>,
         latency_ms: u32,
     },
@@ -368,6 +369,7 @@ impl SidecarTransport {
             state: TransportState::Disconnected,
             message: None,
             exit_ip: None,
+            endpoint_ip: None,
             exit_country: None,
             latency_ms: None,
             started_at: None,
@@ -660,6 +662,7 @@ impl Transport for SidecarTransport {
             session_down_bytes: 0,
             session_up_bytes: 0,
             message: self.message.clone(),
+            endpoint_ip: self.endpoint_ip.clone(),
         }
     }
 
@@ -667,6 +670,9 @@ impl Transport for SidecarTransport {
         let mut events = std::mem::take(&mut self.events);
         if let Ok(mut guard) = self.logs.lock() {
             for (level, message) in guard.drain(..) {
+                if let Some(ip) = parse_engine_endpoint(&message) {
+                    self.endpoint_ip = Some(ip);
+                }
                 events.push(StatusEvent::Log { level, message });
             }
         }
@@ -680,9 +686,53 @@ impl Drop for SidecarTransport {
     }
 }
 
+
+/// Extract the engine endpoint IP from aether log lines such as
+/// `[+] using cloudflare edge 162.159.192.1:2408`,
+/// `[+] cached gateway 188.114.96.1:443 still works`,
+/// `[+] using forced peer [2606:4700::1]:2408 (probe skipped)`.
+/// This lets the service install a bypass host route for scanned
+/// endpoints instead of letting TUN /1 routes capture the core.
+pub fn parse_engine_endpoint(line: &str) -> Option<String> {
+    const MARKERS: [&str; 6] = [
+        "using cloudflare edge ",
+        "cached gateway ",
+        "using forced peer ",
+        "assigned endpoint ",
+        "last known-good gateway ",
+        "MASQUE transport: HTTP/2 (TCP) to ",
+    ];
+    for marker in MARKERS {
+        if let Some(rest) = line.split(marker).nth(1) {
+            let token = rest.split_whitespace().next()?;
+            let token = token.trim_end_matches(|c| c == ',' || c == ')');
+            if let Ok(addr) = token.parse::<std::net::SocketAddr>() {
+                return Some(addr.ip().to_string());
+            }
+            if let Ok(ip) = token.parse::<std::net::IpAddr>() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_endpoint_parsed_from_logs() {
+        assert_eq!(
+            parse_engine_endpoint("[+] using cloudflare edge 162.159.192.1:2408"),
+            Some("162.159.192.1".to_string())
+        );
+        assert_eq!(
+            parse_engine_endpoint("[+] cached gateway [2606:4700::1]:443 still works"),
+            Some("2606:4700::1".to_string())
+        );
+        assert_eq!(parse_engine_endpoint("unrelated 1.2.3.4:80"), None);
+    }
 
     #[test]
     fn child_env_is_non_interactive_and_complete() {

@@ -47,6 +47,10 @@ pub struct TransportStatus {
     pub session_up_bytes: u64,
     /// Human-readable detail for `Degraded`/`Failed`, shown in logs/UI.
     pub message: Option<String>,
+    /// Engine endpoint IP when known (parsed from engine logs);
+    /// used for the TUN bypass host route so scanned endpoints are
+    /// not captured by the tunnel routes.
+    pub endpoint_ip: Option<String>,
 }
 
 /// Events a transport can surface between polls. The service drains

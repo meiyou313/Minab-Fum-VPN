@@ -11,6 +11,7 @@
 pub mod config;
 pub mod dns_tunnel;
 pub mod lantern;
+pub mod mtu_scan;
 pub mod foxy;
 pub mod identity;
 pub mod shard;

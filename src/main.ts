@@ -1280,6 +1280,23 @@ function bindScreens(): void {
       state.openPicker = null;
       rerenderKeepScroll();
     }));
+  document.querySelectorAll<HTMLElement>("[data-mtu-scan]").forEach((el) =>
+    el.addEventListener("click", async () => {
+      const key = el.dataset.mtuScan ?? "";
+      const method = MTU_METHODS.find((m) => m.key === key);
+      if (!method) return;
+      toast(t("autoScan"));
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const best = await invoke<number>("mtu_scan");
+        setSetting(key, best);
+        toast(t("mtuSet").replace("{method}", method.title).replace("{value}", String(best)));
+        state.openPicker = null;
+        rerenderKeepScroll();
+      } catch (e) {
+        toast(String(e));
+      }
+    }));
   document.querySelectorAll<HTMLElement>("[data-warp-transport]").forEach((el) =>
     el.addEventListener("click", () => {
       state.warpTransport = el.dataset.warpTransport as typeof state.warpTransport;
