@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Minab Fum VPN — Tauri application crate.
 //!
 //! Phase 2: window + system-tray stub + a status command the UI polls,
