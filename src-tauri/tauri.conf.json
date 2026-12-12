@@ -7,6 +7,8 @@
     "windows": [
       {
         "backgroundColor": "#04070B",
+        "center": true,
+        "visible": false,
         "fullscreen": false,
         "height": 820,
         "label": "main",

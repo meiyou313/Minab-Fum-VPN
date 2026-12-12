@@ -14,8 +14,8 @@
 use std::io::{self, BufRead, BufReader, Write};
 
 use crate::{
-    decode_response, encode_request, read_frame, Request, RequestEnvelope, Response,
-    PIPE_NAME,
+    decode_response, encode_request, read_frame, LogEntry, Request, RequestEnvelope,
+    Response, PIPE_NAME,
 };
 
 /// Why a client request failed. `Unavailable` is the normal
@@ -121,3 +121,60 @@ pub fn status() -> Result<crate::TunnelStatus, ClientError> {
 // Keep BufRead in scope on non-Windows too (read_frame bound).
 #[allow(dead_code)]
 fn _assert_bufread<R: BufRead>(_: &R) {}
+
+/// Convenience: filtered service logs. Returns
+/// `(entries, next_seq, dropped, oldest_seq)`.
+pub fn logs_filtered(
+    since: u64,
+    min_level: Option<String>,
+    source: Option<String>,
+    query: Option<String>,
+    limit: u32,
+) -> Result<(Vec<LogEntry>, u64, u64, u64), ClientError> {
+    match request(Request::GetLogsFiltered {
+        since,
+        min_level,
+        source,
+        query,
+        limit,
+    })? {
+        Response::Logs {
+            entries,
+            next_seq,
+            dropped,
+            oldest_seq,
+        } => Ok((entries, next_seq, dropped, oldest_seq)),
+        other => Err(ClientError::Protocol(format!(
+            "expected Logs, got {other:?}"
+        ))),
+    }
+}
+
+/// Convenience: redacted plain-text log export.
+pub fn export_logs(
+    min_level: Option<String>,
+    source: Option<String>,
+    query: Option<String>,
+) -> Result<String, ClientError> {
+    match request(Request::ExportLogs {
+        min_level,
+        source,
+        query,
+    })? {
+        Response::LogExport { text, .. } => Ok(text),
+        other => Err(ClientError::Protocol(format!(
+            "expected LogExport, got {other:?}"
+        ))),
+    }
+}
+
+/// Convenience: clear saved gateway cache; returns files removed.
+pub fn clear_gateway_cache() -> Result<u32, ClientError> {
+    match request(Request::ClearGatewayCache)? {
+        Response::GatewayCacheCleared { removed } => Ok(removed),
+        Response::Error { message, .. } => Err(ClientError::Protocol(message)),
+        other => Err(ClientError::Protocol(format!(
+            "expected GatewayCacheCleared, got {other:?}"
+        ))),
+    }
+}

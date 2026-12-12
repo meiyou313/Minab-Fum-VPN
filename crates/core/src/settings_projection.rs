@@ -17,6 +17,7 @@ use crate::config::{
 use crate::dns_tunnel::{DnsTunnelMethod, ResolverTransport};
 use crate::foxy::TlsSplitMode;
 use crate::psiphon::PsiphonMode;
+use crate::scanner::EndpointDiscovery;
 use crate::tor::TorMode;
 
 struct Getter<'a> {
@@ -72,18 +73,38 @@ pub fn config_from_settings(settings: &Map<String, Value>) -> CoreConfig {
     {
         cfg.protocol = p;
     }
-    cfg.scan_mode = match g.string("default_scan_mode").as_deref() {
-        Some("turbo") => ScanMode::Turbo,
-        Some("thorough") => ScanMode::Thorough,
-        Some("stealth") | Some("verified") => ScanMode::Verified,
-        Some("ironclad") => ScanMode::Ironclad,
-        _ => ScanMode::Balanced,
-    };
-    cfg.ip_version = match g.string("default_scan").as_deref() {
-        Some("v4") | Some("ipv4") => IpVersion::V4,
-        Some("v6") | Some("ipv6") => IpVersion::V6,
-        _ => IpVersion::Both,
-    };
+    cfg.scan_mode = g
+        .string("default_scan_mode")
+        .and_then(|v| ScanMode::from_wire_name(&v))
+        .unwrap_or(ScanMode::Balanced);
+    cfg.ip_version = g
+        .string("default_scan")
+        .and_then(|v| IpVersion::from_wire_name(&v))
+        .unwrap_or(IpVersion::Both);
+    cfg.endpoint_discovery = g
+        .string("endpoint_discovery")
+        .and_then(|v| EndpointDiscovery::from_wire_name(&v))
+        .unwrap_or_default();
+    // Optional scanner overrides (no UI editor yet; settings keys
+    // accepted so a restored backup / future editor just works).
+    // Invalid entries are dropped here and would fail validation
+    // if they ever reached a config another way.
+    if let Some(text) = g.string("scan_cidrs") {
+        let entries: Vec<String> = text
+            .split(|c: char| c == '\n' || c == ',' || c == ';')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect();
+        if crate::scanner::split_scan_cidrs(&entries).is_ok() {
+            cfg.scan_cidrs = entries;
+        }
+    }
+    if let Some(text) = g.string("scan_ports") {
+        if let Ok(ports) = crate::scanner::parse_scan_ports(&text) {
+            cfg.scan_ports = ports;
+        }
+    }
     cfg.masque_transport = match g.string("default_masque_transport").as_deref() {
         Some("h3") | Some("http3") => MasqueTransport::Http3,
         _ => MasqueTransport::Http2,
@@ -105,11 +126,10 @@ pub fn config_from_settings(settings: &Map<String, Value>) -> CoreConfig {
     cfg.obfuscation_advanced.wireguard_data_check = g.boolean("wireguard_data_check", true);
     cfg.manual_endpoint = g.non_empty("manual_endpoint");
     cfg.manual_inner_endpoint = g.non_empty("manual_inner_endpoint");
-    cfg.warp_scanner_mode = match g.string("warp_scanner_mode").as_deref() {
-        Some("normal") => WarpScannerMode::Normal,
-        Some("ptech-ipv6") => WarpScannerMode::PtechIpv6,
-        _ => WarpScannerMode::PtechIpv4,
-    };
+    cfg.warp_scanner_mode = g
+        .string("warp_scanner_mode")
+        .and_then(|v| WarpScannerMode::from_wire_name(&v))
+        .unwrap_or_default();
     // MTU: 0/absent = method default; clamp into the legal range.
     let mtu = |key: &str| {
         g.number(key)
@@ -251,7 +271,11 @@ pub fn config_from_settings(settings: &Map<String, Value>) -> CoreConfig {
         .map(str::to_string)
         .collect();
     if let Some(v) = g.string("log_level") {
-        cfg.log_level = v;
+        // Unknown verbosity falls back to info rather than failing
+        // the connect or passing a value the engine ignores.
+        cfg.log_level = crate::logs::LogLevel::parse(&v)
+            .map(|level| level.wire_name().to_string())
+            .unwrap_or_else(|| "info".to_string());
     }
     if let Some(v) = g.string("perf_profile") {
         cfg.perf_profile = v;
@@ -291,6 +315,27 @@ mod tests {
         })));
         assert_eq!(cfg.protocol, Protocol::Tor);
         assert!(cfg.kill_switch);
+    }
+
+    #[test]
+    fn scanner_and_log_settings_project() {
+        let cfg = config_from_settings(&map(json!({
+            "default_scan_mode": "stealth",
+            "default_scan": "v6",
+            "endpoint_discovery": "fresh",
+            "warp_scanner_mode": "ptech-ipv6",
+            "scan_cidrs": "162.159.192.0/24\n2606:4700:d0::/48",
+            "scan_ports": "2408, 500",
+            "log_level": "chatty"
+        })));
+        assert_eq!(cfg.scan_mode, ScanMode::Verified);
+        assert_eq!(cfg.ip_version, IpVersion::V6);
+        assert_eq!(cfg.endpoint_discovery, EndpointDiscovery::Fresh);
+        assert_eq!(cfg.warp_scanner_mode, WarpScannerMode::PtechIpv6);
+        assert_eq!(cfg.scan_cidrs.len(), 2);
+        assert_eq!(cfg.scan_ports, vec![2408, 500]);
+        assert_eq!(cfg.log_level, "info");
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

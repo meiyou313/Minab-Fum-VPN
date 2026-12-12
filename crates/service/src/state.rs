@@ -10,10 +10,11 @@
 //! transport, and reports `Failed` with the stage that broke.
 //! Sequence + rollback + limits: docs/connect-orchestration.md.
 
-use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use minab_fum_core::logs::{LogFilter, LogLevel, LogRing, SOURCE_CORE, SOURCE_SERVICE};
+use minab_fum_core::traffic::{MonthAccumulator, TrafficHistory, TrafficSample};
 use minab_fum_core::{
     transport_for, CoreConfig, Protocol, SplitTunnelMode, StatusEvent, Transport,
     TransportError, TransportState, TunnelMode,
@@ -49,8 +50,44 @@ use crate::tor_transport::{TorPaths, TorTransport};
 use crate::tun_bridge::{BridgeConfig, BridgeEngine};
 use crate::wintun::{AdapterConfig, WintunAdapter, DEFAULT_ADAPTER_GUID};
 
-/// Log lines retained in memory for `GetLogs`.
-pub const MAX_LOG_ENTRIES: usize = 1000;
+/// Log lines retained in memory for `GetLogs` (matches the
+/// app-side buffer so both halves cover the same window).
+pub const MAX_LOG_ENTRIES: usize = minab_fum_core::logs::DEFAULT_LOG_CAPACITY;
+
+/// Byte budget for one Logs/Export IPC frame (frame cap is 1 MiB;
+/// newest entries win when the ring holds more than fits).
+const MAX_LOG_RESPONSE_BYTES: usize = 700_000;
+
+fn unix_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn traffic_month_path() -> std::path::PathBuf {
+    crate::routes_win::state_dir().join("traffic-month.json")
+}
+
+fn load_month_accumulator() -> MonthAccumulator {
+    std::fs::read_to_string(traffic_month_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_month_accumulator(month: &MonthAccumulator) {
+    let path = traffic_month_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string(month) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
 
 /// Everything one established session owns, torn down in reverse
 /// connect order on disconnect / failure / restart.
@@ -91,8 +128,16 @@ pub struct ServiceState {
     session: Option<ActiveSession>,
     pending_recovery: Option<PendingRecovery>,
     reconnect_attempt: u32,
-    logs: VecDeque<LogEntry>,
-    next_seq: u64,
+    logs: LogRing,
+    /// Traffic-monitor history + peaks for the current session.
+    traffic_history: TrafficHistory,
+    /// This-month total, persisted across service restarts.
+    traffic_month: MonthAccumulator,
+    last_month_save: Option<Instant>,
+    /// Cumulative-counter baseline for lifetime totals.
+    last_counter_down: u64,
+    last_counter_up: u64,
+    counters_primed: bool,
 }
 
 impl Default for ServiceState {
@@ -113,13 +158,21 @@ impl ServiceState {
             session: None,
             pending_recovery: None,
             reconnect_attempt: 0,
-            logs: VecDeque::new(),
-            next_seq: 1,
+            logs: LogRing::new(MAX_LOG_ENTRIES),
+            traffic_history: TrafficHistory::default(),
+            traffic_month: load_month_accumulator(),
+            last_month_save: None,
+            last_counter_down: 0,
+            last_counter_up: 0,
+            counters_primed: false,
         };
         // Restore persisted kill-switch intent (desired only;
         // enforcement re-arms via recover_kill_switch in service
         // mode, so constructing state never blocks traffic).
         state.status.kill_switch_desired = load_intent().desired;
+        state.status.traffic_month_bytes =
+            state.traffic_month.total_at(unix_ms_now());
+        state.status.traffic_month_key = state.traffic_month.month_key.clone();
         state.log(
             "info",
             format!(
@@ -135,22 +188,57 @@ impl ServiceState {
         self.status.clone()
     }
 
+    /// Service/orchestration log line.
     pub fn log(&mut self, level: &str, message: String) {
-        let unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let entry = LogEntry {
-            seq: self.next_seq,
-            unix_ms,
-            level: level.to_string(),
-            message,
-        };
-        self.next_seq += 1;
-        if self.logs.len() >= MAX_LOG_ENTRIES {
-            self.logs.pop_front();
+        self.log_source(level, SOURCE_SERVICE, message);
+    }
+
+    /// Engine/transport log line (Logs screen "Core" tab).
+    pub fn log_core(&mut self, level: &str, message: String) {
+        self.log_source(level, SOURCE_CORE, message);
+    }
+
+    pub fn log_source(&mut self, level: &str, source: &str, message: String) {
+        self.logs.push(unix_ms_now(), level, source, message);
+    }
+
+    fn log_entries(
+        &self,
+        since: u64,
+        filter: &LogFilter,
+        limit: usize,
+    ) -> Vec<LogEntry> {
+        let lines = self.logs.query(since, filter, limit);
+        // Keep the newest entries that fit one IPC frame.
+        let mut budget = MAX_LOG_RESPONSE_BYTES;
+        let mut keep_from = lines.len();
+        for (index, line) in lines.iter().enumerate().rev() {
+            let cost = line.message.len() + 96;
+            if cost > budget {
+                break;
+            }
+            budget -= cost;
+            keep_from = index;
         }
-        self.logs.push_back(entry);
+        lines[keep_from..]
+            .iter()
+            .map(|line| LogEntry {
+                seq: line.seq,
+                unix_ms: line.unix_ms,
+                level: line.level.clone(),
+                source: line.source.clone(),
+                message: line.message.clone(),
+            })
+            .collect()
+    }
+
+    fn logs_response(&self, since: u64, filter: &LogFilter, limit: usize) -> Response {
+        Response::Logs {
+            entries: self.log_entries(since, filter, limit),
+            next_seq: self.logs.next_seq(),
+            dropped: self.logs.dropped(),
+            oldest_seq: self.logs.oldest_seq(),
+        }
     }
 
     pub fn handle(&mut self, request: Request) -> Response {
@@ -172,15 +260,108 @@ impl ServiceState {
                 // block for a reconnect, and log readers must
                 // stay responsive. Status polls drive recovery.
                 self.refresh_transport_status(false);
-                let entries: Vec<LogEntry> = self
-                    .logs
-                    .iter()
-                    .filter(|entry| entry.seq > since)
-                    .cloned()
-                    .collect();
-                Response::Logs {
-                    entries,
-                    next_seq: self.next_seq,
+                self.logs_response(since, &LogFilter::default(), 0)
+            }
+            Request::GetLogsFiltered {
+                since,
+                min_level,
+                source,
+                query,
+                limit,
+            } => {
+                self.refresh_transport_status(false);
+                let filter = LogFilter {
+                    min_level: min_level
+                        .as_deref()
+                        .and_then(LogLevel::parse),
+                    source,
+                    query,
+                };
+                self.logs_response(since, &filter, limit as usize)
+            }
+            Request::ClearLogs => {
+                let removed = self.logs.clear();
+                self.log("info", format!("log cleared ({removed} lines removed)"));
+                self.logs_response(0, &LogFilter::default(), 0)
+            }
+            Request::ExportLogs {
+                min_level,
+                source,
+                query,
+            } => {
+                self.refresh_transport_status(false);
+                let filter = LogFilter {
+                    min_level: min_level
+                        .as_deref()
+                        .and_then(LogLevel::parse),
+                    source,
+                    query,
+                };
+                let lines = self.logs.query(0, &filter, 0);
+                // Newest lines that fit one frame; say so if cut.
+                let mut budget = MAX_LOG_RESPONSE_BYTES;
+                let mut keep_from = lines.len();
+                for (index, line) in lines.iter().enumerate().rev() {
+                    let cost = line.message.len() + 64;
+                    if cost > budget {
+                        break;
+                    }
+                    budget -= cost;
+                    keep_from = index;
+                }
+                let kept = &lines[keep_from..];
+                let mut text =
+                    minab_fum_core::logs::format_log_export(kept, self.logs.dropped());
+                if keep_from > 0 {
+                    text = format!(
+                        "export truncated to newest {} of {} matching lines\n{text}",
+                        kept.len(),
+                        lines.len()
+                    );
+                }
+                Response::LogExport {
+                    entries: kept.len() as u64,
+                    dropped: self.logs.dropped(),
+                    text,
+                }
+            }
+            Request::GetTrafficHistory { limit } => {
+                self.refresh_transport_status(false);
+                let (average_down_bps, average_up_bps) =
+                    self.traffic_history.average_bps();
+                Response::TrafficHistory {
+                    samples: self.traffic_history.samples(limit as usize),
+                    peak_down_bps: self.traffic_history.peak_down_bps(),
+                    peak_up_bps: self.traffic_history.peak_up_bps(),
+                    average_down_bps,
+                    average_up_bps,
+                    traffic_month_bytes: self.status.traffic_month_bytes,
+                    traffic_month_key: self.status.traffic_month_key.clone(),
+                }
+            }
+            Request::ClearGatewayCache => {
+                if self.session.is_some() || self.transport.is_some() {
+                    Response::error(
+                        ErrorCode::Busy,
+                        "disconnect before clearing saved gateways",
+                    )
+                } else {
+                    let dir = SidecarPaths::resolve().data_dir;
+                    match crate::supervisor::clear_gateway_cache_in(&dir) {
+                        Ok(removed) => {
+                            self.log(
+                                "info",
+                                format!(
+                                    "gateway cache cleared ({removed} file(s) removed)"
+                                ),
+                            );
+                            Response::GatewayCacheCleared { removed }
+                        }
+                        Err(message) => {
+                            self.log("error", message.clone());
+                            Response::error(ErrorCode::Internal, message)
+                        }
+                    }
                 }
             }
             Request::SetKillSwitch { enabled } => self.set_kill_switch(enabled),
@@ -332,6 +513,20 @@ impl ServiceState {
             ),
         );
 
+        if let Ok(plan) = minab_fum_core::plan_scan(&config) {
+            self.log(
+                "info",
+                format!(
+                    "{} scan_mode={}",
+                    plan.describe(),
+                    config.scan_mode.wire_name()
+                ),
+            );
+        }
+        self.traffic_history.reset();
+        self.status.peak_down_bps = 0;
+        self.status.peak_up_bps = 0;
+
         // Preflight VPN mode before starting any engine: fail
         // honestly and cheaply instead of proving a tunnel we
         // then cannot capture.
@@ -402,7 +597,7 @@ impl ServiceState {
             Ok((status, events)) => {
                 for event in events {
                     if let StatusEvent::Log { level, message } = event {
-                        self.log(&level, message);
+                        self.log_core(&level, message);
                     }
                 }
                 status
@@ -776,14 +971,22 @@ impl ServiceState {
     }
 
     fn disconnect(&mut self) -> Response {
+        // Final counter fold so bytes since the last status poll
+        // still land in the month/lifetime totals.
+        self.refresh_transport_status(false);
         let was = self.status.state;
         self.pending_recovery = None;
         self.reconnect_attempt = 0;
         self.teardown_session();
+        save_month_accumulator(&self.traffic_month);
         self.status = TunnelStatus {
             protocol: self.status.protocol.clone(),
             kill_switch_desired: self.status.kill_switch_desired,
             kill_switch_enforced: self.wfp_session.is_some() && self.wfp_has_kill_switch,
+            traffic_month_bytes: self.status.traffic_month_bytes,
+            traffic_month_key: self.status.traffic_month_key.clone(),
+            total_down_bytes: self.status.total_down_bytes,
+            total_up_bytes: self.status.total_up_bytes,
             ..TunnelStatus::default()
         };
         self.log(
@@ -1017,7 +1220,7 @@ impl ServiceState {
         };
         for event in events {
             if let StatusEvent::Log { level, message } = event {
-                self.log(&level, message);
+                self.log_core(&level, message);
             }
         }
 
@@ -1116,15 +1319,69 @@ impl ServiceState {
                 self.execute_due_recovery();
             }
         }
+        self.observe_traffic();
+    }
+
+    /// Fold current counters into history/peaks/month/lifetime
+    /// totals. Called on every status refresh; the history
+    /// coalesces fast polls and month persistence is throttled.
+    fn observe_traffic(&mut self) {
+        if self.session.is_none() && self.transport.is_none() {
+            return;
+        }
+        let now_ms = unix_ms_now();
+        let down = self.status.session_down_bytes;
+        let up = self.status.session_up_bytes;
+        let month_bytes = self.traffic_month.observe(now_ms, down, up);
+        self.status.traffic_month_bytes = month_bytes;
+        self.status.traffic_month_key = self.traffic_month.month_key.clone();
+        if !self.counters_primed {
+            self.counters_primed = true;
+        } else {
+            let delta = |current: u64, last: u64| {
+                if current >= last {
+                    current - last
+                } else {
+                    current
+                }
+            };
+            self.status.total_down_bytes = self
+                .status
+                .total_down_bytes
+                .saturating_add(delta(down, self.last_counter_down));
+            self.status.total_up_bytes = self
+                .status
+                .total_up_bytes
+                .saturating_add(delta(up, self.last_counter_up));
+        }
+        self.last_counter_down = down;
+        self.last_counter_up = up;
+        if self.session.is_some() {
+            self.traffic_history.push(TrafficSample {
+                unix_ms: now_ms,
+                down_bps: self.status.down_bps,
+                up_bps: self.status.up_bps,
+                session_down_bytes: down,
+                session_up_bytes: up,
+            });
+            self.status.peak_down_bps = self.traffic_history.peak_down_bps();
+            self.status.peak_up_bps = self.traffic_history.peak_up_bps();
+        }
+        let save_due = self
+            .last_month_save
+            .map(|at| at.elapsed() >= Duration::from_secs(30))
+            .unwrap_or(true);
+        if save_due {
+            save_month_accumulator(&self.traffic_month);
+            self.last_month_save = Some(Instant::now());
+        }
     }
 
     fn refresh_session_counters(&mut self) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if self.status.session_secs == 0 {
-            self.status.session_secs = session.started.elapsed().as_secs();
-        }
+        self.status.session_secs = session.started.elapsed().as_secs();
         if let Some(bridge) = session.bridge.as_ref() {
             let counters = bridge.snapshot();
             let elapsed = session.last_sample.elapsed();
@@ -1520,7 +1777,9 @@ mod tests {
         let mut state = ServiceState::new();
         let _ = state.handle(Request::Disconnect);
         match state.handle(Request::GetLogs { since: 0 }) {
-            Response::Logs { entries, next_seq } => {
+            Response::Logs {
+                entries, next_seq, ..
+            } => {
                 assert!(entries.len() >= 2);
                 assert!(entries.windows(2).all(|w| w[0].seq < w[1].seq));
                 assert_eq!(next_seq, entries.last().unwrap().seq + 1);
@@ -1529,6 +1788,55 @@ mod tests {
                     Response::Logs { entries, .. } => assert!(entries.is_empty()),
                     other => panic!("expected Logs, got {other:?}"),
                 }
+            }
+            other => panic!("expected Logs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn log_filter_export_clear_and_traffic_history() {
+        let mut state = ServiceState::new();
+        state.log_core("error", "core boom token=secret".to_string());
+        state.log("info", "service note".to_string());
+        match state.handle(Request::GetLogsFiltered {
+            since: 0,
+            min_level: Some("warn".to_string()),
+            source: Some("core".to_string()),
+            query: None,
+            limit: 0,
+        }) {
+            Response::Logs { entries, .. } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].source, "core");
+            }
+            other => panic!("expected Logs, got {other:?}"),
+        }
+        match state.handle(Request::ExportLogs {
+            min_level: None,
+            source: None,
+            query: Some("boom".to_string()),
+        }) {
+            Response::LogExport { text, entries, .. } => {
+                assert_eq!(entries, 1);
+                assert!(text.contains("token=<redacted>"));
+                assert!(!text.contains("token=secret"));
+            }
+            other => panic!("expected LogExport, got {other:?}"),
+        }
+        match state.handle(Request::GetTrafficHistory { limit: 10 }) {
+            Response::TrafficHistory { samples, .. } => {
+                assert!(samples.is_empty())
+            }
+            other => panic!("expected TrafficHistory, got {other:?}"),
+        }
+        // Clear keeps sequence numbers rising.
+        let before = state.logs.next_seq();
+        let _ = state.handle(Request::ClearLogs);
+        assert!(state.logs.next_seq() > before);
+        match state.handle(Request::GetLogs { since: 0 }) {
+            Response::Logs { entries, .. } => {
+                assert_eq!(entries.len(), 1);
+                assert!(entries[0].message.contains("log cleared"));
             }
             other => panic!("expected Logs, got {other:?}"),
         }

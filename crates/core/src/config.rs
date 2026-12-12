@@ -16,6 +16,7 @@ use crate::dns_tunnel::DnsTunnelSettings;
 use crate::foxy::FoxySettings;
 use crate::lantern::LanternSettings;
 use crate::psiphon::PsiphonSettings;
+use crate::scanner::EndpointDiscovery;
 use crate::shard::ShardSettings;
 use crate::tor::TorSettings;
 
@@ -427,6 +428,9 @@ pub struct CoreConfig {
     /// Scanner wire ports; empty = engine built-ins.
     pub scan_ports: Vec<u16>,
     pub warp_scanner_mode: WarpScannerMode,
+    /// Gateway-cache vs fresh scan (`endpoint_discovery`).
+    #[serde(default)]
+    pub endpoint_discovery: EndpointDiscovery,
     pub mtu: MtuSettings,
     /// MASQUE-in-MASQUE second hop (Android `mim_armed`, off by
     /// default). Only meaningful with [`Protocol::Masque`].
@@ -502,6 +506,7 @@ impl Default for CoreConfig {
             scan_cidrs: Vec::new(),
             scan_ports: Vec::new(),
             warp_scanner_mode: WarpScannerMode::default(),
+            endpoint_discovery: EndpointDiscovery::default(),
             mtu: MtuSettings::default(),
             mim: false,
             chain_psiphon_over_warp: false,
@@ -535,8 +540,14 @@ impl CoreConfig {
     /// IP family actually used: Android forces MASQUE/MIM to IPv4
     /// regardless of the user's scan setting.
     pub fn effective_ip_version(&self) -> IpVersion {
+        // MASQUE is always IPv4; Ptech-ipv6 scans only the v6 pool
+        // (WireGuard/WoW only — MASQUE stays on the v4 pool).
         if self.protocol == Protocol::Masque {
             IpVersion::V4
+        } else if self.protocol.is_warp_family()
+            && self.warp_scanner_mode == WarpScannerMode::PtechIpv6
+        {
+            IpVersion::V6
         } else {
             self.ip_version
         }
@@ -590,6 +601,25 @@ impl CoreConfig {
                     return Err(format!("{label} must not be empty when set"));
                 }
             }
+        }
+        for (label, endpoint) in [
+            ("manual_endpoint", &self.manual_endpoint),
+            ("manual_inner_endpoint", &self.manual_inner_endpoint),
+        ] {
+            if let Some(value) = endpoint {
+                crate::scanner::validate_manual_endpoint(value)
+                    .map_err(|e| format!("{label}: {e}"))?;
+            }
+        }
+        // Scanner overrides must parse here, not be silently dropped
+        // by the engine (which ignores unparseable CIDRs/ports).
+        crate::scanner::split_scan_cidrs(&self.scan_cidrs)?;
+        crate::scanner::normalize_scan_ports(&self.scan_ports)?;
+        if crate::logs::LogLevel::parse(&self.log_level).is_none() {
+            return Err(format!(
+                "log_level {:?} must be error|warn|info|debug|trace",
+                self.log_level
+            ));
         }
         for resolver in &self.dns_resolvers {
             if resolver.trim().is_empty() {
@@ -656,6 +686,43 @@ impl CoreConfig {
         }
         set("AETHER_SCAN", self.scan_mode.wire_name().to_string());
         set("AETHER_IP", self.effective_ip_version().wire_name().to_string());
+        // Gateway cache vs fresh scan. Always set: unset makes the
+        // engine prompt on stdin, which a service must never hit.
+        set(
+            "AETHER_QUICK_RECONNECT",
+            self.endpoint_discovery.quick_reconnect_env().to_string(),
+        );
+        // Warp Setting scanner: Ptech pool flag + custom CIDR/port
+        // overrides (engine wireguard.rs). Empty override lists are
+        // never emitted — the engine would read them as "scan
+        // nothing". Non-WARP methods get none of this.
+        if self.protocol.is_warp_family() {
+            if self.warp_scanner_mode != WarpScannerMode::Normal {
+                set("AETHER_PTECH_SCAN", "1".to_string());
+            }
+            if let Ok((cidrs_v4, cidrs_v6)) =
+                crate::scanner::split_scan_cidrs(&self.scan_cidrs)
+            {
+                if !cidrs_v4.is_empty() {
+                    set("AETHER_SCAN_CIDRS_V4", cidrs_v4.join(","));
+                }
+                if !cidrs_v6.is_empty() {
+                    set("AETHER_SCAN_CIDRS_V6", cidrs_v6.join(","));
+                }
+            }
+            if let Ok(ports) = crate::scanner::normalize_scan_ports(&self.scan_ports) {
+                if !ports.is_empty() {
+                    set(
+                        "AETHER_WG_PORTS",
+                        ports
+                            .iter()
+                            .map(u16::to_string)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                }
+            }
+        }
 
         let is_masque = self.protocol == Protocol::Masque;
         if is_masque {
@@ -724,7 +791,10 @@ impl CoreConfig {
         if !self.route_direct.is_empty() {
             set("AETHER_ROUTE_DIRECT", self.route_direct.join(","));
         }
-        set("AETHER_LOG_LEVEL", self.log_level.clone());
+        set(
+            "AETHER_LOG_LEVEL",
+            crate::logs::LogLevel::normalize(&self.log_level).to_string(),
+        );
         set("AETHER_PERF_PROFILE", self.perf_profile.clone());
         out
     }
@@ -813,6 +883,56 @@ mod tests {
             );
         }
         assert_eq!(Protocol::from_wire_name("nonsense"), None);
+    }
+
+    #[test]
+    fn scanner_env_reaches_engine() {
+        // Default WG: Ptech pool + gateway cache, no CIDR override
+        // (an emitted empty list would mean "scan nothing").
+        let cfg = CoreConfig::default();
+        let env = cfg.to_aether_env("aether.toml");
+        let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("AETHER_PTECH_SCAN"), Some("1"));
+        assert_eq!(get("AETHER_QUICK_RECONNECT"), Some("1"));
+        assert_eq!(get("AETHER_SCAN_CIDRS_V4"), None);
+        assert_eq!(get("AETHER_WG_PORTS"), None);
+
+        // Fresh scan + Normal pool + custom CIDRs/ports.
+        let cfg = CoreConfig {
+            warp_scanner_mode: WarpScannerMode::Normal,
+            endpoint_discovery: EndpointDiscovery::Fresh,
+            scan_cidrs: vec!["162.159.192.9/24".into(), "2606:4700:d0::/48".into()],
+            scan_ports: vec![2408, 500, 2408],
+            ..CoreConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+        let env = cfg.to_aether_env("aether.toml");
+        let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("AETHER_PTECH_SCAN"), None);
+        assert_eq!(get("AETHER_QUICK_RECONNECT"), Some("0"));
+        assert_eq!(get("AETHER_SCAN_CIDRS_V4"), Some("162.159.192.0/24"));
+        assert_eq!(get("AETHER_SCAN_CIDRS_V6"), Some("2606:4700:d0::/48"));
+        assert_eq!(get("AETHER_WG_PORTS"), Some("2408,500"));
+
+        // Ptech-ipv6: WG scans v6 only, MASQUE stays v4.
+        let mut cfg = CoreConfig {
+            warp_scanner_mode: WarpScannerMode::PtechIpv6,
+            ..CoreConfig::default()
+        };
+        assert_eq!(cfg.effective_ip_version(), IpVersion::V6);
+        cfg.protocol = Protocol::Masque;
+        assert_eq!(cfg.effective_ip_version(), IpVersion::V4);
+
+        // Bad scanner/log settings fail validation, not silently.
+        let mut cfg = CoreConfig::default();
+        cfg.scan_cidrs = vec!["bogus/24".into()];
+        assert!(cfg.validate().is_err());
+        let mut cfg = CoreConfig::default();
+        cfg.log_level = "chatty".into();
+        assert!(cfg.validate().is_err());
+        let mut cfg = CoreConfig::default();
+        cfg.manual_endpoint = Some("host:99999".into());
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

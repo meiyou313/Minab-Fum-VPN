@@ -47,12 +47,22 @@ and server versions must match.
    NoizDNS: **do not vendor** until the submodule origin/licence
    is inspected; label exists in UI/settings, transport reports
    the gate honestly.
-3. **Soar**: embed the Go library in a small Go sidecar we build
-   (or evaluate soar-rs), wrapping `DialContext` with a SOCKS5
-   front on 1824. Server defaults allow only public :80/:443;
-   Soar+SSH needs `-allow-private -allow-ports 22,80,443`, which
-   exposes private addresses to anyone with the public key —
-   surface that trade-off in UI/docs.
+3. **Soar** (implemented): `third_party/soar-client` wraps the
+   Go library pinned at v0.2.6 (commit `2a113bf2…`, Apache-2.0;
+   `scripts/build_soar.py` fails closed on pin drift and stages
+   the licence). `soar.NewClient(Config{Zone, ServerKey,
+   Resolvers, Discovery, TCP})` + `DialContext` behind a
+   loopback SOCKS5 front on 1824 (CONNECT = one stream; UDP
+   ASSOCIATE serves DNS only via DNS-over-TCP, other UDP dropped
+   — Soar is TCP-only). Soar+SSH uses the wrapper's TCP-forward
+   mode to the SSH endpoint. Empty resolver list = public seeds
+   + resolver discovery; DoH/DoT resolver settings are refused
+   (library has UDP/TCP paths only). Server defaults allow only
+   public :80/:443; Soar+SSH needs `-allow-ports 22,80,443`
+   (plus `-allow-private` for a private SSH host), which exposes
+   the server to anyone with the public key — surface that
+   trade-off in UI/docs. Not yet live-tested against a real
+   soar-server; the data-plane probe gates Connected.
 4. **+SSH**: SSH dynamic forward (SOCKS on 1825) through the
    tunnel endpoint; key-based auth only, host-key pinning,
    passwords never stored in settings.
@@ -73,16 +83,39 @@ Two generations must not be confused (research 2026-12-12):
 
 - **Current (v9+, now v11.x):** Flutter app + Go `lantern-core` +
   **radiance** backend (github.com/getlantern/radiance, GPL-3.0,
-  sing-box/lantern-box, TUN). Radiance documents a SOCKS-inbound
-  mode (`RADIANCE_USE_SOCKS_PROXY=true`,
-  `RADIANCE_SOCKS_ADDRESS=host:port`) replacing its TUN — the
-  credible sidecar path to today's network — but publishes **no
-  prebuilt releases**, so we build `lanternd`+`lantern` from Go
-  source in CI (Windows service/named-pipe IPC documented;
-  foreground + custom `--data-path` avoids colliding with an
-  official install). SOCKS-mode routing semantics (Smart Routing
-  vs full tunnel) and headless Pro login are unverified: spike
-  required.
+  sing-box/lantern-box, TUN). **Pinned 2026-12-12** at
+  `1f24956e1f70745b89de8330ddfae1f5b348b2b7` (main, 2026-12-11;
+  `scripts/build_lantern.py`). Verified against that tree:
+  - No prebuilt releases; build `./cmd/lanternd` + `./cmd/lantern`
+    from Go source (go.mod requires Go 1.26.10). Repo root is a
+    library, not a binary.
+  - SOCKS inbound exists **only** in the `novpn` build tag
+    (`vpn/boxoptions_novpn.go`): mixed HTTP/SOCKS at
+    `RADIANCE_SOCKS_ADDRESS` replaces the TUN. Default build is
+    TUN-only; `RADIANCE_USE_SOCKS_PROXY` is README-only at the pin
+    (not read by `common/env`) — the tag is the switch. Daemon tags
+    = upstream Makefile TAGS + `novpn`; CLI untagged on Windows.
+  - The daemon does not auto-connect. Supervision: `lanternd run
+    --data-path <MinabFum\lantern> --log-path …\logs` with complete
+    env (`crates/core/src/lantern.rs`: SOCKS address, data/log
+    paths, log level, `RADIANCE_ENV=prod`, lowercase
+    `RADIANCE_COUNTRY` when chosen; inherited
+    disable-fetch/feature-override/version/peer/test keys stripped),
+    then `lantern set --smart-routing <bool>`, then
+    `lantern connect --name auto`, then the data-plane probe.
+  - Exit country only simulates the config-fetch country
+    (`RADIANCE_COUNTRY`); server tags are not country codes, so exit
+    selection stays auto. Pro sign-in is not wired headless:
+    `use_pro_account` refuses honestly instead of silently using
+    the free tier.
+  - IPC is the fixed pipe `\\.\pipe\Lantern\lantern`: an official
+    Lantern daemon would collide (our daemon exits / CLI would talk
+    to theirs). Supervisor checks the SOCKS port is free and the
+    daemon child is alive during CLI connect; full isolation needs
+    an upstream pipe-name option — spike item.
+  - Version string: build leaves `common.Version=dev` (only Commit
+    is stamped); whether the config API accepts that is unverified
+    until an opt-in CI build is run on Windows.
 - **Legacy (pre-v9):** flashlight core + lantern-headless-client
   (GPL-3.0) with ready Windows binaries and documented
   `start --http-proxy-addr --socks-proxy-addr` flags; compatibility
@@ -100,9 +133,15 @@ Two generations must not be confused (research 2026-12-12):
   redistributing a client that uses Lantern's network; otherwise
   user-enabled optional component or own-server mode. No Lantern
   account material bundled; Pro sign-in tokens DPAPI-protected.
-- Settings model: `crates/core/src/lantern.rs` (radiance env +
-  legacy headless argv); transport skeleton in
-  `crates/service/src/dns_tunnel_transport.rs`.
+- **Opt-in gate (implemented):** `scripts/build_lantern.py` refuses
+  without `--opt-in`; `scripts/ci_sidecars.py` only attempts it
+  under `--include-lantern`/`--require-lantern`; staging payloads
+  `lanternd`/`lantern-cli` are optional. Default installers contain
+  no Lantern. Recording the permission decision = enabling that
+  flag in the release build.
+- Settings/supervisor contract: `crates/core/src/lantern.rs`;
+  transport in `crates/service/src/dns_tunnel_transport.rs`
+  (daemon+CLI supervision, honest missing-engine/Pro gates).
 
 ## Implemented in phase 5
 
@@ -122,10 +161,13 @@ Two generations must not be confused (research 2026-12-12):
 
 - Engine sidecar builds in CI (Go toolchain, pinned commits +
   hashes, licence notices) and supervisor spawn/probe wiring.
-- Soar sidecar wrapper; NoizDNS licence inspection.
+- Soar live test against an operator soar-server (wrapper built
+  in CI, argv wired); NoizDNS licence inspection.
 - SSH chaining implementation (key storage, host-key pin UX).
-- Lantern: radiance Windows build spike (SOCKS mode, routing
-  semantics, Pro login) + network-access/permission decision.
+- Lantern: permission decision (opt-in flag above), then opt-in CI
+  build (Go 1.26.10) + Windows run spike: novpn SOCKS semantics,
+  smart-routing, `Version=dev` config acceptance, official-install
+  pipe collision, Pro login.
 - Server-material UX: profile import links (`stormdns://` etc.)
   if desired; project-operated servers are a product decision,
   not assumed.

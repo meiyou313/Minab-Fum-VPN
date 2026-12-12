@@ -88,7 +88,15 @@ function footerWave(): string {
   </svg>`;
 }
 
-interface Status { state: string; protocol: string; }
+interface Status {
+  state: string; protocol: string;
+  exitIp?: string | null; exitCountry?: string | null;
+  latencyMs?: number | null; sessionSecs?: number;
+  downBps?: number; upBps?: number;
+  sessionDownBytes?: number; sessionUpBytes?: number;
+  killSwitchDesired?: boolean; killSwitchEnforced?: boolean;
+  serviceAvailable?: boolean; message?: string | null;
+}
 
 const state = {
   stack: ["home"] as Screen[],
@@ -110,6 +118,10 @@ const state = {
   },
   splitQuery: "",
   shardDelay: "",
+  shardNodes: [] as [string, number][],
+  exit: { ip: "", country: "", colo: "", loading: false, failed: false },
+  serviceMsg: "",
+  logQuery: "",
   installedApps: [] as { name: string; path: string }[],
   appsLoading: false,
   splash: true,
@@ -138,8 +150,6 @@ function toast(message: string): void {
   window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => el?.classList.remove("show"), 2600);
 }
-
-const notYet = (): void => toast(t("notYetImplemented"));
 
 function nav(next: Screen): void {
   if (next === "warp") state.vault.checked = false;
@@ -256,6 +266,66 @@ function pageHead(title: string, subtitle?: string): string {
 const labelOf = (options: Option[], value: string): string =>
   options.find((o) => o.value === value)?.label ?? value;
 
+const isActive = (): boolean => ["connected", "connecting", "degraded"].includes(state.status.state);
+const flagEmoji = (cc: string): string =>
+  /^[a-zA-Z]{2}$/.test(cc)
+    ? String.fromCodePoint(...[...cc.toUpperCase()].map((c) => 0x1f1a5 + c.charCodeAt(0)))
+    : "🌐";
+function fmtSpeed(bps: number): string {
+  if (!bps) return "—";
+  const units = ["B/s", "KB/s", "MB/s", "GB/s"];
+  let v = bps, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
+}
+function fmtDuration(secs: number): string {
+  const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60), sec = Math.floor(secs % 60);
+  const mm = String(m).padStart(2, "0"), ss = String(sec).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+function statusText(): string {
+  switch (state.status.state) {
+    case "connected": return t("connected");
+    case "degraded": return t("degraded");
+    case "connecting": return t("connecting");
+    case "failed": return t("connectionFailed");
+    default: return t("notConnected");
+  }
+}
+function statusSub(): string {
+  const st = state.status;
+  if (st.serviceAvailable === false) return st.message ?? t("serviceNotRunning");
+  const bits: string[] = [];
+  if (isActive() || st.state === "failed") {
+    bits.push(PROTOCOLS.find((x) => x.id === fromCoreProtocol(st.protocol))?.modeLabel ?? st.protocol);
+  }
+  if (st.latencyMs != null && isActive()) bits.push(`${t("latency")} ${st.latencyMs} ms`);
+  if ((st.sessionSecs ?? 0) > 0 && isActive()) bits.push(`${t("session")} ${fmtDuration(st.sessionSecs ?? 0)}`);
+  if (st.killSwitchDesired) bits.push(`${t("killSwitch")}: ${st.killSwitchEnforced ? t("killSwitchEnforced") : t("killSwitchNotEnforced")}`);
+  if (st.message && st.state === "failed") bits.push(st.message);
+  return bits.join(" · ");
+}
+
+/** Live exit-IP lookup (Cloudflare trace, same endpoint the DNS
+ * real-fetch test uses). The service-reported exit wins when present. */
+async function refreshExitIp(): Promise<void> {
+  if (state.exit.loading) return;
+  state.exit.loading = true; state.exit.failed = false;
+  if (screen() === "home") render();
+  try {
+    const ctl = new AbortController();
+    const timer = window.setTimeout(() => ctl.abort(), 6000);
+    const res = await fetch("https://cloudflare.com/cdn-cgi/trace", { cache: "no-store", signal: ctl.signal });
+    window.clearTimeout(timer);
+    const body = await res.text();
+    const get = (k: string): string => body.match(new RegExp(`^${k}=(.*)$`, "m"))?.[1]?.trim() ?? "";
+    state.exit.ip = get("ip"); state.exit.country = get("loc"); state.exit.colo = get("colo");
+    state.exit.failed = !state.exit.ip;
+  } catch { state.exit.failed = true; }
+  state.exit.loading = false;
+  if (screen() === "home") render();
+}
+
 // ---------- Home ----------
 
 function slotInfo(): { title: string; sub: string; key: string | null; badgeOn: string } {
@@ -271,6 +341,13 @@ function slotInfo(): { title: string; sub: string; key: string | null; badgeOn: 
 function homeHtml(): string {
   const slot = slotInfo();
   const slotOn = slot.key ? getBool(slot.key) : false;
+  const st = state.status;
+  const exitIp = st.exitIp || state.exit.ip;
+  const exitCountry = st.exitCountry || state.exit.country;
+  const exitSub = state.exit.loading && !exitIp ? t("checkingIp")
+    : state.exit.failed && !exitIp ? t("ipLookupFailed")
+    : [isActive() ? t("tunnelled") : t("notTunnelled"), exitCountry, state.exit.colo, t("tapToRefresh")]
+        .filter(Boolean).join(" · ");
   return `<main class="console">
     <header class="header">
       <span class="led" data-state="${state.status.state}" aria-hidden="true"></span>
@@ -279,11 +356,11 @@ function homeHtml(): string {
     </header>
 
     <section class="card exit-card" id="exit-card" role="button" tabindex="0" aria-label="${t("yourIp")}">
-      <div class="exit-flag" aria-hidden="true">🌐</div>
+      <div class="exit-flag" aria-hidden="true">${flagEmoji(exitCountry)}</div>
       <div class="exit-main">
         <div class="exit-label">${t("yourIp")}</div>
-        <div class="exit-ip">—</div>
-        <div class="exit-sub">${t("notTunnelled")} · ${t("tapToRefresh")}</div>
+        <div class="exit-ip">${esc(exitIp || "—")}</div>
+        <div class="exit-sub">${esc(exitSub)}</div>
       </div>
       <svg class="exit-spark" viewBox="0 0 74 30" aria-hidden="true">
         <polyline points="0,24 12,20 24,22 36,14 48,17 60,10 74,13" fill="none" stroke="var(--primary)" stroke-width="1.8" stroke-linecap="round"/>
@@ -295,11 +372,12 @@ function homeHtml(): string {
         ${dialSvg()}
         <span class="dial-core">
           <span class="dial-shield">${icon("shield")}</span>
-          <span class="dial-action">${t("tapToConnect")}</span>
+          <span class="dial-action">${isActive() ? t("tapToDisconnect") : t("tapToConnect")}</span>
         </span>
       </button>
-      <div class="status-line">${t("notConnected")}</div>
-      <div class="status-sub"></div>
+      <div class="status-line">${statusText()}</div>
+      <div class="status-sub">${esc(statusSub())}</div>
+      ${st.serviceAvailable === false ? `<button class="btn-primary service-repair" data-action="installservice">${t("installRepairService")}</button>` : ""}
     </section>
 
     <div class="rail-head">
@@ -316,9 +394,9 @@ function homeHtml(): string {
     </section>
 
     <section class="metrics">
-      <div class="card metric down"><div class="metric-label">DOWN</div><div class="metric-value">0<span class="metric-unit"> B</span></div></div>
-      <div class="card metric up"><div class="metric-label">UP</div><div class="metric-value">0<span class="metric-unit"> B</span></div></div>
-      <div class="card metric speed"><div class="metric-label">SPEED</div><div class="metric-value">—</div></div>
+      <div class="card metric down"><div class="metric-label">${t("download").toUpperCase()}</div><div class="metric-value">${esc(fmtBytes(st.sessionDownBytes ?? 0))}</div></div>
+      <div class="card metric up"><div class="metric-label">${t("upload").toUpperCase()}</div><div class="metric-value">${esc(fmtBytes(st.sessionUpBytes ?? 0))}</div></div>
+      <div class="card metric speed"><div class="metric-label">SPEED</div><div class="metric-value">↓ ${esc(fmtSpeed(st.downBps ?? 0))}</div><div class="metric-sub">↑ ${esc(fmtSpeed(st.upBps ?? 0))}</div></div>
     </section>
 
     <nav class="action-bar">
@@ -345,6 +423,7 @@ function bindHome(): void {
     cell.addEventListener("click", () => {
       if (longPressed) return;
       setSetting("default_protocol", toCoreProtocol(cell.dataset.protocol as ProtocolId));
+      if (isActive()) toast(t("disconnectFirst"));
       render();
     });
   });
@@ -362,7 +441,11 @@ function bindHome(): void {
     if (!slotInfo().key) nav("mode");
   });
   document.getElementById("dial")?.addEventListener("click", () => { void toggleTunnel(); });
-  document.getElementById("exit-card")?.addEventListener("click", () => toast(t("ipLater")));
+  const exitCard = document.getElementById("exit-card");
+  exitCard?.addEventListener("click", () => void refreshExitIp());
+  exitCard?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); void refreshExitIp(); }
+  });
 }
 
 // ---------- Connection mode ----------
@@ -434,9 +517,20 @@ const OUTER = (): Option[] => [
   { value: "wireguard", label: "WireGuard", desc: t("descWireguard") },
   { value: "gool", label: "WoW", desc: t("descWow") },
 ];
-const COUNTRY = (): Option[] => [
-  { value: "auto", label: t("automatic"), desc: t("countryListLater") },
-];
+// ISO 3166 alpha-2, lowercase — the form settings_projection and the
+// Psiphon/Tor/Foxy/Lantern engines normalise from.
+const COUNTRY_CODES = ["us","gb","de","nl","fr","ca","au","jp","sg","ch","se","no","fi","dk","ie","be","at","es","it","pt","pl","cz","hu","ro","gr","ua","tr","ae","il","in","hk","tw","kr","nz","br","mx","za"];
+const COUNTRY = (): Option[] => {
+  let names: Intl.DisplayNames | null = null;
+  try { names = new Intl.DisplayNames([getLang()], { type: "region" }); } catch { names = null; }
+  return [
+    { value: "auto", label: t("automatic"), desc: t("autoRecommended") },
+    ...COUNTRY_CODES.map((cc) => ({
+      value: cc,
+      label: `${flagEmoji(cc)} ${names?.of(cc.toUpperCase()) ?? cc.toUpperCase()}`,
+    })),
+  ];
+};
 
 function settingsHtml(): string {
   const profileOptions: Option[] = [0, 1, 2, 3].map((n) => ({
@@ -456,9 +550,18 @@ function settingsHtml(): string {
       pickerRow("profile", t("profile"), labelOf(profileOptions, String(activeProfile())), "active_profile", profileOptions, String(activeProfile())))}
 
     ${section("protection", t("secProtection"),
-      toggleRow("kill_switch", t("killSwitch"), t("killSwitchSub")) +
+      toggleRow("kill_switch", t("killSwitch"),
+        getBool("kill_switch") && state.status.serviceAvailable
+          ? `${t("killSwitchSub")} · ${state.status.killSwitchEnforced ? t("killSwitchEnforced") : t("killSwitchNotEnforced")}`
+          : t("killSwitchSub")) +
       toggleRow("auto_reconnect", t("autoReconnect"), t("autoReconnectSub")) +
       toggleRow("start_with_windows", t("backgroundRunning"), t("startWithWindowsSub")))}
+
+    ${section("service", t("secService"),
+      navRow("servicecheck", t("serviceStatus"), state.serviceMsg || undefined,
+        state.status.serviceAvailable === undefined ? "—" : state.status.serviceAvailable ? t("serviceRunning") : t("serviceNotRunning")) +
+      navRow("installservice", t("installRepairService")) +
+      navRow("removeservice", t("removeService")))}
 
     ${section("routing", t("secRoutingData"),
       navRow("nav:traffic", t("trafficMonitor"), t("waitingTraffic")) +
@@ -501,7 +604,7 @@ function settingsHtml(): string {
       pickerRow("torcountry", t("preferredCountry"), labelOf(COUNTRY(), getString("tor_exit_region")), "tor_exit_region", COUNTRY(), getString("tor_exit_region")))}
 
     ${section("shard", t("secShard"),
-      navRow("notyet", t("nodeList"), t("nodesAvailable").replace("{n}", "0")) +
+      navRow("nodelist", t("nodeList"), t("nodesAvailable").replace("{n}", String(state.shardNodes.length))) +
       editorRow("shardip", t("customCfIp"), "shard_custom_cf_ip", { sub: t("customCfIpSub"), placeholder: "203.0.113.10", applyLabel: t("apply") }) +
       toggleRow("smart_split_enabled", t("smartSplitRow")) +
       navRow("sharddelay", t("remeasure"), state.shardDelay))}
@@ -629,8 +732,10 @@ function tunnelHtml(): string {
 let logsTimer: number | undefined;
 
 function logLinesHtml(): string {
+  const q = state.logQuery.trim().toLowerCase();
   const entries = state.logs.entries.filter(
-    (e) => state.logs.tab === "all" || e.source === state.logs.tab,
+    (e) => (state.logs.tab === "all" || e.source === state.logs.tab)
+      && (!q || `${e.time} ${e.level} ${e.source} ${e.message}`.toLowerCase().includes(q)),
   );
   if (entries.length === 0) return `<div class="logs-empty">${t("noEvents")}</div>`;
   return entries
@@ -649,7 +754,10 @@ function logsHtml(): string {
       <button class="btn-ghost" data-log-wrap aria-pressed="${getBool("log_wrap")}">${t("wrap")}</button>
       <button class="btn-ghost" data-log-clear>${t("clear")}</button>
       <button class="btn-ghost" data-log-copy>${t("copy")}</button>
+      <button class="btn-ghost" data-log-export>${t("exportLog")}</button>
     </div>
+    <input class="field log-search" id="log-search" value="${esc(state.logQuery)}"
+      placeholder="${esc(t("logSearch"))}" autocomplete="off"/>
     <div class="card log-view${getBool("log_wrap") ? " wrap" : ""}" id="log-view">${logLinesHtml()}</div>
   </div></div>`;
 }
@@ -697,12 +805,14 @@ function trafficHtml(): string {
   const metric = (title: string, value: string): string =>
     `<section class="card traffic-metric"><div class="traffic-head">${esc(title)}</div>
      <div class="traffic-value">${esc(value)}</div></section>`;
-  // Counters come from the tunnel engine; until it lands they are
-  // honestly zero / waiting, exactly like Android before traffic.
+  const st = state.status;
+  const live = isActive();
   return `<div class="page"><div class="page-scroll">
     ${pageHead(t("trafficMonitor"), t("trafficSub"))}
-    ${metric(t("liveSpeed"), t("waitingTraffic"))}
-    ${metric(t("thisSession"), t("waitingTraffic"))}
+    ${metric(t("liveSpeed"), live ? `↓ ${fmtSpeed(st.downBps ?? 0)} · ↑ ${fmtSpeed(st.upBps ?? 0)}` : t("waitingTraffic"))}
+    ${metric(t("thisSession"), live || (st.sessionDownBytes ?? 0) + (st.sessionUpBytes ?? 0) > 0
+      ? `↓ ${fmtBytes(st.sessionDownBytes ?? 0)} · ↑ ${fmtBytes(st.sessionUpBytes ?? 0)}${(st.sessionSecs ?? 0) > 0 ? ` · ${fmtDuration(st.sessionSecs ?? 0)}` : ""}`
+      : t("waitingTraffic"))}
     ${metric(t("thisMonth"), fmtBytes(monthBytes()))}
   </div></div>`;
 }
@@ -866,6 +976,7 @@ function mtuHtml(): string {
         <input class="field" id="ed-${m.key}" type="number" min="68" max="1500"
           value="${v > 0 ? v : ""}" placeholder="${m.def}"/>
         <button class="btn-primary" data-mtu-save="${m.key}">${t("save")}</button>
+        <button class="btn-ghost" data-mtu-scan="${m.key}">${t("scanMtu")}</button>
       </div>` : ""}
     </div>`;
   }).join("");
@@ -1022,8 +1133,8 @@ function foxyHtml(): string {
     </section>
     <section class="card foxy-card">
       <div class="traffic-head">⚡ ${t("connectionWord")}</div>
-      ${infoRow(t("server"), t("autoRecommended"), "notyet")}
-      ${infoRow(t("statusWord"), t("disconnected"))}
+      ${pickerRow("foxycountry", t("foxyCountry"), labelOf(COUNTRY(), getString("foxy_selected_country")), "foxy_selected_country", COUNTRY(), getString("foxy_selected_country"))}
+      ${infoRow(t("statusWord"), protocol() === "foxy" && isActive() ? statusText() : t("disconnected"))}
       ${infoRow(t("monthlyQuota"), t("showsAfterSignIn"))}
     </section>
     <section class="card foxy-card">
@@ -1035,6 +1146,7 @@ function foxyHtml(): string {
       </div>
       <input class="mux-range" id="mux-range" type="range" min="1" max="64" value="${streams}"
         aria-label="${t("multiplex")}"/>
+      ${toggleRow("foxy_upstream_proxy_enabled", t("upstreamProxy"), t("upstreamProxySub"))}
       <p class="warp-hint">${t("foxyControlsNote")}</p>
     </section>
   </div></div>`;
@@ -1072,6 +1184,7 @@ function splitHtml(): string {
       ${opt("include", t("splitInclude"))}
       ${opt("exclude", t("splitExclude"))}
     </div>
+    ${mode !== "all" ? `<div class="card rows-card">${navRow("nav:splitapps", t("apps"), splitSummary())}</div>` : ""}
   </div></div>`;
 }
 
@@ -1386,6 +1499,7 @@ function bindScreens(): void {
     const field = document.getElementById("split-path") as HTMLInputElement | null;
     const raw = field?.value.trim() ?? "";
     if (!raw) return;
+    if (!/\.exe$/i.test(raw)) { toast(t("invalidExePath")); return; }
     setSetting("split_apps", JSON.stringify([...new Set([...splitApps(), raw])]));
     render();
   });
@@ -1493,6 +1607,7 @@ function dialogHtml(): string {
       <h2>${esc(d.title)}</h2>
       ${d.body ? `<p>${esc(d.body)}</p>` : ""}
       ${d.textarea !== undefined ? `<textarea class="field" id="dialog-text" rows="6" placeholder="${esc(d.textarea)}"></textarea>` : ""}
+      ${d.action === "restore" ? `<input class="field" id="dialog-file" type="file" accept=".json,application/json"/>` : ""}
       <div class="dialog-actions">
         <button class="btn-ghost" data-dialog-cancel>${t("cancel")}</button>
         <button class="btn-primary" data-dialog-confirm>${esc(d.confirm)}</button>
@@ -1593,7 +1708,7 @@ function handlePick(group: string, value: string): void {
   if (group === "protocol") {
     setSetting("default_protocol", toCoreProtocol(value as ProtocolId));
     logEvent(`Connection mode set to ${value}`);
-    toast(t("protocolSaved"));
+    toast(isActive() ? t("disconnectFirst") : t("protocolSaved"));
     back();
     return;
   }
@@ -1625,33 +1740,83 @@ function handlePick(group: string, value: string): void {
   rerenderKeepScroll();
 }
 
+function downloadText(filename: string, text: string): void {
+  const url = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" }));
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+async function fetchShardNodes(): Promise<[string, number][]> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  state.shardNodes = await invoke<[string, number][]>("shard_delay_test");
+  return state.shardNodes;
+}
+
 async function handleAction(action: string): Promise<void> {
   if (action.startsWith("nav:")) { nav(action.slice(4) as Screen); return; }
   switch (action) {
-    case "notyet": notYet(); return;
     case "foxysignin": {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("foxy_sign_in");
-        toast(t("foxySignInOpened"));
+        const reply = await invoke<string>("foxy_sign_in");
+        toast(reply && reply !== "already-open" ? reply : t("foxySignInOpened"));
       } catch (e) { toast(String(e)); }
       return;
     }
     case "foxysignout": {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("foxy_sign_out");
-        toast(t("foxySignedOut"));
+        const reply = await invoke<string>("foxy_sign_out");
+        toast(reply || t("foxySignedOut"));
       } catch (e) { toast(String(e)); }
       return;
     }
     case "checkupdates": void checkForUpdates(); return;
+    case "nodelist": {
+      try {
+        const rows = state.shardNodes.length ? state.shardNodes : await fetchShardNodes();
+        state.dialog = {
+          title: t("nodeList"),
+          body: rows.length
+            ? rows.slice(0, 40).map((r) => `${r[0]} · ${r[1] >= 0 ? `${r[1]} ms` : "—"}`).join("\n")
+            : t("noNodesYet"),
+          confirm: t("done"), action: "dismiss",
+        };
+      } catch (e) {
+        state.dialog = { title: t("nodeList"), body: String(e), confirm: t("done"), action: "dismiss" };
+      }
+      render();
+      return;
+    }
+    case "servicecheck": {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        state.serviceMsg = await invoke<string>("service_version");
+      } catch (e) { state.serviceMsg = String(e); }
+      await pollStatus();
+      render();
+      return;
+    }
+    case "installservice": {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        toast(await invoke<string>("install_service_elevated"));
+      } catch (e) { toast(String(e)); }
+      await pollStatus();
+      render();
+      return;
+    }
+    case "removeservice":
+      state.dialog = { title: t("removeService"), body: t("removeServiceConfirm"), confirm: t("removeService"), action: "removeservice" };
+      render();
+      return;
     case "sharddelay": {
       state.shardDelay = t("connecting");
       render();
       try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        const rows = await invoke<[string, number][]>("shard_delay_test");
+        const rows = await fetchShardNodes();
         const best = rows.find((r) => r[1] >= 0);
         state.shardDelay = best
           ? `${best[0]} · ${best[1]} ms (${rows.filter((r) => r[1] >= 0).length}/${rows.length})`
@@ -1665,8 +1830,10 @@ async function handleAction(action: string): Promise<void> {
     case "telegram": toast(t("telegramNotSet")); return;
     case "github": window.open(GITHUB_URL, "_blank"); return;
     case "backup": {
-      const ok = await copyText(JSON.stringify(exportSettings(), null, 2));
-      toast(ok ? t("backupCopied") : t("notYetImplemented"));
+      const json = JSON.stringify(exportSettings(), null, 2);
+      downloadText("minab-fum-vpn-settings-backup.json", json);
+      const ok = await copyText(json);
+      toast(ok ? t("backupCopied") : t("backupDownloaded"));
       return;
     }
     case "restore":
@@ -1718,9 +1885,19 @@ async function handleDialogConfirm(): Promise<void> {
     render();
   } else if (d.action === "dismiss") {
     render();
+  } else if (d.action === "removeservice") {
+    render();
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      toast(await invoke<string>("uninstall_service_elevated"));
+    } catch (e) { toast(String(e)); }
+    await pollStatus();
+    render();
   } else if (d.action === "resetdefaults") {
     await resetSettings();
     applyAppearance();
+    setLang("en");
+    state.langPicker = true;
     toast(t("resetDone"));
     render();
   } else if (d.action === "resetidentity") {
@@ -1749,8 +1926,12 @@ function bindCommon(): void {
   document.querySelectorAll<HTMLElement>("[data-toggle]").forEach((el) =>
     el.addEventListener("click", () => {
       const key = el.dataset.toggle ?? "";
-      setSetting(key, !getBool(key));
-      if (key === "mtu_automatic_scan") toast(getBool(key) ? t("autoScanOn") : t("autoScanOff"));
+      const next = !getBool(key);
+      void setSetting(key, next).then((ok) => {
+        if (!ok) toast(t("settingsSaveFailed"));
+        else if (key === "mtu_automatic_scan") toast(next ? t("autoScanOn") : t("autoScanOff"));
+        rerenderKeepScroll();
+      });
       rerenderKeepScroll();
     }));
   document.querySelectorAll<HTMLElement>("[data-picker]").forEach((el) =>
@@ -1820,6 +2001,31 @@ function bindCommon(): void {
       render();
     });
   });
+  const dialogFile = document.getElementById("dialog-file") as HTMLInputElement | null;
+  dialogFile?.addEventListener("change", () => {
+    const file = dialogFile.files?.[0];
+    if (!file) return;
+    void file.text().then((text) => {
+      const area = document.getElementById("dialog-text") as HTMLTextAreaElement | null;
+      if (area) area.value = text;
+    });
+  });
+  const logSearch = document.getElementById("log-search") as HTMLInputElement | null;
+  logSearch?.addEventListener("input", () => {
+    state.logQuery = logSearch.value;
+    const view = document.getElementById("log-view");
+    if (view) view.innerHTML = logLinesHtml();
+  });
+  document.querySelector<HTMLElement>("[data-log-export]")?.addEventListener("click", () => {
+    const text = state.logs.entries
+      .map((e) => `${e.time} [${e.source}] ${e.level.toUpperCase()} ${e.message}`)
+      .join("\n");
+    downloadText("minab-fum-vpn.log", text);
+  });
+  document.querySelectorAll<HTMLInputElement>('input.field[id^="ed-"]').forEach((el) =>
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") saveEditor(el.id.slice(3));
+    }));
   document.querySelector<HTMLElement>("[data-log-copy]")?.addEventListener("click", () => {
     const text = state.logs.entries
       .map((e) => `${e.time} [${e.source}] ${e.level.toUpperCase()} ${e.message}`)
@@ -1855,6 +2061,7 @@ async function init(): Promise<void> {
     }, 320);
   }, 1250);
   void pollStatus();
+  void refreshExitIp();
   window.setInterval(() => { void pollStatus(); }, 2000);
 }
 
@@ -1915,11 +2122,37 @@ async function toggleTunnel(): Promise<void> {
   }
 }
 
+// Month-traffic accumulation: session counters only grow within a
+// session, so add positive deltas; persist at most every 30 s (and
+// on disconnect) so the settings file/log are not flooded.
+let lastSessionTotal: number | null = null;
+let pendingMonthBytes = 0;
+let lastMonthPersist = 0;
+function accountTraffic(prevState: string): void {
+  const total = (state.status.sessionDownBytes ?? 0) + (state.status.sessionUpBytes ?? 0);
+  if (lastSessionTotal !== null && total > lastSessionTotal) {
+    pendingMonthBytes += total - lastSessionTotal;
+  }
+  lastSessionTotal = total;
+  const disconnected = prevState !== "disconnected" && state.status.state === "disconnected";
+  if (pendingMonthBytes > 0 && (disconnected || Date.now() - lastMonthPersist > 30_000)) {
+    setSetting("traffic_month_bytes", monthBytes() + pendingMonthBytes);
+    pendingMonthBytes = 0;
+    lastMonthPersist = Date.now();
+  }
+}
+
 async function pollStatus(): Promise<void> {
   try {
     const { invoke } = await import("@tauri-apps/api/core");
+    const prevState = state.status.state;
     state.status = await invoke<Status>("tunnel_status");
-    if (screen() === "home") render();
+    accountTraffic(prevState);
+    if (prevState !== state.status.state
+        && ["connected", "degraded", "disconnected"].includes(state.status.state)) {
+      void refreshExitIp();
+    }
+    if (screen() === "home" || screen() === "traffic") render();
   } catch {
     /* not running in Tauri */
   }

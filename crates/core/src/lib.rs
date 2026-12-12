@@ -12,14 +12,17 @@ pub mod auto_scan;
 pub mod config;
 pub mod dns_tunnel;
 pub mod lantern;
+pub mod logs;
 pub mod mtu_scan;
 pub mod foxy;
 pub mod identity;
 pub mod shard;
 pub mod shard_fetch;
 pub mod psiphon;
+pub mod scanner;
 pub mod settings_projection;
 pub mod tor;
+pub mod traffic;
 pub mod transport;
 
 pub use config::{
@@ -32,7 +35,10 @@ pub use identity::{
     export_bundle, generate_wg_keypair, import_bundle, IdentityMethod, IdentityStrategy,
     WarpIdentity, ALL_IDENTITY_FILES,
 };
+pub use logs::{LogFilter, LogLevel, LogLine, LogRing};
+pub use scanner::{plan_scan, EndpointDiscovery, ScanPlan};
 pub use settings_projection::config_from_settings;
+pub use traffic::{MonthAccumulator, TrafficHistory, TrafficSample};
 pub use transport::{
     transport_for, StatusEvent, StubTransport, Transport, TransportError, TransportResult,
     TransportState, TransportStatus,

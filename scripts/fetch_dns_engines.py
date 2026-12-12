@@ -8,7 +8,8 @@ publisher SHA256SUMS / per-file .sha256 and GitHub asset digests):
 - VayDNS: official bare exe + .sha256.
 - DNSTT: no official Windows binary exists; built from source at a
   pinned commit (CC0). Requires Go + git in CI.
-- Soar: library only upstream; no client binary (documented gap).
+- Soar: library only upstream; our wrapper is built separately
+  by scripts/build_soar.py into the same engines directory.
 - NoizDNS: licence unverified; deliberately not fetched.
 
 Output names match stage_packaging.py engines/* entries.
@@ -136,7 +137,7 @@ def main() -> int:
         print("dnstt: skipped (--skip-dnstt-build)")
     else:
         build_dnstt(out, pathlib.Path(args.work))
-    print("soar: no upstream client binary (library only) — documented gap")
+    print("soar: built by scripts/build_soar.py (wrapper over pinned library)")
     print("noizdns: licence unverified — deliberately not fetched")
     return 0
 

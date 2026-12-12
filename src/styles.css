@@ -347,7 +347,7 @@ html[data-theme="light"] .dial-core {
 .row[aria-checked="true"] .switch::after { transform: translateX(20px); background: var(--primary); }
 [dir="rtl"] .row[aria-checked="true"] .switch::after { transform: translateX(-20px); }
 
-.picker-body { display: flex; flex-direction: column; gap: 7px; padding: 2px 4px 12px; animation: page-in 180ms ease-out; }
+.picker-body { display: flex; flex-direction: column; gap: 7px; padding: 2px 4px 12px; animation: page-in 180ms ease-out; max-height: 46vh; overflow-y: auto; }
 .editor-body .field { width: 100%; }
 .field {
   background: var(--surface-variant); border: 1px solid var(--divider); border-radius: 12px;
@@ -424,7 +424,7 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 }
 .dialog { width: min(380px, 100%); padding: 20px; display: flex; flex-direction: column; gap: 12px; }
 .dialog h2 { font-size: 17px; font-weight: 650; }
-.dialog p { font-size: 14px; color: var(--muted); line-height: 1.5; }
+.dialog p { font-size: 14px; color: var(--muted); line-height: 1.5; white-space: pre-line; max-height: 44vh; overflow-y: auto; user-select: text; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 4px; }
 
 /* Android clamps letter-spacing to 0 for fa/zh (joined script). */
@@ -525,3 +525,8 @@ html[lang="fa"] * { letter-spacing: normal !important; }
   color: var(--ink); font: inherit; font-size: 16px; font-weight: 600; cursor: pointer; text-align: start;
 }
 .lang-row[aria-pressed="true"] { border-color: var(--primary); background: var(--selected-surface); }
+
+.metric-sub { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.service-repair { margin-top: 10px; }
+.log-search { margin-bottom: 10px; }
+.exit-card { cursor: pointer; }

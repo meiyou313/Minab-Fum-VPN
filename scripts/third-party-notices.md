@@ -55,6 +55,25 @@ Xray-core, MPL-2.0 (https://github.com/XTLS/Xray-core). Only
 present in builds that include the SHARD sidecar; see
 `PACKAGING-MANIFEST.txt`.
 
+## Soar (`engines/soar-client.exe`, when present)
+
+Soar DNS tunnel client library by the Lantern team
+(https://github.com/getlantern/soar), Apache License 2.0, pinned
+at v0.2.6. `soar-client.exe` is this project's wrapper
+(`third_party/soar-client` in the source repository) linked with
+that library; the upstream licence text ships beside it as
+`engines/soar-licence.txt`. The Lantern team does not endorse
+this product.
+
+## Lantern radiance (`engines/lanternd.exe`, `engines/lantern.exe`, opt-in only)
+
+Lantern radiance, GPL-3.0 (https://github.com/getlantern/radiance,
+pinned commit in `engines/radiance-SOURCE.txt`; licence text in
+`engines/radiance-licence.txt`). NOT present in default builds: it
+is only included in opt-in builds after the Lantern network-access
+permission decision (docs/dns-tunnels.md). Lantern is a trademark of
+its owner; no endorsement is claimed.
+
 ## Fonts and other assets
 
 Vazirmatn font, SIL Open Font License 1.1 (when bundled; see

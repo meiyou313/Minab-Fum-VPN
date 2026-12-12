@@ -2,12 +2,15 @@
 
 //! Minab Fum VPN — Tauri application crate.
 //!
-//! Phase 2: window + system-tray stub + a status command the UI polls,
+//! Window + system tray (live status, connect/disconnect, autostart
+//! toggle, update check, quit-disconnects), single-instance,
+//! close-to-tray, toast notifications on tunnel state transitions,
 //! a persisted settings store (`settings.json` in the app config dir,
 //! schema mirroring the Android parity checklist §8) and an in-memory
-//! app/core log buffer feeding the Logs screen. No tunnel is started
-//! yet; the UI must never claim a connection that the core has not
-//! verified (same rule as the Android app).
+//! app/core log buffer feeding the Logs screen. The tunnel itself is
+//! owned by the privileged service; the UI must never claim a
+//! connection that the service has not verified (same rule as the
+//! Android app).
 //!
 //! Settings layout: one flat JSON object, like Android's
 //! SharedPreferences. Global keys (`active_profile`, `app_language`,
@@ -23,11 +26,14 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
-    menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
-    Manager, State,
+    menu::{CheckMenuItem, CheckMenuItemBuilder, Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager, State,
 };
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::NotificationExt;
 
 const MAX_LOG_ENTRIES: usize = 2000;
 
@@ -43,10 +49,26 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// Live tray handles, kept so the status watcher can update the
+/// tooltip / status line / item enablement in place.
+struct TrayHandles {
+    tray: TrayIcon,
+    status: MenuItem,
+    connect: MenuItem,
+    disconnect: MenuItem,
+    autostart: CheckMenuItem,
+}
+
 pub struct AppState {
     settings_path: Mutex<Option<PathBuf>>,
     config_dir: Mutex<Option<PathBuf>>,
     logs: Mutex<VecDeque<LogEntry>>,
+    tray: Mutex<Option<TrayHandles>>,
+    /// True only after the tray icon actually built; close-to-tray
+    /// must never hide the window into an unreachable app.
+    tray_ready: AtomicBool,
+    close_notice_shown: AtomicBool,
+    update_check_running: AtomicBool,
 }
 
 impl AppState {
@@ -55,13 +77,12 @@ impl AppState {
             settings_path: Mutex::new(None),
             config_dir: Mutex::new(None),
             logs: Mutex::new(VecDeque::new()),
+            tray: Mutex::new(None),
+            tray_ready: AtomicBool::new(false),
+            close_notice_shown: AtomicBool::new(false),
+            update_check_running: AtomicBool::new(false),
         };
         state.push_log("info", "app", "Minab Fum VPN started");
-        state.push_log(
-            "info",
-            "app",
-            "Tunnel engine not started (not yet implemented in this build)",
-        );
         state
     }
 
@@ -137,6 +158,10 @@ fn default_settings() -> Map<String, Value> {
         "theme_mode": "dark",
         "sections_open": { "profile": true },
         "log_wrap": true,
+        // Global shell behaviour: closing the main window hides it to
+        // the tray instead of quitting (tray Quit disconnects + exits).
+        // No settings-screen toggle yet; backup-editable.
+        "close_to_tray": true,
         // Per-profile (profile A shown bare; B–D stored as p{n}_<key>)
         "default_protocol": "wireguard",
         "tunnel_mode": "vpn",
@@ -234,6 +259,11 @@ pub struct TunnelStatus {
 
 #[tauri::command]
 fn tunnel_status(state: State<'_, AppState>) -> TunnelStatus {
+    current_status(&state)
+}
+
+/// Status snapshot shared by the UI command and the tray watcher.
+fn current_status(state: &AppState) -> TunnelStatus {
     // Real status from the service when reachable.
     if let Ok(service_status) = minab_fum_ipc::client::status() {
         let state_name = match service_status.state {
@@ -344,28 +374,136 @@ fn disconnect_tunnel(state: State<'_, AppState>) -> Result<(), String> {
     disconnect_tunnel_inner(&state)
 }
 
-/// Start-with-Windows via the per-user Run key (no elevation, no
-/// extra dependency). Returns an honest error off Windows.
+// ---------- Start with Windows (autostart) ----------
+//
+// Per-user Run key, no elevation, no extra dependency. The stored
+// command carries `--autostart` so a sign-in launch starts hidden in
+// the tray instead of opening the window. `reg.exe` is run with
+// CREATE_NO_WINDOW so toggling never flashes a console, and every
+// failure is reported honestly: a delete that fails for a reason
+// other than "value already absent" is an error, not a silent Ok.
+
+const AUTOSTART_VALUE: &str = "MinabFumVPN";
+const AUTOSTART_ARG: &str = "--autostart";
+#[cfg(windows)]
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Physical settings key for `key` under `profile` (A = bare).
+fn profile_key(profile: u64, key: &str) -> String {
+    if profile == 0 {
+        key.to_string()
+    } else {
+        format!("p{profile}_{key}")
+    }
+}
+
+fn active_profile_of(map: &Map<String, Value>) -> u64 {
+    map.get("active_profile")
+        .and_then(Value::as_u64)
+        .filter(|p| *p <= 3)
+        .unwrap_or(0)
+}
+
+/// Bool setting for a profile, falling back to the shipped default.
+fn profile_bool(map: &Map<String, Value>, profile: u64, key: &str) -> bool {
+    map.get(&profile_key(profile, key))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            default_settings()
+                .get(key)
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+}
+
+/// Whether the active profile wants start-with-Windows.
+fn autostart_desired(state: &AppState) -> bool {
+    let stored = state.read_stored();
+    profile_bool(&stored, active_profile_of(&stored), "start_with_windows")
+}
+
+fn close_to_tray_desired(state: &AppState) -> bool {
+    state
+        .read_stored()
+        .get("close_to_tray")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+#[cfg(windows)]
+fn reg_output(args: &[&str]) -> Result<std::process::Output, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("reg")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("could not run reg.exe: {e}"))
+}
+
+/// The command currently registered in the Run key, if any.
+fn autostart_registered_command() -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let out = reg_output(&["query", RUN_KEY, "/v", AUTOSTART_VALUE])?;
+        if !out.status.success() {
+            // reg.exe exits non-zero when the value (or key) is absent.
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some((_, rest)) = line.split_once("REG_SZ") {
+                let value = rest.trim();
+                if !value.is_empty() {
+                    return Ok(Some(value.to_string()));
+                }
+            }
+        }
+        Ok(None)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("start with Windows is Windows-only".into())
+    }
+}
+
+/// Apply start-with-Windows. Idempotent; also self-heals a stale
+/// command (exe moved by an update) because the exact desired
+/// command is compared, not just presence.
 fn apply_autostart(enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        let status = if enabled {
-            std::process::Command::new("reg")
-                .args(["add", key, "/v", "MinabFumVPN", "/t", "REG_SZ", "/d",
-                       &format!("\"{}\"", exe.display()), "/f"])
-                .status()
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let desired = format!("\"{}\" {AUTOSTART_ARG}", exe.display());
+            if autostart_registered_command()?.as_deref() == Some(desired.as_str()) {
+                return Ok(());
+            }
+            let out = reg_output(&[
+                "add", RUN_KEY, "/v", AUTOSTART_VALUE, "/t", "REG_SZ", "/d",
+                &desired, "/f",
+            ])?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "could not write the Windows Run key: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
         } else {
-            std::process::Command::new("reg")
-                .args(["delete", key, "/v", "MinabFumVPN", "/f"])
-                .status()
-        }
-        .map_err(|e| e.to_string())?;
-        if status.success() || !enabled {
-            Ok(())
-        } else {
-            Err("could not update the Windows Run key".into())
+            if autostart_registered_command()?.is_none() {
+                return Ok(());
+            }
+            let out = reg_output(&["delete", RUN_KEY, "/v", AUTOSTART_VALUE, "/f"])?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "could not remove the Windows Run key entry: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
         }
     }
     #[cfg(not(windows))]
@@ -373,6 +511,40 @@ fn apply_autostart(enabled: bool) -> Result<(), String> {
         let _ = enabled;
         Err("start with Windows is Windows-only".into())
     }
+}
+
+/// Make the Run key match the active profile's setting. Used at
+/// startup (self-heal after update/restore), on profile switch, and
+/// after backup restore / reset, which previously never touched the
+/// Run key at all. Errors are logged, never swallowed silently.
+fn reconcile_autostart(state: &AppState) {
+    let desired = autostart_desired(state);
+    match apply_autostart(desired) {
+        Ok(()) => state.push_log(
+            "info",
+            "app",
+            if desired {
+                "Start with Windows: on (Run key verified)"
+            } else {
+                "Start with Windows: off (Run key verified)"
+            },
+        ),
+        Err(e) => state.push_log("error", "app", &format!("Start with Windows: {e}")),
+    }
+}
+
+/// Whether a Run-key entry exists right now (ground truth for the
+/// UI, as opposed to the stored setting).
+#[tauri::command]
+fn autostart_registered() -> Result<bool, String> {
+    Ok(autostart_registered_command()?.is_some())
+}
+
+/// Set start-with-Windows for the active profile: apply first, and
+/// only persist when the Run key really changed.
+#[tauri::command]
+fn set_autostart(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    set_autostart_inner(&state, enabled)
 }
 
 
@@ -745,8 +917,24 @@ fn set_setting(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let mut stored = state.read_stored();
-    if key.ends_with("start_with_windows") {
-        if let Some(enabled) = value.as_bool() {
+    if key == "active_profile" {
+        // Autostart is per-profile in settings but global in Windows:
+        // switching profile must re-apply that profile's choice.
+        if let Some(profile) = value.as_u64().filter(|p| *p <= 3) {
+            apply_autostart(profile_bool(&stored, profile, "start_with_windows"))?;
+        }
+    } else if let Some(enabled) = value.as_bool() {
+        // Only the active profile's toggle touches the Run key; a
+        // background profile's value is stored and applied when that
+        // profile becomes active.
+        let owner = if key == "start_with_windows" {
+            Some(0)
+        } else {
+            key.strip_prefix('p')
+                .and_then(|rest| rest.strip_suffix("_start_with_windows"))
+                .and_then(|n| n.parse::<u64>().ok())
+        };
+        if owner == Some(active_profile_of(&stored)) {
             apply_autostart(enabled)?;
         }
     }
@@ -767,6 +955,9 @@ fn save_settings(settings: Value, state: State<'_, AppState>) -> Result<(), Stri
         _ => return Err("settings must be a JSON object".to_string()),
     };
     state.write_stored(&map)?;
+    // A restored backup may flip start-with-Windows; the Run key
+    // must follow or the toggle would lie.
+    reconcile_autostart(&state);
     state.push_log("info", "app", "Settings restored from backup");
     Ok(())
 }
@@ -775,6 +966,8 @@ fn save_settings(settings: Value, state: State<'_, AppState>) -> Result<(), Stri
 #[tauri::command]
 fn reset_settings(state: State<'_, AppState>) -> Result<(), String> {
     state.write_stored(&Map::new())?;
+    // Defaults have start-with-Windows off: remove any Run entry.
+    reconcile_autostart(&state);
     state.push_log("info", "app", "Settings reset to defaults");
     Ok(())
 }
@@ -1372,9 +1565,718 @@ fn foxy_sign_out() -> Result<(), String> {
     }
 }
 
+// ---------- Shell: tray, notifications, window behaviour, updates ----------
+
+/// Toast notification; failures are logged, never fatal. On Windows
+/// an unpackaged/dev build may land in Action Center without a
+/// banner (the installed build's Start Menu shortcut is what makes
+/// toasts reliable) — the log line keeps that honest.
+fn notify(app: &AppHandle, title: &str, body: &str) {
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        if let Some(state) = app.try_state::<AppState>() {
+            state.push_log("warn", "app", &format!("Notification failed: {e}"));
+        }
+    }
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn toggle_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let visible = window.is_visible().unwrap_or(false);
+        let minimized = window.is_minimized().unwrap_or(false);
+        if visible && !minimized {
+            let _ = window.hide();
+        } else {
+            show_main_window(app);
+        }
+    }
+}
+
+/// One-line human status for the tray menu / tooltip.
+fn status_label(status: &TunnelStatus) -> String {
+    if !status.service_available {
+        return "Service not running".to_string();
+    }
+    match status.state.as_str() {
+        "connected" => {
+            let mut label = format!("Connected — {}", status.protocol);
+            if let Some(country) = &status.exit_country {
+                label.push_str(&format!(" ({country})"));
+            } else if let Some(ip) = &status.exit_ip {
+                label.push_str(&format!(" ({ip})"));
+            }
+            label
+        }
+        "connecting" => format!("Connecting — {}…", status.protocol),
+        "degraded" => format!("Connection degraded — {}", status.protocol),
+        "failed" => "Connection failed".to_string(),
+        _ => "Not connected".to_string(),
+    }
+}
+
+/// Push the current status into the tray (tooltip, status line,
+/// Connect/Disconnect enablement, autostart check) and return it.
+fn refresh_tray(app: &AppHandle) -> TunnelStatus {
+    let state = app.state::<AppState>();
+    let status = current_status(&state);
+    if let Ok(guard) = state.tray.lock() {
+        if let Some(handles) = guard.as_ref() {
+            let label = status_label(&status);
+            let _ = handles.status.set_text(&label);
+            let _ = handles
+                .tray
+                .set_tooltip(Some(format!("Minab Fum VPN — {label}")));
+            let _ = handles.connect.set_enabled(
+                status.service_available
+                    && matches!(status.state.as_str(), "disconnected" | "failed"),
+            );
+            let _ = handles.disconnect.set_enabled(matches!(
+                status.state.as_str(),
+                "connected" | "connecting" | "degraded"
+            ));
+            // Keeps the tray check in sync with the settings screen.
+            let _ = handles.autostart.set_checked(autostart_desired(&state));
+        }
+    }
+    status
+}
+
+/// Background watcher: refreshes the tray every few seconds and
+/// toasts on tunnel state transitions (not on the first observation,
+/// so launching while already connected stays quiet). The IPC call
+/// is the same blocking one the UI polls with; it runs here, off the
+/// UI thread.
+fn spawn_status_watcher(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut previous: Option<String> = None;
+        loop {
+            let status = refresh_tray(&app);
+            if let Some(prev) = &previous {
+                if *prev != status.state {
+                    match status.state.as_str() {
+                        "connected" => {
+                            notify(&app, "Minab Fum VPN connected", &status_label(&status))
+                        }
+                        "failed" => notify(
+                            &app,
+                            "Minab Fum VPN connection failed",
+                            status
+                                .message
+                                .as_deref()
+                                .unwrap_or("The tunnel could not be established."),
+                        ),
+                        "degraded" if prev == "connected" || prev == "connecting" => notify(
+                            &app,
+                            "Minab Fum VPN connection degraded",
+                            "The tunnel is up but the data plane is unhealthy.",
+                        ),
+                        "disconnected"
+                            if matches!(
+                                prev.as_str(),
+                                "connected" | "connecting" | "degraded"
+                            ) =>
+                        {
+                            notify(&app, "Minab Fum VPN disconnected", "The tunnel is down.")
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            previous = Some(status.state.clone());
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    });
+}
+
+fn set_autostart_inner(state: &AppState, enabled: bool) -> Result<(), String> {
+    apply_autostart(enabled)?;
+    let mut stored = state.read_stored();
+    let profile = active_profile_of(&stored);
+    stored.insert(
+        profile_key(profile, "start_with_windows"),
+        Value::Bool(enabled),
+    );
+    state.write_stored(&stored)?;
+    state.push_log(
+        "info",
+        "app",
+        if enabled {
+            "Start with Windows enabled"
+        } else {
+            "Start with Windows disabled"
+        },
+    );
+    Ok(())
+}
+
+/// Tray actions run on worker threads: IPC and reg.exe block, and
+/// the menu handler runs on the UI thread. Errors toast + log
+/// instead of vanishing (the old handlers discarded them).
+fn tray_connect(app: AppHandle) {
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        if let Err(e) = connect_from_settings(&state) {
+            state.push_log("error", "app", &format!("Tray connect failed: {e}"));
+            notify(&app, "Connect failed", &e);
+        }
+        refresh_tray(&app);
+    });
+}
+
+fn tray_disconnect(app: AppHandle) {
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        if let Err(e) = disconnect_tunnel_inner(&state) {
+            state.push_log("error", "app", &format!("Tray disconnect failed: {e}"));
+            notify(&app, "Disconnect failed", &e);
+        }
+        refresh_tray(&app);
+    });
+}
+
+fn tray_toggle_autostart(app: AppHandle) {
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let enabled = !autostart_desired(&state);
+        if let Err(e) = set_autostart_inner(&state, enabled) {
+            state.push_log("error", "app", &format!("Autostart toggle failed: {e}"));
+            notify(&app, "Start with Windows failed", &e);
+        }
+        // Reverts the native check mark too if the toggle failed.
+        refresh_tray(&app);
+    });
+}
+
+fn dialog_info(app: &AppHandle, title: &str, body: &str, kind: MessageDialogKind) {
+    // Worker-thread only: blocking_show on the UI thread would freeze it.
+    app.dialog()
+        .message(body)
+        .title(title)
+        .kind(kind)
+        .buttons(MessageDialogButtons::Ok)
+        .blocking_show();
+}
+
+fn dialog_ask(app: &AppHandle, title: &str, body: &str, ok: &str, cancel: &str) -> bool {
+    app.dialog()
+        .message(body)
+        .title(title)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            ok.to_string(),
+            cancel.to_string(),
+        ))
+        .blocking_show()
+}
+
+/// Tray Quit means quit: disconnect first (closing the window is
+/// the "keep running in the background" gesture). If disconnect
+/// fails the user decides, with the failure stated plainly.
+fn tray_quit(app: AppHandle) {
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let status = current_status(&state);
+        if matches!(
+            status.state.as_str(),
+            "connected" | "connecting" | "degraded"
+        ) {
+            if let Err(e) = disconnect_tunnel_inner(&state) {
+                state.push_log("error", "app", &format!("Quit disconnect failed: {e}"));
+                let quit_anyway = dialog_ask(
+                    &app,
+                    "Disconnect failed",
+                    &format!(
+                        "Disconnecting failed: {e}\n\nQuit anyway? The service \
+                         and any kill switch keep running without the app window."
+                    ),
+                    "Quit anyway",
+                    "Stay",
+                );
+                if !quit_anyway {
+                    return;
+                }
+            }
+        }
+        state.push_log("info", "app", "Quitting from tray");
+        app.exit(0);
+    });
+}
+
+// ---------- Updates (GitHub releases) ----------
+//
+// The check runs in Rust (the webview fetch + window.open flow could
+// not reliably open a browser). Install is deliberately narrow: the
+// frontend/tray can only ask for "the latest release of this repo" —
+// no caller-supplied URL is ever downloaded or executed, asset and
+// release URLs must carry this repo's prefix, and the downloaded
+// size must match the release metadata. There is no published
+// checksum/signature to verify against yet (unsigned builds), so
+// the confirmation dialog says so instead of implying otherwise.
+
+const UPDATE_REPO: &str = "meiyou313/Minab-Fum-VPN";
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub asset_size: Option<u64>,
+}
+
+fn parse_version(version: &str) -> Vec<u64> {
+    version
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .map(|part| {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().unwrap_or(0)
+        })
+        .collect()
+}
+
+fn is_newer_version(remote: &str, current: &str) -> bool {
+    let a = parse_version(remote);
+    let b = parse_version(current);
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+fn curl_program() -> &'static str {
+    if cfg!(windows) {
+        "curl.exe"
+    } else {
+        "curl"
+    }
+}
+
+fn http_get(url: &str) -> Result<(u16, String), String> {
+    let out = std::process::Command::new(curl_program())
+        .args([
+            "-sS",
+            "-i",
+            "--max-time",
+            "30",
+            "--connect-timeout",
+            "12",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            concat!("User-Agent: MinabFumVPN/", env!("CARGO_PKG_VERSION")),
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("could not run curl: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .ok_or_else(|| {
+            let err = String::from_utf8_lossy(&out.stderr);
+            format!("update check got no HTTP response ({})", err.trim())
+        })?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| "update check got a bad HTTP status line".to_string())?;
+    Ok((status, body.to_string()))
+}
+
+/// Pick the Windows installer asset: NSIS setup .exe first, then any
+/// .exe, then .msi. URLs outside this repo's release downloads are
+/// refused outright.
+fn pick_installer_asset(release: &Value) -> Option<(String, String, Option<u64>)> {
+    let prefix = format!("https://github.com/{UPDATE_REPO}/releases/download/");
+    let assets = release.get("assets")?.as_array()?;
+    let mut candidates: Vec<(u8, String, String, Option<u64>)> = Vec::new();
+    for asset in assets {
+        let (Some(name), Some(url)) = (
+            asset.get("name").and_then(Value::as_str),
+            asset.get("browser_download_url").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let (name, url) = (name.to_string(), url.to_string());
+        if !url.starts_with(prefix.as_str()) {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        let rank = if lower.ends_with(".exe") && lower.contains("setup") {
+            0
+        } else if lower.ends_with(".exe") {
+            1
+        } else if lower.ends_with(".msi") {
+            2
+        } else {
+            continue;
+        };
+        candidates.push((rank, name, url, asset.get("size").and_then(Value::as_u64)));
+    }
+    candidates.sort_by_key(|c| c.0);
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, name, url, size)| (name, url, size))
+}
+
+fn fetch_update_info() -> Result<UpdateInfo, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let (status, body) = http_get(&format!(
+        "https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+    ))?;
+    if status == 404 {
+        return Err("No published release found yet for Minab Fum VPN.".to_string());
+    }
+    if status == 403 {
+        return Err(
+            "GitHub rate-limited the update check; try again in a few minutes.".to_string(),
+        );
+    }
+    if status != 200 {
+        return Err(format!("Update check failed (GitHub HTTP {status})."));
+    }
+    let release: Value =
+        serde_json::from_str(&body).map_err(|e| format!("bad release data: {e}"))?;
+    let tag = release
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "latest release has no version tag".to_string())?;
+    let latest = tag.trim_start_matches('v').to_string();
+    let repo_prefix = format!("https://github.com/{UPDATE_REPO}/");
+    let release_url = release
+        .get("html_url")
+        .and_then(Value::as_str)
+        .filter(|u| u.starts_with(repo_prefix.as_str()))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://github.com/{UPDATE_REPO}/releases"));
+    let (asset_name, asset_url, asset_size) = match pick_installer_asset(&release) {
+        Some((name, url, size)) => (Some(name), Some(url), size),
+        None => (None, None, None),
+    };
+    Ok(UpdateInfo {
+        update_available: is_newer_version(&latest, &current),
+        current_version: current,
+        latest_version: latest,
+        release_url,
+        asset_name,
+        asset_url,
+        asset_size,
+    })
+}
+
+fn sanitize_asset_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("update.exe");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "update.exe".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not open browser: {e}"))
+}
+
+/// Download the installer, verify its size, disconnect (after the
+/// download, so a filtered network can use the tunnel to fetch it),
+/// then launch the installer. The caller exits the app right after
+/// so the installer can replace the running exe.
+fn download_and_launch_installer(app: &AppHandle, info: &UpdateInfo) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (app, info);
+        Err("in-app update install is Windows-only; use the release page".into())
+    }
+    #[cfg(windows)]
+    {
+        let url = info
+            .asset_url
+            .as_deref()
+            .ok_or_else(|| "the latest release has no Windows installer asset".to_string())?;
+        let name = sanitize_asset_name(info.asset_name.as_deref().unwrap_or("update.exe"));
+        let dir = std::env::temp_dir().join("MinabFumVPN-update");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(&name);
+        let state = app.state::<AppState>();
+        state.push_log(
+            "info",
+            "app",
+            &format!("Downloading update {} ({name})", info.latest_version),
+        );
+        let out = std::process::Command::new(curl_program())
+            .args([
+                "-L",
+                "--fail",
+                "-sS",
+                "--max-time",
+                "900",
+                "--connect-timeout",
+                "20",
+                "-o",
+            ])
+            .arg(&path)
+            .arg(url)
+            .output()
+            .map_err(|e| format!("could not run curl: {e}"))?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!(
+                "update download failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size < 1_000_000 {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!(
+                "downloaded installer is suspiciously small ({size} bytes); not running it"
+            ));
+        }
+        if let Some(expected) = info.asset_size {
+            if size != expected {
+                let _ = std::fs::remove_file(&path);
+                return Err(format!(
+                    "downloaded installer size {size} does not match the release \
+                     ({expected} bytes); not running it"
+                ));
+            }
+        }
+        // Best-effort disconnect so the installer can replace the
+        // service; a failure here is logged, the installer's own
+        // hooks are the backstop.
+        let status = current_status(&state);
+        if matches!(
+            status.state.as_str(),
+            "connected" | "connecting" | "degraded"
+        ) {
+            if let Err(e) = disconnect_tunnel_inner(&state) {
+                state.push_log(
+                    "warn",
+                    "app",
+                    &format!("Pre-update disconnect failed: {e}"),
+                );
+            }
+        }
+        std::process::Command::new(&path)
+            .spawn()
+            .map_err(|e| format!("could not launch the installer: {e}"))?;
+        state.push_log("info", "app", "Update installer launched; exiting");
+        // Give the installer a head start (UAC/welcome) so this
+        // process has exited and unlocked its exe before the
+        // installer tries to replace it; the caller exits next.
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        Ok(())
+    }
+}
+
+/// Full tray update flow (worker thread): check, confirm with the
+/// unsigned-installer caveat stated, download + install or open the
+/// release page. Every outcome is surfaced; nothing fails silently.
+fn tray_check_updates(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if state.update_check_running.swap(true, Ordering::SeqCst) {
+        notify(&app, "Update check", "An update check is already running.");
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = (|| -> Result<(), String> {
+            let info = fetch_update_info()?;
+            if !info.update_available {
+                dialog_info(
+                    &app,
+                    "Minab Fum VPN is up to date",
+                    &format!("You are on version {}.", info.current_version),
+                    MessageDialogKind::Info,
+                );
+                return Ok(());
+            }
+            if info.asset_url.is_some() {
+                let install = dialog_ask(
+                    &app,
+                    "Update available",
+                    &format!(
+                        "Minab Fum VPN {} has been released. You are on {}.\n\n\
+                         Download and install it now? The installer is not \
+                         code-signed yet, so Windows SmartScreen may warn; \
+                         the download size is checked against the release.",
+                        info.latest_version, info.current_version
+                    ),
+                    "Download and install",
+                    "Later",
+                );
+                if install {
+                    download_and_launch_installer(&app, &info)?;
+                    app.exit(0);
+                }
+            } else {
+                let open = dialog_ask(
+                    &app,
+                    "Update available",
+                    &format!(
+                        "Minab Fum VPN {} has been released. You are on {}.\n\n\
+                         This release has no Windows installer asset; open \
+                         the release page instead?",
+                        info.latest_version, info.current_version
+                    ),
+                    "Open release page",
+                    "Later",
+                );
+                if open {
+                    open_url(&info.release_url)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let state = app.state::<AppState>();
+            state.push_log("error", "app", &format!("Update check failed: {e}"));
+            dialog_info(&app, "Update check failed", &e, MessageDialogKind::Error);
+        }
+        app.state::<AppState>()
+            .update_check_running
+            .store(false, Ordering::SeqCst);
+    });
+}
+
+/// Latest-release info for the settings screen (replaces the
+/// webview fetch; the frontend still needs wiring to this command).
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(fetch_update_info)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Download + launch the latest installer, then exit so it can
+/// replace the running exe. Takes no URL: it re-fetches the latest
+/// release itself, so the webview cannot point it elsewhere.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let info = fetch_update_info()?;
+        if !info.update_available {
+            return Err(format!(
+                "already up to date (version {})",
+                info.current_version
+            ));
+        }
+        if info.asset_url.is_none() {
+            return Err(format!(
+                "the latest release has no Windows installer; see {}",
+                info.release_url
+            ));
+        }
+        download_and_launch_installer(&app2, &info)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    app.exit(0);
+    Ok(())
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn version_comparison() {
+        assert!(is_newer_version("v0.2.0", "0.1.0"));
+        assert!(is_newer_version("0.1.1", "0.1.0"));
+        assert!(!is_newer_version("0.1.0", "0.1.0"));
+        assert!(!is_newer_version("0.0.9", "0.1.0"));
+        assert!(is_newer_version("1.0", "0.9.9"));
+        assert!(!is_newer_version("0.1.0-beta", "0.1.0"));
+    }
+
+    #[test]
+    fn asset_pick_prefers_setup_exe_and_rejects_foreign_urls() {
+        let release = json!({"assets": [
+            {"name": "x.msi", "browser_download_url": "https://github.com/meiyou313/Minab-Fum-VPN/releases/download/v1/x.msi", "size": 3},
+            {"name": "evil-setup.exe", "browser_download_url": "https://example.com/evil-setup.exe", "size": 3},
+            {"name": "Minab-setup.exe", "browser_download_url": "https://github.com/meiyou313/Minab-Fum-VPN/releases/download/v1/Minab-setup.exe", "size": 42}
+        ]});
+        let (name, _, size) = pick_installer_asset(&release).unwrap();
+        assert_eq!(name, "Minab-setup.exe");
+        assert_eq!(size, Some(42));
+    }
+
+    #[test]
+    fn asset_name_sanitized() {
+        assert_eq!(sanitize_asset_name("../../evil.exe"), "evil.exe");
+        assert_eq!(sanitize_asset_name("a b.exe"), "a_b.exe");
+        assert_eq!(sanitize_asset_name(".."), "update.exe");
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
+        // Single-instance first (plugin order matters): a second
+        // launch focuses the running window instead of opening a
+        // second tray icon / racing the settings file. An
+        // `--autostart` second launch stays hidden, as intended.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|a| a.as_str() == AUTOSTART_ARG || a.as_str() == "--minimized") {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.push_log(
+                        "info",
+                        "app",
+                        "Second (autostart) launch ignored; already running",
+                    );
+                }
+            } else {
+                show_main_window(app);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             tunnel_status,
@@ -1401,8 +2303,45 @@ pub fn run() {
             dns_probe,
             list_installed_apps,
             foxy_sign_in,
-            foxy_sign_out
+            foxy_sign_out,
+            autostart_registered,
+            set_autostart,
+            check_for_updates,
+            install_update
         ])
+        .on_window_event(|window, event| {
+            // Close hides to the tray (background running); tray Quit
+            // is the real exit and disconnects. Only when the tray
+            // actually built and the setting allows it — otherwise
+            // the close proceeds and the app exits normally.
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let Some(state) = app.try_state::<AppState>() else {
+                    return;
+                };
+                if state.tray_ready.load(Ordering::SeqCst) && close_to_tray_desired(&state) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    state.push_log(
+                        "info",
+                        "app",
+                        "Window closed to tray (tunnel keeps running; \
+                         tray Quit disconnects and exits)",
+                    );
+                    if !state.close_notice_shown.swap(true, Ordering::SeqCst) {
+                        notify(
+                            app,
+                            "Minab Fum VPN is still running",
+                            "It stays in the system tray. Use tray Quit to \
+                             disconnect and exit.",
+                        );
+                    }
+                }
+            }
+        })
         .setup(|app| {
             // Settings store: <app config dir>/settings.json.
             let state = app.state::<AppState>();
@@ -1436,41 +2375,109 @@ pub fn run() {
                 }
             }
 
+            // Self-heal the Run key (exe moved by an update, backup
+            // restored by hand, entry deleted in Task Manager...).
+            reconcile_autostart(&state);
+
             // System tray: the Windows equivalent of the Android Quick
-            // Settings tile. Stub (Open / Quit); connect and disconnect
-            // actions land with the tunnel service.
+            // Settings tile. Live status line, state-aware
+            // Connect/Disconnect, autostart check, update check, and
+            // Quit (which disconnects). Left-click toggles the
+            // window; right-click opens the menu.
+            let status_item =
+                MenuItem::with_id(app, "status", "Not connected", false, None::<&str>)?;
             let open = MenuItem::with_id(app, "open", "Open Minab Fum VPN", true, None::<&str>)?;
-            let connect = MenuItem::with_id(app, "connect", "Connect", true, None::<&str>)?;
+            let connect = MenuItem::with_id(app, "connect", "Connect", false, None::<&str>)?;
             let disconnect =
-                MenuItem::with_id(app, "disconnect", "Disconnect", true, None::<&str>)?;
+                MenuItem::with_id(app, "disconnect", "Disconnect", false, None::<&str>)?;
+            let autostart_item = CheckMenuItemBuilder::with_id(
+                "autostart",
+                "Start with Windows",
+            )
+            .checked(autostart_desired(&state))
+            .build(app)?;
+            let updates =
+                MenuItem::with_id(app, "updates", "Check for updates…", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &connect, &disconnect, &quit])?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &status_item,
+                    &sep1,
+                    &open,
+                    &connect,
+                    &disconnect,
+                    &sep2,
+                    &autostart_item,
+                    &updates,
+                    &quit,
+                ],
+            )?;
 
             let mut tray = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
+                .show_menu_on_left_click(false)
                 .tooltip("Minab Fum VPN — Not connected")
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                    }
-                    "connect" => {
-                        let state = app.state::<AppState>();
-                        let _ = connect_from_settings(&state);
-                    }
-                    "disconnect" => {
-                        let state = app.state::<AppState>();
-                        let _ = disconnect_tunnel_inner(&state);
-                    }
-                    "quit" => app.exit(0),
+                    "open" => show_main_window(app),
+                    "connect" => tray_connect(app.clone()),
+                    "disconnect" => tray_disconnect(app.clone()),
+                    "autostart" => tray_toggle_autostart(app.clone()),
+                    "updates" => tray_check_updates(app.clone()),
+                    "quit" => tray_quit(app.clone()),
                     _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_main_window(tray.app_handle());
+                    }
                 });
             if let Some(icon) = app.default_window_icon().cloned() {
                 tray = tray.icon(icon);
             }
-            tray.build(app)?;
+            match tray.build(app) {
+                Ok(tray_icon) => {
+                    if let Ok(mut slot) = state.tray.lock() {
+                        *slot = Some(TrayHandles {
+                            tray: tray_icon,
+                            status: status_item,
+                            connect,
+                            disconnect,
+                            autostart: autostart_item,
+                        });
+                    }
+                    state.tray_ready.store(true, Ordering::SeqCst);
+                    spawn_status_watcher(app.handle().clone());
+                }
+                Err(e) => {
+                    // No tray: close-to-tray stays disabled (see
+                    // on_window_event) so the app remains reachable
+                    // and closable; the failure is on the record.
+                    state.push_log("error", "app", &format!("Tray icon failed: {e}"));
+                }
+            }
+
+            // The window starts hidden (tauri.conf `visible: false`)
+            // so a sign-in launch never flashes it; a normal launch
+            // shows it now.
+            let hidden_launch = std::env::args()
+                .any(|a| a == AUTOSTART_ARG || a == "--minimized");
+            if hidden_launch {
+                state.push_log(
+                    "info",
+                    "app",
+                    "Started hidden in the tray (autostart launch)",
+                );
+            } else {
+                show_main_window(app.handle());
+            }
             Ok(())
         })
         .run(tauri::generate_context!())

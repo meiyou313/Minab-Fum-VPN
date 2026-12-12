@@ -21,7 +21,8 @@ pub mod client;
 
 use std::io::{self, BufRead};
 
-pub use minab_fum_core::{config_from_settings, mtu_scan, CoreConfig};
+pub use minab_fum_core::traffic::TrafficSample;
+pub use minab_fum_core::{config_from_settings, mtu_scan, scanner, CoreConfig};
 pub use minab_fum_core::identity::{IdentityMethod, IdentityStrategy};
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +70,17 @@ pub struct TunnelStatus {
     pub up_bps: u64,
     pub session_down_bytes: u64,
     pub session_up_bytes: u64,
+    /// This-calendar-month total (UTC bucket, service-accumulated
+    /// across sessions; 0 until traffic is observed).
+    pub traffic_month_bytes: u64,
+    /// `YYYY-MM` bucket `traffic_month_bytes` belongs to.
+    pub traffic_month_key: String,
+    /// Peak rates this session (Traffic monitor).
+    pub peak_down_bps: u64,
+    pub peak_up_bps: u64,
+    /// Cumulative bytes since the service started, all sessions.
+    pub total_down_bytes: u64,
+    pub total_up_bytes: u64,
     /// Kill switch the user asked for.
     pub kill_switch_desired: bool,
     /// Kill switch actually enforced by WFP right now. Kept separate
@@ -92,6 +104,12 @@ impl Default for TunnelStatus {
             up_bps: 0,
             session_down_bytes: 0,
             session_up_bytes: 0,
+            traffic_month_bytes: 0,
+            traffic_month_key: String::new(),
+            peak_down_bps: 0,
+            peak_up_bps: 0,
+            total_down_bytes: 0,
+            total_up_bytes: 0,
             kill_switch_desired: false,
             kill_switch_enforced: false,
             message: None,
@@ -106,9 +124,18 @@ pub struct LogEntry {
     pub seq: u64,
     /// Milliseconds since the Unix epoch (service clock).
     pub unix_ms: u64,
-    /// `"info"`, `"warn"`, `"error"`, ... (free-form, lowercase).
+    /// `"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"`.
     pub level: String,
+    /// `"app"`, `"core"` (engine/transport) or `"service"`
+    /// (orchestration) — the Logs screen tab split. Defaults to
+    /// `"core"` for frames from older services.
+    #[serde(default = "default_log_source")]
+    pub source: String,
     pub message: String,
+}
+
+fn default_log_source() -> String {
+    "core".to_string()
 }
 
 /// Identity Vault operations. One `Request::Identity` variant wraps
@@ -195,6 +222,40 @@ pub enum Request {
     Disconnect,
     /// Log entries with `seq > since` (0 = everything retained).
     GetLogs { since: u64 },
+    /// Filtered log query (Logs screen tabs / verbosity / search).
+    /// `limit` keeps the newest matches; 0/absent = all retained.
+    GetLogsFiltered {
+        #[serde(default)]
+        since: u64,
+        #[serde(default)]
+        min_level: Option<String>,
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Clear the service log ring (sequence numbers keep rising).
+    ClearLogs,
+    /// Redacted plain-text log export for copy/save.
+    ExportLogs {
+        #[serde(default)]
+        min_level: Option<String>,
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+    },
+    /// Traffic-monitor history samples (newest `limit`, 0 = all).
+    GetTrafficHistory {
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Delete saved gateway-cache files beside the identity so the
+    /// next connect scans fresh. Refused while connected (the
+    /// engine owns the file mid-session).
+    ClearGatewayCache,
     SetKillSwitch { enabled: bool },
     Identity { action: IdentityAction },
     /// Store Foxy OAuth tokens from the app's FxA sign-in window.
@@ -229,7 +290,41 @@ pub enum ErrorCode {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
     Status { status: TunnelStatus },
-    Logs { entries: Vec<LogEntry>, next_seq: u64 },
+    Logs {
+        entries: Vec<LogEntry>,
+        next_seq: u64,
+        /// Lines evicted from the ring before this query; with
+        /// `oldest_seq` a client can tell its cursor missed lines.
+        #[serde(default)]
+        dropped: u64,
+        #[serde(default)]
+        oldest_seq: u64,
+    },
+    /// Answer to `ExportLogs`: redacted text ready to copy/save.
+    LogExport {
+        text: String,
+        entries: u64,
+        #[serde(default)]
+        dropped: u64,
+    },
+    /// Answer to `GetTrafficHistory`.
+    TrafficHistory {
+        samples: Vec<TrafficSample>,
+        #[serde(default)]
+        peak_down_bps: u64,
+        #[serde(default)]
+        peak_up_bps: u64,
+        #[serde(default)]
+        average_down_bps: u64,
+        #[serde(default)]
+        average_up_bps: u64,
+        #[serde(default)]
+        traffic_month_bytes: u64,
+        #[serde(default)]
+        traffic_month_key: String,
+    },
+    /// Answer to `ClearGatewayCache`: files actually removed.
+    GatewayCacheCleared { removed: u32 },
     Pong { protocol_version: u32, service_version: String },
     /// Answer to `IdentityAction::Status/Provision/Import/Reset`.
     Identity { status: IdentityStatus },
@@ -366,6 +461,21 @@ mod tests {
             Request::GetStatus,
             Request::Disconnect,
             Request::GetLogs { since: 42 },
+            Request::GetLogsFiltered {
+                since: 1,
+                min_level: Some("warn".to_string()),
+                source: Some("core".to_string()),
+                query: Some("scan".to_string()),
+                limit: 50,
+            },
+            Request::ClearLogs,
+            Request::ExportLogs {
+                min_level: None,
+                source: None,
+                query: None,
+            },
+            Request::GetTrafficHistory { limit: 120 },
+            Request::ClearGatewayCache,
             Request::SetKillSwitch { enabled: true },
             Request::Identity {
                 action: IdentityAction::Status,
@@ -423,6 +533,31 @@ mod tests {
         let decoded = decode_response(&frame).unwrap();
         assert_eq!(decoded, envelope);
         assert!(decoded.response.is_error());
+    }
+
+    #[test]
+    fn old_frames_still_decode() {
+        // Pre-source LogEntry and pre-dropped Logs response.
+        let entry: LogEntry = serde_json::from_str(
+            r#"{"seq":3,"unix_ms":1,"level":"info","message":"hi"}"#,
+        )
+        .unwrap();
+        assert_eq!(entry.source, "core");
+        let response: Response =
+            serde_json::from_str(r#"{"type":"logs","entries":[],"next_seq":4}"#).unwrap();
+        match response {
+            Response::Logs {
+                dropped,
+                oldest_seq,
+                ..
+            } => assert_eq!((dropped, oldest_seq), (0, 0)),
+            other => panic!("expected Logs, got {other:?}"),
+        }
+        // Status without the traffic fields (older service).
+        let status: TunnelStatus =
+            serde_json::from_str(r#"{"state":"disconnected"}"#).unwrap();
+        assert_eq!(status.traffic_month_bytes, 0);
+        assert_eq!(status.peak_down_bps, 0);
     }
 
     #[test]

@@ -16,7 +16,8 @@ the service resolves its sidecars:
       tor/pluggable_transports/lyrebird.exe
       tor/geoip, tor/geoip6
       xray/xray.exe             SHARD sidecar (fetch_xray.py, pinned)
-      engines/*.exe             DNS-tunnel clients + radiance (optional)
+      engines/*.exe             DNS-tunnel clients + lanternd/lantern
+                            (Lantern, opt-in only — not in default builds)
       THIRD-PARTY-NOTICES.md    licence notices (scripts/third-party-notices.md)
       PACKAGING-MANIFEST.txt    what was staged / what is missing
 
@@ -55,7 +56,8 @@ PAYLOADS = {
     "tor": ("tor/tor.exe", False),
     "lyrebird": ("tor/pluggable_transports/lyrebird.exe", False),
     "xray": ("xray/xray.exe", False),
-    "radiance": ("engines/radiance.exe", False),
+    "lanternd": ("engines/lanternd.exe", False),
+    "lantern-cli": ("engines/lantern.exe", False),
     "lantern-headless": ("engines/lantern-headless.exe", False),
     "masterdns": ("engines/masterdns-client.exe", False),
     "stormdns": ("engines/stormdns-client.exe", False),
@@ -92,7 +94,7 @@ def main() -> int:
     parser.add_argument("--xray-dir", default="",
                         help="fetch_xray.py output dir (xray.exe + geoip/geosite/LICENSE)")
     parser.add_argument("--engines-dir", default="",
-                        help="dir with engines/*.exe sidecars (DNS clients, radiance)")
+                        help="dir with engines/*.exe sidecars (DNS clients, lanternd/lantern)")
     parser.add_argument(
         "--require",
         default="",
@@ -176,7 +178,10 @@ def main() -> int:
                 manifest.append(f"PRESENT xray/{extra}")
     # Engine licence texts beside engines/*.exe.
     if args.engines_dir:
-        for licence in sorted(pathlib.Path(args.engines_dir).glob("*licence*")):
+        for licence in sorted(
+            list(pathlib.Path(args.engines_dir).glob("*licence*"))
+            + list(pathlib.Path(args.engines_dir).glob("*-SOURCE.txt"))
+        ):
             if licence.is_file():
                 stage_file(licence, staging / "engines" / licence.name)
                 manifest.append(f"PRESENT engines/{licence.name} (licence)")

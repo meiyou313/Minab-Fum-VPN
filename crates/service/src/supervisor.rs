@@ -26,14 +26,19 @@
 //! - Crash restart: bounded restarts with backoff while the session is
 //!   desired; exhausting the budget reports `Failed` honestly.
 //!
-//! Not yet done (honest gaps): Windows job object (kill-on-close) so an
-//! orphaned sidecar cannot outlive a crashed service, graceful-stop
-//! signalling (the engine has no documented stop signal on Windows;
-//! `stop()` terminates the child), and byte counters (the engine logs
-//! `[=] up … down …` once a minute; parsing that is display-grade and
-//! is left for the stats phase — counters stay 0 rather than guessed).
-//! Nothing here has been run on Windows yet; CI compilation is the
-//! first gate, runtime verification needs a real machine.
+//! Byte counters come from the engine's `[=] up … down … uptime …`
+//! stats line (requested every 5 s via `AETHER_STATS_SECS`, parsed
+//! by `minab_fum_core::traffic`, kept out of the log ring so it
+//! cannot evict real events). The engine formats counters with one
+//! decimal, so SOCKS-mode totals are approximate above 1 KiB; VPN
+//! mode reports exact TUN-bridge counters instead.
+//!
+//! Not yet done (honest gaps): Windows job object (kill-on-close) so
+//! an orphaned sidecar cannot outlive a crashed service, and
+//! graceful-stop signalling (the engine has no documented stop
+//! signal on Windows; `stop()` terminates the child). Nothing here
+//! has been run on Windows yet; CI compilation is the first gate,
+//! runtime verification needs a real machine.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -150,13 +155,16 @@ pub fn build_child_env(
             env.push((key.to_string(), value.to_string()));
         }
     };
-    // Never prompt for quick-reconnect; gateway cache use is a settings
-    // decision, and an unanswered prompt must not stall a service.
-    // (Android's gateway-cache toggle maps here in the settings phase.)
-    set("AETHER_QUICK_RECONNECT", "0");
+    // AETHER_QUICK_RECONNECT comes from the config projection
+    // (endpoint_discovery: cache=1 / fresh=0) and is always set, so
+    // the engine never prompts and the gateway-cache setting is
+    // honoured. Do not override it here.
     // Stats counters are unconditional upstream since 2.3.15, but set
-    // the key explicitly so older/future engines behave the same.
+    // the key explicitly so older/future engines behave the same,
+    // and ask for a 5 s cadence (default 60 s is too slow for the
+    // Traffic monitor; the lines are parsed, not logged).
     set("AETHER_STATS", "1");
+    set("AETHER_STATS_SECS", "5");
     // The TUN bridge dials UDP ASSOCIATE from a separate loopback
     // socket (same accommodation Android enables for Hev/Zeptun).
     set("AETHER_LOCAL_UDP_ASSOCIATE", "1");
@@ -358,6 +366,12 @@ pub struct SidecarTransport {
     restart_at: Option<Instant>,
     logs: LogQueue,
     events: Vec<StatusEvent>,
+    /// Latest engine stats counters (session totals, approximate).
+    stats_up_bytes: u64,
+    stats_down_bytes: u64,
+    stats_down_bps: u64,
+    stats_up_bps: u64,
+    last_stats_at: Option<Instant>,
 }
 
 impl SidecarTransport {
@@ -383,6 +397,11 @@ impl SidecarTransport {
             restart_at: None,
             logs: Arc::new(Mutex::new(VecDeque::new())),
             events: Vec::new(),
+            stats_up_bytes: 0,
+            stats_down_bytes: 0,
+            stats_down_bps: 0,
+            stats_up_bps: 0,
+            last_stats_at: None,
         }
     }
 
@@ -390,6 +409,28 @@ impl SidecarTransport {
     pub fn with_socks_port(mut self, port: u16) -> SidecarTransport {
         self.socks_override = Some(port);
         self
+    }
+
+    /// Fold one engine stats sample into counters + rates. A
+    /// counter going backwards (engine restart) resets the rate
+    /// baseline instead of reporting a negative/huge rate.
+    fn record_stats(&mut self, up_bytes: u64, down_bytes: u64) {
+        let now = Instant::now();
+        if let Some(previous) = self.last_stats_at {
+            let secs = now.duration_since(previous).as_secs_f64();
+            if secs > 0.0 {
+                let delta = |current: u64, last: u64| {
+                    current.saturating_sub(last)
+                };
+                self.stats_down_bps =
+                    (delta(down_bytes, self.stats_down_bytes) as f64 * 8.0 / secs) as u64;
+                self.stats_up_bps =
+                    (delta(up_bytes, self.stats_up_bytes) as f64 * 8.0 / secs) as u64;
+            }
+        }
+        self.stats_up_bytes = up_bytes;
+        self.stats_down_bytes = down_bytes;
+        self.last_stats_at = Some(now);
     }
 
     fn socks_addr(&self) -> Option<SocketAddr> {
@@ -444,6 +485,12 @@ impl SidecarTransport {
             spawn_log_reader(stderr, Arc::clone(&self.logs), "stderr");
         }
         self.child = Some(child);
+        // New engine process = new counter baseline.
+        self.stats_up_bytes = 0;
+        self.stats_down_bytes = 0;
+        self.stats_down_bps = 0;
+        self.stats_up_bps = 0;
+        self.last_stats_at = None;
         self.started_at = Some(Instant::now());
         self.last_probe = None;
         Ok(())
@@ -659,12 +706,10 @@ impl Transport for SidecarTransport {
                 .connected_at
                 .map(|at| at.elapsed().as_secs())
                 .unwrap_or(0),
-            // Byte counters stay 0 until the stats channel lands;
-            // guessed numbers would be fake traffic data.
-            down_bps: 0,
-            up_bps: 0,
-            session_down_bytes: 0,
-            session_up_bytes: 0,
+            down_bps: self.stats_down_bps,
+            up_bps: self.stats_up_bps,
+            session_down_bytes: self.stats_down_bytes,
+            session_up_bytes: self.stats_up_bytes,
             message: self.message.clone(),
             endpoint_ip: self.endpoint_ip.clone(),
         }
@@ -672,13 +717,23 @@ impl Transport for SidecarTransport {
 
     fn drain_events(&mut self) -> Vec<StatusEvent> {
         let mut events = std::mem::take(&mut self.events);
-        if let Ok(mut guard) = self.logs.lock() {
-            for (level, message) in guard.drain(..) {
-                if let Some(ip) = parse_engine_endpoint(&message) {
-                    self.endpoint_ip = Some(ip);
-                }
-                events.push(StatusEvent::Log { level, message });
+        let lines: Vec<(String, String)> = match self.logs.lock() {
+            Ok(mut guard) => guard.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for (level, message) in lines {
+            // Stats lines feed counters only; at a 5 s cadence they
+            // would evict real events from the log ring.
+            if let Some(stats) =
+                minab_fum_core::traffic::parse_engine_stats_line(&message)
+            {
+                self.record_stats(stats.up_bytes, stats.down_bytes);
+                continue;
             }
+            if let Some(ip) = parse_engine_endpoint(&message) {
+                self.endpoint_ip = Some(ip);
+            }
+            events.push(StatusEvent::Log { level, message });
         }
         events
     }
@@ -690,6 +745,28 @@ impl Drop for SidecarTransport {
     }
 }
 
+
+/// Delete saved gateway-cache files (`*-lastconn.toml`) from the
+/// identity directory. Returns files removed. Only cache files are
+/// touched — identity files never match the suffix.
+pub fn clear_gateway_cache_in(dir: &Path) -> Result<u32, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // No identity dir yet = no saved gateways, honestly zero.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),
+    };
+    let mut removed = 0u32;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if minab_fum_core::scanner::is_gateway_cache_file(&name) {
+            std::fs::remove_file(entry.path())
+                .map_err(|e| format!("cannot remove {name}: {e}"))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
 
 /// Extract the engine endpoint IP from aether log lines such as
 /// `[+] using cloudflare edge 162.159.192.1:2408`,
@@ -750,7 +827,11 @@ mod tests {
         assert_eq!(get("AETHER_PROTOCOL"), Some("wireguard"));
         assert_eq!(get("AETHER_SCAN"), Some("balanced"));
         assert_eq!(get("AETHER_IP"), Some("both"));
-        assert_eq!(get("AETHER_QUICK_RECONNECT"), Some("0"));
+        // Default endpoint_discovery=cache honours saved gateways;
+        // fresh scan flips it. Stats cadence is requested.
+        assert_eq!(get("AETHER_QUICK_RECONNECT"), Some("1"));
+        assert_eq!(get("AETHER_PTECH_SCAN"), Some("1"));
+        assert_eq!(get("AETHER_STATS_SECS"), Some("5"));
         assert_eq!(get("AETHER_SOCKS"), Some("127.0.0.1:1819"));
         assert!(get("AETHER_CONFIG").is_some());
         // No duplicate keys.
@@ -758,6 +839,53 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), env.len());
+    }
+
+    #[test]
+    fn stats_lines_feed_counters_not_logs() {
+        let paths = SidecarPaths {
+            exe: PathBuf::from("aether.exe"),
+            data_dir: PathBuf::from("unused"),
+        };
+        let mut transport = SidecarTransport::new(Protocol::WireGuard, paths);
+        {
+            let mut guard = transport.logs.lock().unwrap();
+            guard.push_back((
+                "info".to_string(),
+                "[core:stdout] [=] up 1.0 KiB down 2.0 KiB uptime 00:00:05".to_string(),
+            ));
+            guard.push_back(("info".to_string(), "[+] ready".to_string()));
+        }
+        let events = transport.drain_events();
+        assert_eq!(events.len(), 1);
+        let status = transport.poll_status();
+        assert_eq!(status.session_up_bytes, 1024);
+        assert_eq!(status.session_down_bytes, 2048);
+    }
+
+    #[test]
+    fn gateway_cache_clear_removes_only_cache_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "minab-fum-gwcache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "aether.toml",
+            "aether-lastconn.toml",
+            "aether-masque-lastconn.toml",
+        ] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        assert_eq!(clear_gateway_cache_in(&dir).unwrap(), 2);
+        assert!(dir.join("aether.toml").is_file());
+        assert_eq!(clear_gateway_cache_in(&dir).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            clear_gateway_cache_in(Path::new("definitely-not-a-dir-xyz")).unwrap(),
+            0
+        );
     }
 
     #[test]

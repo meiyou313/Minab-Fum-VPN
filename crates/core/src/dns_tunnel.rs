@@ -380,6 +380,54 @@ impl DnsTunnelSettings {
         argv.push(format!("127.0.0.1:{listen_port}"));
         argv
     }
+
+    /// Soar wrapper argv (`third_party/soar-client`, built by
+    /// `scripts/build_soar.py`): plain Soar exposes loopback
+    /// SOCKS5 on `listen_port`; Soar + SSH instead TCP-forwards
+    /// `listen_port` through the tunnel to the SSH endpoint, so
+    /// the service's `ssh -D ... -p <listen_port> user@127.0.0.1`
+    /// leg works unchanged. Empty resolver list = wrapper seeds
+    /// public resolvers + discovery. Caller must refuse
+    /// DoH/DoT resolver transport first: the soar library has no
+    /// DoH/DoT resolver ingress, only UDP/TCP paths.
+    pub fn soar_argv(&self, listen_port: u16) -> Vec<String> {
+        let mut argv = vec![
+            "-domain".to_string(),
+            self.domain.trim().to_string(),
+            "-pubkey".to_string(),
+            self.key.trim().to_string(),
+        ];
+        let resolvers: Vec<String> = self
+            .resolvers
+            .iter()
+            .filter_map(|r| parse_resolver(r))
+            .collect();
+        if !resolvers.is_empty() {
+            argv.push("-resolvers".to_string());
+            argv.push(resolvers.join(","));
+        }
+        argv.push("-tcp".to_string());
+        argv.push(
+            match self.resolver_transport {
+                ResolverTransport::Tcp => "only",
+                // UDP preference still keeps upstream's TCP/53
+                // fallback for resolvers that never answer UDP.
+                _ => "auto",
+            }
+            .to_string(),
+        );
+        if self.method.uses_ssh() {
+            let ssh_port = if self.ssh.port == 0 { 22 } else { self.ssh.port };
+            argv.push("-forward".to_string());
+            argv.push(format!("127.0.0.1:{listen_port}"));
+            argv.push("-forward-target".to_string());
+            argv.push(format!("{}:{ssh_port}", self.ssh.host.trim()));
+        } else {
+            argv.push("-socks".to_string());
+            argv.push(format!("127.0.0.1:{listen_port}"));
+        }
+        argv
+    }
 }
 
 #[cfg(test)]
@@ -440,6 +488,42 @@ mod tests {
         assert_eq!(argv[0], "-udp");
         assert_eq!(argv[1], "8.8.8.8:53");
         assert_eq!(argv.last().unwrap(), "127.0.0.1:1824");
+    }
+
+    #[test]
+    fn soar_argv_shapes() {
+        let mut s = DnsTunnelSettings {
+            method: DnsTunnelMethod::Soar,
+            domain: "t.example.com".into(),
+            key: "cHVia2V5".into(),
+            resolvers: vec!["8.8.8.8".into(), "1.1.1.1:5353".into()],
+            ..Default::default()
+        };
+        let argv = s.soar_argv(DNS_TUNNEL_SOCKS_PORT);
+        assert_eq!(
+            argv,
+            vec![
+                "-domain", "t.example.com", "-pubkey", "cHVia2V5",
+                "-resolvers", "8.8.8.8,1.1.1.1:5353",
+                "-tcp", "auto", "-socks", "127.0.0.1:1824",
+            ]
+        );
+        // No resolvers: wrapper seeds + discovery, no flag.
+        s.resolvers.clear();
+        s.resolver_transport = ResolverTransport::Tcp;
+        let argv = s.soar_argv(DNS_TUNNEL_SOCKS_PORT);
+        assert!(!argv.iter().any(|a| a == "-resolvers"));
+        assert!(argv.windows(2).any(|w| w == ["-tcp", "only"]));
+        // Soar + SSH forwards to the SSH endpoint instead of SOCKS.
+        s.method = DnsTunnelMethod::SoarSsh;
+        s.ssh.host = "203.0.113.10".into();
+        s.ssh.port = 2222;
+        let argv = s.soar_argv(DNS_TUNNEL_SOCKS_PORT);
+        assert!(argv.windows(2).any(|w| w == ["-forward", "127.0.0.1:1824"]));
+        assert!(argv
+            .windows(2)
+            .any(|w| w == ["-forward-target", "203.0.113.10:2222"]));
+        assert!(!argv.iter().any(|a| a == "-socks"));
     }
 
     #[test]
