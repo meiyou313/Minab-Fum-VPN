@@ -93,7 +93,9 @@ pub type TransportResult<T> = Result<T, TransportError>;
 /// Implementations must be usable from a single service thread;
 /// internal concurrency (tokio runtime, sidecar process, packet
 /// pumps) is the implementation's business.
-pub trait Transport {
+// Send: the service state (holding Box<dyn Transport>) is shared
+// across named-pipe worker threads behind Arc<Mutex<..>>.
+pub trait Transport: Send {
     fn protocol(&self) -> Protocol;
 
     /// Begin connecting with `config`. Returning `Ok` means the

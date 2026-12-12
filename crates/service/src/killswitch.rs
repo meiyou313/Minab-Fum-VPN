@@ -319,7 +319,8 @@ mod win {
     use std::ffi::c_void;
     use std::net::IpAddr;
 
-    use windows_sys::Win32::Foundation::{GUID, HANDLE};
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
         FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFreeMemory0,
         FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmSubLayerAdd0,
@@ -378,16 +379,16 @@ mod win {
     pub fn install(filters: &[FilterSpec]) -> Result<KillSwitchSession, String> {
         let session_name = wide("Minab Fum VPN kill switch");
         let mut session: FWPM_SESSION0 = unsafe { std::mem::zeroed() };
-        session.displayData.name = windows_sys::core::PWSTR(session_name.as_ptr() as *mut u16);
+        session.displayData.name = (session_name.as_ptr() as *mut u16);
         session.flags = FWPM_SESSION_FLAG_DYNAMIC;
 
         let mut engine: HANDLE = std::ptr::null_mut();
         let status = unsafe {
             FwpmEngineOpen0(
-                windows_sys::core::PCWSTR(std::ptr::null()),
+                (std::ptr::null()),
                 RPC_C_AUTHN_WINNT,
-                None,
-                Some(&session),
+                std::ptr::null_mut(),
+                &session,
                 &mut engine,
             )
         };
@@ -441,8 +442,8 @@ mod win {
         let provider_name = wide("Minab Fum VPN");
         let mut provider: FWPM_PROVIDER0 = unsafe { std::mem::zeroed() };
         provider.providerKey = provider_guid();
-        provider.displayData.name = windows_sys::core::PWSTR(provider_name.as_ptr() as *mut u16);
-        let status = unsafe { FwpmProviderAdd0(engine, &provider, None) };
+        provider.displayData.name = (provider_name.as_ptr() as *mut u16);
+        let status = unsafe { FwpmProviderAdd0(engine, &provider, std::ptr::null_mut()) };
         if status != 0 && status != FWP_E_ALREADY_EXISTS {
             return Err(format!("FwpmProviderAdd0 failed: status {status:#x}"));
         }
@@ -451,10 +452,10 @@ mod win {
         let mut provider_key = provider_guid();
         let mut sublayer: FWPM_SUBLAYER0 = unsafe { std::mem::zeroed() };
         sublayer.subLayerKey = sublayer_guid();
-        sublayer.displayData.name = windows_sys::core::PWSTR(sublayer_name.as_ptr() as *mut u16);
+        sublayer.displayData.name = (sublayer_name.as_ptr() as *mut u16);
         sublayer.providerKey = &mut provider_key;
         sublayer.weight = 0x8000;
-        let status = unsafe { FwpmSubLayerAdd0(engine, &sublayer, None) };
+        let status = unsafe { FwpmSubLayerAdd0(engine, &sublayer, std::ptr::null_mut()) };
         if status != 0 && status != FWP_E_ALREADY_EXISTS {
             return Err(format!("FwpmSubLayerAdd0 failed: status {status:#x}"));
         }
@@ -510,7 +511,7 @@ mod win {
                 let path_wide = wide(path);
                 let mut blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
                 let status = unsafe {
-                    FwpmGetAppIdFromFileName0(windows_sys::core::PCWSTR(path_wide.as_ptr()), &mut blob)
+                    FwpmGetAppIdFromFileName0((path_wide.as_ptr()), &mut blob)
                 };
                 if status != 0 || blob.is_null() {
                     return Err(format!(
@@ -519,13 +520,13 @@ mod win {
                 }
                 storage.app_blob = Some(blob);
                 condition.fieldKey = FWPM_CONDITION_ALE_APP_ID;
-                condition.conditionValue._type = FWP_BYTE_BLOB_TYPE;
+                condition.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
                 condition.conditionValue.Anonymous.byteBlob = blob;
             }
             FilterCondition::InterfaceLuid(luid) => {
                 let boxed = Box::new(*luid);
                 condition.fieldKey = FWPM_CONDITION_IP_LOCAL_INTERFACE;
-                condition.conditionValue._type = FWP_UINT64;
+                condition.conditionValue.r#type = FWP_UINT64;
                 condition.conditionValue.Anonymous.uint64 = &*boxed as *const u64 as *mut u64;
                 storage.luid = Some(boxed);
             }
@@ -536,7 +537,7 @@ mod win {
                         addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
                         prefixLength: 128,
                     });
-                    condition.conditionValue._type = FWP_V6_ADDR_MASK;
+                    condition.conditionValue.r#type = FWP_V6_ADDR_MASK;
                     condition.conditionValue.Anonymous.v6AddrMask =
                         &*boxed as *const _ as *mut _;
                     storage.v6_mask = Some(boxed);
@@ -546,7 +547,7 @@ mod win {
                         addr: 0x7F00_0000,
                         mask: 0xFF00_0000,
                     });
-                    condition.conditionValue._type = FWP_V4_ADDR_MASK;
+                    condition.conditionValue.r#type = FWP_V4_ADDR_MASK;
                     condition.conditionValue.Anonymous.v4AddrMask =
                         &*boxed as *const _ as *mut _;
                     storage.v4_mask = Some(boxed);
@@ -560,7 +561,7 @@ mod win {
                             addr: u32::from_be_bytes(v4.octets()),
                             mask: v4_mask(*prefix),
                         });
-                        condition.conditionValue._type = FWP_V4_ADDR_MASK;
+                        condition.conditionValue.r#type = FWP_V4_ADDR_MASK;
                         condition.conditionValue.Anonymous.v4AddrMask =
                             &*boxed as *const _ as *mut _;
                         storage.v4_mask = Some(boxed);
@@ -570,7 +571,7 @@ mod win {
                             addr: v6.octets(),
                             prefixLength: *prefix,
                         });
-                        condition.conditionValue._type = FWP_V6_ADDR_MASK;
+                        condition.conditionValue.r#type = FWP_V6_ADDR_MASK;
                         condition.conditionValue.Anonymous.v6AddrMask =
                             &*boxed as *const _ as *mut _;
                         storage.v6_mask = Some(boxed);
@@ -596,12 +597,12 @@ mod win {
         let name = wide(&spec.name);
         let mut provider_key = provider_guid();
         let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
-        filter.displayData.name = windows_sys::core::PWSTR(name.as_ptr() as *mut u16);
+        filter.displayData.name = (name.as_ptr() as *mut u16);
         filter.providerKey = &mut provider_key;
         filter.layerKey = layer_guid(spec.layer);
         filter.subLayerKey = sublayer_guid();
         filter.weight = FWP_VALUE0 {
-            _type: FWP_UINT64,
+            r#type: FWP_UINT64,
             Anonymous: windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_VALUE0_0 {
                 uint64: &*storage.weight as *const u64 as *mut u64,
             },
@@ -612,11 +613,11 @@ mod win {
         } else {
             storage.conditions.as_mut_ptr()
         };
-        filter.action._type = match spec.action {
+        filter.action.r#type = match spec.action {
             FilterAction::Permit => FWP_ACTION_PERMIT,
             FilterAction::Block => FWP_ACTION_BLOCK,
         };
-        let status = unsafe { FwpmFilterAdd0(engine, &filter, None, None) };
+        let status = unsafe { FwpmFilterAdd0(engine, &filter, std::ptr::null_mut(), std::ptr::null_mut()) };
         if status != 0 {
             return Err(format!(
                 "FwpmFilterAdd0({}) failed: status {status:#x}",

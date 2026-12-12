@@ -374,9 +374,9 @@ mod win_elevate {
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS;
-        info.lpVerb = windows_sys::core::PCWSTR(verb.as_ptr());
-        info.lpFile = windows_sys::core::PCWSTR(file.as_ptr());
-        info.lpParameters = windows_sys::core::PCWSTR(params.as_ptr());
+        info.lpVerb = (verb.as_ptr());
+        info.lpFile = (file.as_ptr());
+        info.lpParameters = (params.as_ptr());
         info.nShow = SW_HIDE;
         let ok = unsafe { ShellExecuteExW(&mut info) };
         if ok == 0 {

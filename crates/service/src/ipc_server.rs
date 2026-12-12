@@ -132,15 +132,16 @@ mod win {
     use std::time::Duration;
 
     use minab_fum_ipc::{MAX_FRAME_BYTES, PIPE_NAME};
-    use windows_sys::core::{PCWSTR, PWSTR};
+    use windows_sys::core::PWSTR;
     use windows_sys::Win32::Foundation::{
         GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW,
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{
-        ConvertSidToStringSidW, GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR,
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR,
         SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
@@ -148,16 +149,25 @@ mod win {
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
-        GetNamedPipeClientProcessId, PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE,
+        GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows_sys::Win32::System::RemoteDesktop::{
         WTSGetActiveConsoleSessionId, WTSQueryUserToken,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, OpenProcessToken, ProcessIdToSessionId,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+
+    // Not exposed by windows-sys 0.59 under the enabled features;
+    // declared directly (kernel32, winbase.h).
+    extern "system" {
+        fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
+    }
+
+    /// PIPE_ACCESS_DUPLEX (winbase.h); not in windows-sys 0.59's
+    /// System::Pipes module.
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
 
     use super::{build_pipe_sddl, handle_frame};
     use crate::state::ServiceState;
@@ -198,10 +208,10 @@ mod win {
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                PCWSTR(sddl_wide.as_ptr()),
+                (sddl_wide.as_ptr()),
                 SDDL_REVISION_1,
                 &mut descriptor,
-                None,
+                std::ptr::null_mut(),
             )
         };
         if ok == 0 || descriptor.is_null() {
@@ -222,7 +232,7 @@ mod win {
         }
         let handle = unsafe {
             CreateNamedPipeW(
-                PCWSTR(name.as_ptr()),
+                (name.as_ptr()),
                 open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT
                     | PIPE_REJECT_REMOTE_CLIENTS,
@@ -230,7 +240,7 @@ mod win {
                 PIPE_BUFFER_BYTES,
                 PIPE_BUFFER_BYTES,
                 0,
-                Some(&attributes),
+                &attributes,
             )
         };
         unsafe {
@@ -247,7 +257,7 @@ mod win {
         expected_user_sid: Option<String>,
         state: Arc<Mutex<ServiceState>>,
     ) {
-        let connected = unsafe { ConnectNamedPipe(pipe.raw(), None) };
+        let connected = unsafe { ConnectNamedPipe(pipe.raw(), std::ptr::null_mut()) };
         if connected == 0 {
             // ERROR_PIPE_CONNECTED: client connected between create
             // and ConnectNamedPipe — that is success, not failure.
@@ -343,7 +353,7 @@ mod win {
     fn token_user_sid(token: HANDLE) -> Option<String> {
         let mut needed: u32 = 0;
         unsafe {
-            GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
         }
         if needed == 0 {
             return None;
@@ -353,7 +363,7 @@ mod win {
             GetTokenInformation(
                 token,
                 TokenUser,
-                Some(buffer.as_mut_ptr() as *mut c_void),
+                buffer.as_mut_ptr() as *mut c_void,
                 needed,
                 &mut needed,
             )
@@ -363,19 +373,19 @@ mod win {
         }
         // SAFETY: buffer holds a TOKEN_USER written by the API above.
         let token_user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
-        let mut sid_text: PWSTR = PWSTR(std::ptr::null_mut());
+        let mut sid_text: PWSTR = (std::ptr::null_mut());
         let ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_text) };
-        if ok == 0 || sid_text.0.is_null() {
+        if ok == 0 || sid_text.is_null() {
             return None;
         }
         let mut len = 0usize;
-        while unsafe { *sid_text.0.add(len) } != 0 {
+        while unsafe { *sid_text.add(len) } != 0 {
             len += 1;
         }
         let text =
-            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_text.0, len) });
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_text, len) });
         unsafe {
-            LocalFree(sid_text.0 as *mut c_void);
+            LocalFree(sid_text as *mut c_void);
         }
         Some(text)
     }
@@ -412,10 +422,10 @@ mod win {
             let ok = unsafe {
                 ReadFile(
                     pipe.raw(),
-                    Some(chunk.as_mut_ptr() as *mut c_void),
+                    chunk.as_mut_ptr(),
                     chunk.len() as u32,
-                    Some(&mut read),
-                    None,
+                    &mut read,
+                    std::ptr::null_mut(),
                 )
             };
             if ok == 0 || read == 0 {
@@ -433,10 +443,10 @@ mod win {
             let ok = unsafe {
                 WriteFile(
                     pipe.raw(),
-                    Some(bytes[written_total..].as_ptr() as *const c_void),
+                    bytes[written_total..].as_ptr(),
                     (bytes.len() - written_total) as u32,
-                    Some(&mut written),
-                    None,
+                    &mut written,
+                    std::ptr::null_mut(),
                 )
             };
             if ok == 0 || written == 0 {

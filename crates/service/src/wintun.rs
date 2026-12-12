@@ -185,15 +185,23 @@ struct WintunDll {
     send_packet: unsafe extern "system" fn(*mut c_void, *const u8),
 }
 
+/// FreeLibrary (kernel32, libloaderapi.h); windows-sys 0.59 does
+/// not expose it under System::LibraryLoader with our features.
+#[cfg(windows)]
+pub(crate) fn free_library(module: *mut std::ffi::c_void) {
+    extern "system" {
+        fn FreeLibrary(module: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        FreeLibrary(module);
+    }
+}
+
 #[cfg(windows)]
 impl Drop for WintunDll {
     fn drop(&mut self) {
         if !self.module.is_null() {
-            unsafe {
-                windows_sys::Win32::System::LibraryLoader::FreeLibrary(
-                    self.module as windows_sys::Win32::Foundation::HMODULE,
-                );
-            }
+            free_library(self.module);
         }
     }
 }
@@ -471,7 +479,7 @@ mod win {
         let path_wide = wide(&path.to_string_lossy());
         let module = unsafe {
             LoadLibraryExW(
-                windows_sys::core::PCWSTR(path_wide.as_ptr()),
+                (path_wide.as_ptr()),
                 std::ptr::null_mut(),
                 LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
@@ -485,13 +493,13 @@ mod win {
         for name in REQUIRED_EXPORTS {
             let cname = std::ffi::CString::new(name).unwrap();
             let proc = unsafe {
-                GetProcAddress(module, windows_sys::core::PCSTR(cname.as_ptr() as *const u8))
+                GetProcAddress(module, (cname.as_ptr() as *const u8))
             };
             match proc {
                 Some(f) => resolved.push(f as *const c_void),
                 None => {
                     unsafe {
-                        windows_sys::Win32::System::LibraryLoader::FreeLibrary(module);
+                        super::free_library(module);
                     }
                     return Err(WintunError::Dll(format!(
                         "wintun.dll is missing required export {name}"

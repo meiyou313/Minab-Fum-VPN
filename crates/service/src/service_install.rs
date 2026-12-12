@@ -129,7 +129,7 @@ mod win {
 
     fn open_scm() -> Result<ScHandle, String> {
         let handle = unsafe {
-            OpenSCManagerW(windows_sys::core::PCWSTR(std::ptr::null()), windows_sys::core::PCWSTR(std::ptr::null()), SC_MANAGER_ALL_ACCESS)
+            OpenSCManagerW((std::ptr::null()), (std::ptr::null()), SC_MANAGER_ALL_ACCESS)
         };
         if handle.is_null() {
             return Err(last_error(
@@ -153,18 +153,18 @@ mod win {
         let service = unsafe {
             CreateServiceW(
                 scm.0,
-                windows_sys::core::PCWSTR(name.as_ptr()),
-                windows_sys::core::PCWSTR(display.as_ptr()),
+                (name.as_ptr()),
+                (display.as_ptr()),
                 SERVICE_ALL_ACCESS,
                 SERVICE_WIN32_OWN_PROCESS,
                 SERVICE_AUTO_START,
                 SERVICE_ERROR_NORMAL,
-                windows_sys::core::PCWSTR(binary_path.as_ptr()),
-                windows_sys::core::PCWSTR(std::ptr::null()),
-                None,
-                windows_sys::core::PCWSTR(std::ptr::null()),
-                windows_sys::core::PCWSTR(account.as_ptr()),
-                windows_sys::core::PCWSTR(std::ptr::null()),
+                (binary_path.as_ptr()),
+                (std::ptr::null()),
+                std::ptr::null_mut(),
+                (std::ptr::null()),
+                (account.as_ptr()),
+                (std::ptr::null()),
             )
         };
         let service = if service.is_null() {
@@ -172,7 +172,7 @@ mod win {
             if code == windows_sys::Win32::Foundation::ERROR_SERVICE_EXISTS {
                 created = false;
                 let existing = unsafe {
-                    OpenServiceW(scm.0, windows_sys::core::PCWSTR(name.as_ptr()), SERVICE_ALL_ACCESS)
+                    OpenServiceW(scm.0, (name.as_ptr()), SERVICE_ALL_ACCESS)
                 };
                 if existing.is_null() {
                     return Err(last_error("OpenServiceW(existing)"));
@@ -191,13 +191,13 @@ mod win {
         let mut notes = Vec::new();
         let description_text = wide(SERVICE_DESCRIPTION);
         let description = SERVICE_DESCRIPTIONW {
-            lpDescription: windows_sys::core::PWSTR(description_text.as_ptr() as *mut u16),
+            lpDescription: (description_text.as_ptr() as *mut u16),
         };
         let ok = unsafe {
             ChangeServiceConfig2W(
                 service.0,
                 SERVICE_CONFIG_DESCRIPTION,
-                Some(&description as *const _ as *const c_void),
+                &description as *const _ as *const c_void,
             )
         };
         if ok == 0 {
@@ -219,8 +219,8 @@ mod win {
         ];
         let failure = SERVICE_FAILURE_ACTIONSW {
             dwResetPeriod: 86_400,
-            lpRebootMsg: windows_sys::core::PWSTR(std::ptr::null_mut()),
-            lpCommand: windows_sys::core::PWSTR(std::ptr::null_mut()),
+            lpRebootMsg: (std::ptr::null_mut()),
+            lpCommand: (std::ptr::null_mut()),
             cActions: actions.len() as u32,
             lpsaActions: actions.as_mut_ptr(),
         };
@@ -228,7 +228,7 @@ mod win {
             ChangeServiceConfig2W(
                 service.0,
                 SERVICE_CONFIG_FAILURE_ACTIONS,
-                Some(&failure as *const _ as *const c_void),
+                &failure as *const _ as *const c_void,
             )
         };
         if ok == 0 {
@@ -251,7 +251,7 @@ mod win {
     pub fn uninstall() -> Result<String, String> {
         let name = wide(SERVICE_NAME);
         let scm = open_scm()?;
-        let service = unsafe { OpenServiceW(scm.0, windows_sys::core::PCWSTR(name.as_ptr()), SERVICE_ALL_ACCESS) };
+        let service = unsafe { OpenServiceW(scm.0, (name.as_ptr()), SERVICE_ALL_ACCESS) };
         if service.is_null() {
             let code = unsafe { GetLastError() };
             if code == windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST {
@@ -348,7 +348,7 @@ mod win {
     unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core::PWSTR) {
         let name = wide(SERVICE_NAME);
         let handle = RegisterServiceCtrlHandlerExW(
-            windows_sys::core::PCWSTR(name.as_ptr()),
+            (name.as_ptr()),
             Some(control_handler),
             std::ptr::null_mut(),
         );
@@ -358,7 +358,7 @@ mod win {
         STATUS_HANDLE.store(handle as usize, Ordering::SeqCst);
         report_status(SERVICE_START_PENDING, 0);
 
-        let event = CreateEventW(None, 1, 0, windows_sys::core::PCWSTR(std::ptr::null()));
+        let event = CreateEventW(std::ptr::null(), 1, 0, (std::ptr::null()));
         if event.is_null() {
             report_status(SERVICE_STOPPED, 1);
             return;
@@ -389,11 +389,11 @@ mod win {
         let name = wide(SERVICE_NAME);
         let table = [
             SERVICE_TABLE_ENTRYW {
-                lpServiceName: windows_sys::core::PWSTR(name.as_ptr() as *mut u16),
+                lpServiceName: (name.as_ptr() as *mut u16),
                 lpServiceProc: Some(service_main),
             },
             SERVICE_TABLE_ENTRYW {
-                lpServiceName: windows_sys::core::PWSTR(std::ptr::null_mut()),
+                lpServiceName: (std::ptr::null_mut()),
                 lpServiceProc: None,
             },
         ];

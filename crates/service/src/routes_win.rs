@@ -176,7 +176,7 @@ fn _types(_: &RouteChange, _: &DnsChange, _: IpAddr) {}
 mod win {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use windows_sys::Win32::Foundation::GUID;
+    use windows_sys::core::GUID;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid,
         CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
@@ -232,7 +232,7 @@ mod win {
                 in6.sin6_port = 0;
                 in6.sin6_flowinfo = 0;
                 in6.sin6_addr.u.Byte = v6.octets();
-                in6.sin6_scope_id = 0;
+                in6.Anonymous.sin6_scope_id = 0;
             }
         }
     }
@@ -294,14 +294,14 @@ mod win {
         let settings = DNS_INTERFACE_SETTINGS {
             Version: DNS_INTERFACE_SETTINGS_VERSION1,
             Flags: flags,
-            Domain: windows_sys::core::PWSTR(std::ptr::null_mut()),
-            NameServer: windows_sys::core::PWSTR(list_wide.as_ptr() as *mut u16),
-            SearchList: windows_sys::core::PWSTR(std::ptr::null_mut()),
+            Domain: (std::ptr::null_mut()),
+            NameServer: (list_wide.as_ptr() as *mut u16),
+            SearchList: (std::ptr::null_mut()),
             RegistrationEnabled: 0,
             RegisterAdapterName: 0,
             EnableLLMNR: 0,
             QueryAdapterName: 0,
-            ProfileNameServer: windows_sys::core::PWSTR(std::ptr::null_mut()),
+            ProfileNameServer: (std::ptr::null_mut()),
         };
         let status = unsafe { SetInterfaceDnsSettings(&guid, &settings) };
         if status != ERROR_SUCCESS {
