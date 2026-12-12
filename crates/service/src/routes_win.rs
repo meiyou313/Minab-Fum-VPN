@@ -346,7 +346,7 @@ mod win {
             QueryAdapterName: 0,
             ProfileNameServer: (std::ptr::null_mut()),
         };
-        let status = unsafe { SetInterfaceDnsSettings(&guid, &settings) };
+        let status = unsafe { SetInterfaceDnsSettings(guid, &settings) };
         if status != ERROR_SUCCESS {
             return Err(os_err("SetInterfaceDnsSettings", status));
         }
