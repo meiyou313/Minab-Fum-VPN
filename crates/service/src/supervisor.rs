@@ -345,64 +345,80 @@ pub enum ProbeOutcome {
     Unreachable(String),
 }
 
-/// Probe the SOCKS5 listener and, if it answers, fetch
-/// `http://www.cloudflare.com/cdn-cgi/trace` through it. Plain HTTP on
-/// purpose: the response (`ip=`, `loc=`, `warp=`) is the evidence, and
-/// no TLS stack is needed in the service for a health check. The
-/// domain is resolved by the engine inside the tunnel (SOCKS domain
-/// address type), so a leaked local DNS answer cannot fake success.
-pub fn probe_data_plane(socks_addr: SocketAddr, timeout: Duration) -> ProbeOutcome {
+/// Health-probe targets tried in order through the tunnel SOCKS.
+/// Trace first (it also yields exit IP/country); `generate_204`
+/// endpoints are the fallback for transports/exits where
+/// cloudflare.com is blocked or challenged (Tor exits, Foxy,
+/// DNS tunnels) — a bare HTTP 204 from inside the tunnel is still
+/// real data-plane evidence, it just carries no exit info, so
+/// callers must not overwrite a known exit IP with `None`.
+/// Plain HTTP on purpose: no TLS stack is needed in the service
+/// for a health check, and the domain is resolved by the engine
+/// inside the tunnel (SOCKS domain address type), so a leaked
+/// local DNS answer cannot fake success. Every transport that
+/// proves itself through `probe_data_plane` (sidecar/WARP family,
+/// Tor, Psiphon, Foxy, DNS tunnels, Lantern) gets the same ladder.
+pub const HEALTH_PROBE_TARGETS: [(&str, &str, u16); 4] = [
+    ("www.cloudflare.com", "/cdn-cgi/trace", 200),
+    ("cp.cloudflare.com", "/generate_204", 204),
+    ("www.gstatic.com", "/generate_204", 204),
+    ("www.google.com", "/generate_204", 204),
+];
+
+/// Parse an HTTP status line; `Some(code)` only for a well-formed
+/// `HTTP/x.y NNN` first line. Pure, tested.
+pub fn parse_http_status(response: &str) -> Option<u16> {
+    let mut parts = response.lines().next()?.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
+/// One probe attempt against one target. `None` = not proven
+/// (caller may try the next target).
+fn probe_target(
+    socks_addr: SocketAddr,
+    timeout: Duration,
+    host: &str,
+    path: &str,
+    expected_status: u16,
+) -> Option<ProbeOutcome> {
     let started = Instant::now();
-    let mut stream = match TcpStream::connect_timeout(&socks_addr, timeout) {
-        Ok(stream) => stream,
-        Err(error) => return ProbeOutcome::Unreachable(format!("connect: {error}")),
-    };
+    let mut stream = TcpStream::connect_timeout(&socks_addr, timeout).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-
-    // SOCKS5 greeting: version 5, one method, no-auth.
-    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
-        return ProbeOutcome::Unreachable("greeting write failed".to_string());
-    }
+    stream.write_all(&[0x05, 0x01, 0x00]).ok()?;
     let mut greeting = [0u8; 2];
-    if stream.read_exact(&mut greeting).is_err() || greeting != [0x05, 0x00] {
-        return ProbeOutcome::Unreachable("bad SOCKS greeting reply".to_string());
+    stream.read_exact(&mut greeting).ok()?;
+    if greeting != [0x05, 0x00] {
+        return None;
     }
-
-    // CONNECT www.cloudflare.com:80 (domain address type).
-    let host = b"www.cloudflare.com";
+    // CONNECT host:80 (domain address type: resolved in-tunnel).
     let mut request = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
-    request.extend_from_slice(host);
+    request.extend_from_slice(host.as_bytes());
     request.extend_from_slice(&80u16.to_be_bytes());
-    if stream.write_all(&request).is_err() {
-        return ProbeOutcome::ListenerOnly;
-    }
+    stream.write_all(&request).ok()?;
     let mut head = [0u8; 4];
-    if stream.read_exact(&mut head).is_err() || head[0] != 0x05 || head[1] != 0x00 {
-        return ProbeOutcome::ListenerOnly;
+    stream.read_exact(&mut head).ok()?;
+    if head[0] != 0x05 || head[1] != 0x00 {
+        return None;
     }
-    // Consume the bound address per its type.
     let addr_len = match head[3] {
         0x01 => 4,
         0x04 => 16,
         0x03 => {
             let mut len = [0u8; 1];
-            if stream.read_exact(&mut len).is_err() {
-                return ProbeOutcome::ListenerOnly;
-            }
+            stream.read_exact(&mut len).ok()?;
             len[0] as usize
         }
-        _ => return ProbeOutcome::ListenerOnly,
+        _ => return None,
     };
     let mut bound = vec![0u8; addr_len + 2];
-    if stream.read_exact(&mut bound).is_err() {
-        return ProbeOutcome::ListenerOnly;
-    }
-
-    let http = b"GET /cdn-cgi/trace HTTP/1.0\r\nHost: www.cloudflare.com\r\n\r\n";
-    if stream.write_all(http).is_err() {
-        return ProbeOutcome::ListenerOnly;
-    }
+    stream.read_exact(&mut bound).ok()?;
+    let http = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n");
+    stream.write_all(http.as_bytes()).ok()?;
     let mut body = String::new();
     let mut buf = [0u8; 2048];
     loop {
@@ -417,15 +433,51 @@ pub fn probe_data_plane(socks_addr: SocketAddr, timeout: Duration) -> ProbeOutco
             Err(_) => break,
         }
     }
-    let (exit_ip, exit_country) = parse_trace(&body);
-    if exit_ip.is_none() {
-        return ProbeOutcome::ListenerOnly;
+    if parse_http_status(&body) != Some(expected_status) {
+        return None;
     }
-    ProbeOutcome::DataPlaneOk {
+    let (exit_ip, exit_country) = parse_trace(&body);
+    // The trace target must yield a real exit IP (a captive
+    // portal 200 page must not pass); generate_204 has no body
+    // by design, so its 204 status alone is the evidence.
+    if expected_status == 200 && exit_ip.is_none() {
+        return None;
+    }
+    Some(ProbeOutcome::DataPlaneOk {
         exit_ip,
         exit_country,
         latency_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+    })
+}
+
+/// Probe the SOCKS5 listener through the health-target ladder
+/// above. The total budget is split across targets so a dead
+/// first target cannot starve the generate_204 fallbacks, and a
+/// listener that answers the greeting but proves nothing still
+/// reports `ListenerOnly`, never Connected.
+pub fn probe_data_plane(socks_addr: SocketAddr, timeout: Duration) -> ProbeOutcome {
+    match TcpStream::connect_timeout(&socks_addr, timeout) {
+        Ok(mut stream) => {
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
+            if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
+                return ProbeOutcome::Unreachable("greeting write failed".to_string());
+            }
+            let mut greeting = [0u8; 2];
+            if stream.read_exact(&mut greeting).is_err() || greeting != [0x05, 0x00] {
+                return ProbeOutcome::Unreachable("bad SOCKS greeting reply".to_string());
+            }
+        }
+        Err(error) => return ProbeOutcome::Unreachable(format!("connect: {error}")),
     }
+    let per_target = (timeout / HEALTH_PROBE_TARGETS.len() as u32)
+        .max(Duration::from_millis(750));
+    for (host, path, expected) in HEALTH_PROBE_TARGETS {
+        if let Some(ok) = probe_target(socks_addr, per_target, host, path, expected) {
+            return ok;
+        }
+    }
+    ProbeOutcome::ListenerOnly
 }
 
 /// Extract `ip=` / `loc=` from a `/cdn-cgi/trace` body. Pure, tested.
@@ -767,16 +819,21 @@ impl SidecarTransport {
                 self.probe_failures = 0;
                 self.probe_successes = self.probe_successes.saturating_add(1);
                 self.latency_ms = Some(latency_ms);
-                if exit_ip != self.exit_ip || exit_country != self.exit_country {
-                    if let Some(ip) = &exit_ip {
-                        self.events.push(StatusEvent::ExitInfo {
-                            ip: ip.clone(),
-                            country: exit_country.clone(),
-                        });
+                // generate_204 success carries no exit info:
+                // keep the last trace-proven exit instead of
+                // erasing it.
+                if exit_ip.is_some() {
+                    if exit_ip != self.exit_ip || exit_country != self.exit_country {
+                        if let Some(ip) = &exit_ip {
+                            self.events.push(StatusEvent::ExitInfo {
+                                ip: ip.clone(),
+                                country: exit_country.clone(),
+                            });
+                        }
                     }
+                    self.exit_ip = exit_ip;
+                    self.exit_country = exit_country;
                 }
-                self.exit_ip = exit_ip;
-                self.exit_country = exit_country;
                 // Ironclad: a second independent fetch must also
                 // succeed before Connected is claimed. Degraded
                 // recovery needs one (it was proven before).
@@ -1011,6 +1068,18 @@ pub fn parse_engine_endpoint(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_probe_ladder_and_status_parse() {
+        assert_eq!(HEALTH_PROBE_TARGETS[0].1, "/cdn-cgi/trace");
+        assert!(HEALTH_PROBE_TARGETS[1..]
+            .iter()
+            .all(|(_, path, status)| *path == "/generate_204" && *status == 204));
+        assert_eq!(parse_http_status("HTTP/1.1 204 No Content\r\n\r\n"), Some(204));
+        assert_eq!(parse_http_status("HTTP/1.0 200 OK\n"), Some(200));
+        assert_eq!(parse_http_status("ip=1.2.3.4"), None);
+        assert_eq!(parse_http_status(""), None);
+    }
 
     #[test]
     fn engine_endpoint_parsed_from_logs() {

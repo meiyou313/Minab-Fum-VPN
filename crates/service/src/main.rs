@@ -38,6 +38,7 @@ mod supervisor;
 mod tor_transport;
 mod tun_bridge;
 mod killswitch;
+mod lan_share;
 mod routes;
 mod split_tunnel;
 mod state;

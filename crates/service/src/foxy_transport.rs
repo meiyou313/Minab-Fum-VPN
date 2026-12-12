@@ -11,16 +11,21 @@
 //! fallback, and a SOCKS front whose reply reflects the real edge
 //! CONNECT verdict. `start` never fakes a sign-in or a tunnel:
 //! Connected is reported only after a data-plane probe through the
-//! front succeeds. The Fastly bot-challenge solver is deliberately
-//! not ported (docs/foxy-shard.md).
+//! front succeeds. UDP ASSOCIATE is served for DNS only
+//! (DNS-over-TCP through the edge CONNECT); non-DNS UDP has no
+//! carrier over Guardian's TCP CONNECT and is dropped counted,
+//! never direct. A redial watchdog re-mints and reconnects a
+//! dead h2 session with bounded backoff. The Fastly
+//! bot-challenge solver is deliberately not ported
+//! (docs/foxy-shard.md).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use minab_fum_core::foxy::{
@@ -212,13 +217,135 @@ fn socks_reply(stream: &mut TcpStream, code: u8) {
     let _ = stream.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
 }
 
+/// Live h2 session, swappable by the redial watchdog without
+/// restarting the SOCKS front (the TUN bridge keeps dialling
+/// FOXY_SOCKS_PORT across a redial).
+type SessionSlot = Arc<Mutex<Arc<crate::foxy_h2::H2Session>>>;
+
+fn current_session(slot: &SessionSlot) -> Arc<crate::foxy_h2::H2Session> {
+    slot.lock()
+        .map(|guard| Arc::clone(&guard))
+        .unwrap_or_else(|poisoned| Arc::clone(&poisoned.into_inner()))
+}
+
+/// UDP ASSOCIATE counters (DNS relayed vs non-DNS dropped).
+#[derive(Debug, Default)]
+struct FoxyUdpStats {
+    dns_relayed: AtomicU64,
+    non_dns_dropped: AtomicU64,
+}
+
+/// Redial watchdog state shared with `poll_status`: a dead
+/// session being redialled is Degraded, not Failed, until the
+/// bounded attempts are exhausted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatchdogState {
+    Idle,
+    Redialing { attempt: u32 },
+    Recovered(String),
+    GaveUp(String),
+}
+
+/// Backoff before redial attempt N (1-based); 5 attempts max.
+const REDIAL_BACKOFF_SECS: [u64; 5] = [5, 15, 30, 60, 120];
+
+fn redial_backoff(attempt: u32) -> Option<Duration> {
+    REDIAL_BACKOFF_SECS
+        .get(attempt.saturating_sub(1) as usize)
+        .map(|secs| Duration::from_secs(*secs))
+}
+
+/// Parse one SOCKS5 UDP datagram. Returns (authority, host,
+/// port, payload, header_len). Fragmented datagrams refused.
+fn parse_udp_datagram(buf: &[u8]) -> Option<(String, String, u16, usize)> {
+    if buf.len() < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+        return None;
+    }
+    // Reuse the CONNECT parser by synthesising its header.
+    let mut synth = vec![5, 1, 0];
+    synth.extend_from_slice(&buf[3..]);
+    let (authority, host) = parse_socks_connect(&synth)?;
+    let port: u16 = authority.rsplit(':').next()?.parse().ok()?;
+    let addr_len = match buf[3] {
+        1 => 4,
+        4 => 16,
+        3 => 1 + *buf.get(4)? as usize,
+        _ => return None,
+    };
+    Some((authority, host, port, 3 + 1 + addr_len + 2))
+}
+
+/// UDP relay for one association: DNS (port 53) via
+/// DNS-over-TCP through the edge; everything else dropped and
+/// counted (Guardian CONNECT cannot carry UDP).
+fn run_foxy_udp_relay(
+    relay: UdpSocket,
+    runtime: tokio::runtime::Handle,
+    slot: SessionSlot,
+    stats: Arc<FoxyUdpStats>,
+    alive: Arc<AtomicBool>,
+) {
+    let _ = relay.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut buf = [0u8; 65535];
+    while alive.load(Ordering::Relaxed) {
+        let (len, peer) = match relay.recv_from(&mut buf) {
+            Ok(pair) => pair,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue
+            }
+            Err(_) => break,
+        };
+        if !peer.ip().is_loopback() {
+            continue;
+        }
+        let Some((authority, host, port, header_len)) =
+            parse_udp_datagram(&buf[..len])
+        else {
+            continue;
+        };
+        if port != 53 || header_len >= len {
+            if port != 53 {
+                stats.non_dns_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            continue;
+        }
+        if is_fake_dns_address(&host) || is_local_destination(&host) {
+            continue;
+        }
+        let query = buf[header_len..len].to_vec();
+        let header = buf[..header_len].to_vec();
+        let Ok(relay_clone) = relay.try_clone() else {
+            continue;
+        };
+        let slot2 = slot.clone();
+        let stats2 = stats.clone();
+        runtime.spawn(async move {
+            let session = current_session(&slot2);
+            let answer = match session.open_flow(&authority).await {
+                Ok(flow) => session.exchange_dns(flow, &query).await,
+                Err(e) => Err(e.message),
+            };
+            if let Ok(answer) = answer {
+                stats2.dns_relayed.fetch_add(1, Ordering::Relaxed);
+                let mut out = header;
+                out.extend_from_slice(&answer);
+                let _ = relay_clone.send_to(&out, peer);
+            }
+        });
+    }
+}
+
 /// One SOCKS client: greeting, exact-length CONNECT request,
 /// policy refusal, then open the edge flow *before* replying so
 /// the reply code is the edge's real verdict.
 fn handle_socks_client(
     mut stream: TcpStream,
     runtime: tokio::runtime::Handle,
-    session: Arc<crate::foxy_h2::H2Session>,
+    slot: SessionSlot,
+    stats: Arc<FoxyUdpStats>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let mut greeting = [0u8; 2];
@@ -241,12 +368,12 @@ fn handle_socks_client(
     if stream.read_exact(&mut head).is_err() || head[0] != 5 {
         return;
     }
-    if head[1] != 1 {
-        // Only CONNECT; UDP ASSOCIATE/BIND are not offered (the
-        // TUN bridge needs fake-IP semantics first, see docs).
+    if head[1] != 1 && head[1] != 3 {
+        // CONNECT + UDP ASSOCIATE only; BIND is not offered.
         socks_reply(&mut stream, 0x07);
         return;
     }
+    let cmd = head[1];
     let mut request = head.to_vec();
     let addr_len = match head[3] {
         1 => 4 + 2,
@@ -269,14 +396,56 @@ fn handle_socks_client(
         return;
     }
     request.extend_from_slice(&addr);
+    request[1] = 1; // parser is shared with CONNECT
     let Some((authority, host)) = parse_socks_connect(&request) else {
         socks_reply(&mut stream, 0x01);
         return;
     };
+    if cmd == 3 {
+        // UDP ASSOCIATE: DNS relayed, non-DNS dropped counted
+        // (see run_foxy_udp_relay). The association lives as
+        // long as this TCP control connection.
+        let Ok(relay) = UdpSocket::bind(("127.0.0.1", 0)) else {
+            socks_reply(&mut stream, 0x01);
+            return;
+        };
+        let Ok(bound) = relay.local_addr() else {
+            socks_reply(&mut stream, 0x01);
+            return;
+        };
+        let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1];
+        reply.extend_from_slice(&bound.port().to_be_bytes());
+        if stream.write_all(&reply).is_err() {
+            return;
+        }
+        let alive = Arc::new(AtomicBool::new(true));
+        let relay_alive = alive.clone();
+        std::thread::spawn(move || {
+            run_foxy_udp_relay(relay, runtime, slot, stats, relay_alive)
+        });
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut sink = [0u8; 64];
+        loop {
+            match stream.read(&mut sink) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue
+                }
+                Err(_) => break,
+            }
+        }
+        alive.store(false, Ordering::Relaxed);
+        return;
+    }
     if is_fake_dns_address(&host) || is_local_destination(&host) {
         socks_reply(&mut stream, 0x02);
         return;
     }
+    let session = current_session(&slot);
     // Open first, reply second: no fake SOCKS success.
     let flow = match runtime.block_on(session.open_flow(&authority)) {
         Ok(flow) => flow,
@@ -306,7 +475,8 @@ fn handle_socks_client(
 fn run_socks_front(
     stop: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
-    session: Arc<crate::foxy_h2::H2Session>,
+    slot: SessionSlot,
+    stats: Arc<FoxyUdpStats>,
     bound: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
     let listener = match TcpListener::bind(("127.0.0.1", FOXY_SOCKS_PORT)) {
@@ -326,8 +496,11 @@ fn run_socks_front(
         match listener.accept() {
             Ok((stream, _)) => {
                 let runtime = runtime.clone();
-                let session = session.clone();
-                std::thread::spawn(move || handle_socks_client(stream, runtime, session));
+                let slot = slot.clone();
+                let stats = stats.clone();
+                std::thread::spawn(move || {
+                    handle_socks_client(stream, runtime, slot, stats)
+                });
             }
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
@@ -352,6 +525,26 @@ mod transport_tests {
         assert!(parse_socks_connect(&[5, 1, 0, 3, 0, 0, 80]).is_none());
         assert!(parse_socks_connect(&[5, 1, 0, 3, 2, 0xFF, 0xFE, 0, 80]).is_none());
         assert!(parse_socks_connect(&[5, 1, 0, 3, 3, b'a', b' ', b'b', 0, 80]).is_none());
+    }
+
+    #[test]
+    fn udp_datagram_parse_and_redial_backoff() {
+        // DNS query to 8.8.8.8:53, 4-byte payload.
+        let mut dg = vec![0, 0, 0, 1, 8, 8, 8, 8, 0, 53];
+        dg.extend_from_slice(&[1, 2, 3, 4]);
+        let (authority, host, port, header) = parse_udp_datagram(&dg).unwrap();
+        assert_eq!(authority, "8.8.8.8:53");
+        assert_eq!(host, "8.8.8.8");
+        assert_eq!(port, 53);
+        assert_eq!(&dg[header..], &[1, 2, 3, 4]);
+        // Fragmented + truncated refused.
+        dg[2] = 1;
+        assert!(parse_udp_datagram(&dg).is_none());
+        assert!(parse_udp_datagram(&[0, 0, 0, 1, 8]).is_none());
+        assert_eq!(redial_backoff(1), Some(Duration::from_secs(5)));
+        assert_eq!(redial_backoff(5), Some(Duration::from_secs(120)));
+        assert_eq!(redial_backoff(6), None);
+        assert_eq!(redial_backoff(0), Some(Duration::from_secs(5)));
     }
 
     #[test]
@@ -636,13 +829,151 @@ fn measure_country_pings(countries: &[FoxyCountry]) -> HashMap<String, i64> {
     best_pings(&attempts)
 }
 
+/// Try every candidate (and its DoH addresses) until one
+/// completes TLS+h2. Shared by initial connect and redial.
+async fn establish_session(
+    paths: &FoxyPaths,
+    country: &FoxyCountry,
+    settings: &minab_fum_core::foxy::FoxySettings,
+    pass_token: String,
+) -> Result<(Arc<crate::foxy_h2::H2Session>, String), String> {
+    let mut last_err = String::new();
+    for candidate in &country.candidates {
+        let port = if candidate.port == 0 { 443 } else { candidate.port };
+        let paths2 = paths.clone();
+        let host2 = candidate.host.clone();
+        let mut addrs: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
+            paths2
+                .doh_resolve(&host2)
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        if addrs.is_empty() {
+            if let Ok(resolved) = (candidate.host.as_str(), port).to_socket_addrs() {
+                addrs = resolved.collect();
+            }
+        }
+        if addrs.is_empty() {
+            last_err = format!("could not resolve Foxy edge {}", candidate.host);
+            continue;
+        }
+        for addr in addrs.into_iter().take(4) {
+            match crate::foxy_h2::connect_session(
+                addr,
+                &candidate.host,
+                pass_token.clone(),
+                settings.tls_split_mode,
+                settings.multiplex_streams,
+            )
+            .await
+            {
+                Ok(session) => return Ok((Arc::new(session), candidate.host.clone())),
+                Err(e) => last_err = e,
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Redial watchdog: when the h2 session dies (edge GOAWAY,
+/// keepalive unanswered, health latch), re-mint a pass and
+/// reconnect to the same country with bounded backoff, swapping
+/// the session slot only after the front proves the data plane
+/// again. Exhaustion is reported, not hidden.
+#[allow(clippy::too_many_arguments)]
+async fn redial_watchdog(
+    paths: FoxyPaths,
+    slot: SessionSlot,
+    stop: Arc<AtomicBool>,
+    country: FoxyCountry,
+    settings: minab_fum_core::foxy::FoxySettings,
+    watchdog: Arc<Mutex<WatchdogState>>,
+) {
+    let set = |state: WatchdogState| {
+        if let Ok(mut guard) = watchdog.lock() {
+            *guard = state;
+        }
+    };
+    let mut attempt = 0u32;
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if current_session(&slot).is_alive() {
+            attempt = 0;
+            continue;
+        }
+        attempt += 1;
+        let Some(backoff) = redial_backoff(attempt) else {
+            set(WatchdogState::GaveUp(format!(
+                "Foxy redial gave up after {} attempts; reconnect required",
+                REDIAL_BACKOFF_SECS.len()
+            )));
+            return;
+        };
+        set(WatchdogState::Redialing { attempt });
+        let mut waited = Duration::ZERO;
+        while waited < backoff && !stop.load(Ordering::Relaxed) {
+            let chunk = (backoff - waited).min(Duration::from_secs(5));
+            tokio::time::sleep(chunk).await;
+            waited += chunk;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let paths2 = paths.clone();
+        let minted = tokio::task::spawn_blocking(move || {
+            let token = paths2.access_token()?;
+            paths2.mint_pass(&token)
+        })
+        .await;
+        let pass = match minted {
+            Ok(Ok(pass)) => pass,
+            _ => continue,
+        };
+        let Ok((session, edge_host)) =
+            establish_session(&paths, &country, &settings, pass.token).await
+        else {
+            continue;
+        };
+        // Swap, then prove through the front; a session that
+        // cannot prove itself is marked dead and retried.
+        if let Ok(mut guard) = slot.lock() {
+            *guard = session.clone();
+        }
+        let proven = tokio::task::spawn_blocking(|| {
+            matches!(
+                crate::supervisor::probe_data_plane(
+                    SocketAddr::from(([127, 0, 0, 1], FOXY_SOCKS_PORT)),
+                    Duration::from_secs(20),
+                ),
+                crate::supervisor::ProbeOutcome::DataPlaneOk { .. }
+            )
+        })
+        .await
+        .unwrap_or(false);
+        if proven {
+            set(WatchdogState::Recovered(format!(
+                "Foxy redialled via {edge_host} (attempt {attempt})"
+            )));
+            attempt = 0;
+        } else {
+            session.mark_dead();
+        }
+    }
+}
+
 /// Re-mint the Guardian pass before expiry (and immediately when
 /// the session latches 401/403/407), updating the bearer on the
 /// live session. Repeated mint failure marks the session dead so
 /// status stops claiming Connected.
 async fn pass_refresh_loop(
     paths: FoxyPaths,
-    session: Arc<crate::foxy_h2::H2Session>,
+    slot: SessionSlot,
     stop: Arc<AtomicBool>,
     mut expires_at: Option<i64>,
 ) {
@@ -651,7 +982,7 @@ async fn pass_refresh_loop(
         let delay = pass_refresh_delay_secs(expires_at, now_unix()).unwrap_or(3600);
         // Sleep in short chunks so stop/latch are noticed promptly.
         let mut waited = 0u64;
-        while waited < delay && !stop.load(Ordering::Relaxed) && !session.is_latched() {
+        while waited < delay && !stop.load(Ordering::Relaxed) && !current_session(&slot).is_latched() {
             let chunk = (delay - waited).min(30);
             tokio::time::sleep(Duration::from_secs(chunk)).await;
             waited += chunk;
@@ -669,13 +1000,15 @@ async fn pass_refresh_loop(
             Ok(Ok(pass)) => {
                 failures = 0;
                 expires_at = pass.expires_at;
+                let session = current_session(&slot);
                 session.update_bearer(pass.token);
                 session.clear_latch();
             }
             _ => {
                 failures += 1;
                 if failures >= 5 {
-                    session.mark_dead();
+                    // Dead session triggers the redial watchdog.
+                    current_session(&slot).mark_dead();
                     return;
                 }
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -701,7 +1034,10 @@ pub struct FoxyTransport {
     events: Vec<StatusEvent>,
     front_stop: Option<Arc<AtomicBool>>,
     runtime: Option<tokio::runtime::Runtime>,
-    session: Option<Arc<crate::foxy_h2::H2Session>>,
+    session: Option<SessionSlot>,
+    udp_stats: Arc<FoxyUdpStats>,
+    watchdog: Arc<Mutex<WatchdogState>>,
+    udp_drop_notified: bool,
 }
 
 impl FoxyTransport {
@@ -715,6 +1051,9 @@ impl FoxyTransport {
             front_stop: None,
             runtime: None,
             session: None,
+            udp_stats: Arc::new(FoxyUdpStats::default()),
+            watchdog: Arc::new(Mutex::new(WatchdogState::Idle)),
+            udp_drop_notified: false,
         }
     }
 
@@ -794,62 +1133,35 @@ impl Transport for FoxyTransport {
                     .build()
                     .map_err(|e| TransportError::Failed(format!("foxy runtime: {e}")))?;
                 let settings = config.foxy.normalised();
-                // Try every candidate (and its DoH addresses) until
-                // one completes TLS+h2; first candidate is not
-                // assumed healthy.
-                let mut session = None;
-                let mut edge_host = String::new();
-                let mut last_err = String::new();
-                'candidates: for candidate in &country.candidates {
-                    let port = if candidate.port == 0 { 443 } else { candidate.port };
-                    let mut addrs: Vec<SocketAddr> = self
-                        .paths
-                        .doh_resolve(&candidate.host)
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .collect();
-                    if addrs.is_empty() {
-                        if let Ok(resolved) =
-                            (candidate.host.as_str(), port).to_socket_addrs()
-                        {
-                            addrs = resolved.collect();
-                        }
+                let (session, edge_host) = match runtime.block_on(establish_session(
+                    &self.paths,
+                    &country,
+                    &settings,
+                    pass.token.clone(),
+                )) {
+                    Ok(pair) => pair,
+                    Err(last_err) => {
+                        return Err(TransportError::Failed(format!(
+                            "Foxy edge connect failed for {}: {last_err}",
+                            country.code
+                        )))
                     }
-                    if addrs.is_empty() {
-                        last_err = format!("could not resolve Foxy edge {}", candidate.host);
-                        continue;
-                    }
-                    for addr in addrs.into_iter().take(4) {
-                        match runtime.block_on(crate::foxy_h2::connect_session(
-                            addr,
-                            &candidate.host,
-                            pass.token.clone(),
-                            settings.tls_split_mode,
-                            settings.multiplex_streams,
-                        )) {
-                            Ok(established) => {
-                                edge_host = candidate.host.clone();
-                                session = Some(Arc::new(established));
-                                break 'candidates;
-                            }
-                            Err(e) => last_err = e,
-                        }
-                    }
-                }
-                let Some(session) = session else {
-                    return Err(TransportError::Failed(format!(
-                        "Foxy edge connect failed for {}: {last_err}",
-                        country.code
-                    )));
                 };
+                let slot: SessionSlot = Arc::new(Mutex::new(session));
+                self.udp_stats = Arc::new(FoxyUdpStats::default());
+                self.udp_drop_notified = false;
+                if let Ok(mut guard) = self.watchdog.lock() {
+                    *guard = WatchdogState::Idle;
+                }
                 let stop = Arc::new(AtomicBool::new(false));
                 let (bound_tx, bound_rx) = std::sync::mpsc::channel();
                 {
                     let flag = stop.clone();
                     let handle = runtime.handle().clone();
-                    let front_session = session.clone();
+                    let front_slot = slot.clone();
+                    let front_stats = self.udp_stats.clone();
                     std::thread::spawn(move || {
-                        run_socks_front(flag, handle, front_session, bound_tx)
+                        run_socks_front(flag, handle, front_slot, front_stats, bound_tx)
                     });
                 }
                 match bound_rx.recv_timeout(Duration::from_secs(5)) {
@@ -864,12 +1176,20 @@ impl Transport for FoxyTransport {
                 }
                 runtime.spawn(pass_refresh_loop(
                     self.paths.clone(),
-                    session.clone(),
+                    slot.clone(),
                     stop.clone(),
                     pass.expires_at,
                 ));
+                runtime.spawn(redial_watchdog(
+                    self.paths.clone(),
+                    slot.clone(),
+                    stop.clone(),
+                    country.clone(),
+                    settings.clone(),
+                    self.watchdog.clone(),
+                ));
                 self.front_stop = Some(stop);
-                self.session = Some(session);
+                self.session = Some(slot);
                 self.runtime = Some(runtime);
                 // Connected only after real bytes through the front.
                 match crate::supervisor::probe_data_plane(
@@ -908,8 +1228,8 @@ impl Transport for FoxyTransport {
         if let Some(stop) = self.front_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
-        if let Some(session) = self.session.take() {
-            session.mark_dead();
+        if let Some(slot) = self.session.take() {
+            current_session(&slot).mark_dead();
         }
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(Duration::from_secs(2));
@@ -920,42 +1240,91 @@ impl Transport for FoxyTransport {
     }
 
     fn poll_status(&mut self) -> TransportStatus {
-        if self.state == TransportState::Connected {
-            match &self.session {
-                Some(session) if !session.is_alive() => {
+        let watchdog = self
+            .watchdog
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(WatchdogState::Idle);
+        let session = self.session.as_ref().map(current_session);
+        match (&watchdog, &session) {
+            (WatchdogState::GaveUp(reason), _) => {
+                if self.state != TransportState::Disconnected {
                     self.state = TransportState::Failed;
+                    self.message = Some(reason.clone());
+                }
+            }
+            (WatchdogState::Redialing { attempt }, _) => {
+                if self.state == TransportState::Connected
+                    || self.state == TransportState::Degraded
+                {
+                    self.state = TransportState::Degraded;
+                    self.message = Some(format!(
+                        "Foxy h2 session died; redial watchdog attempt \
+                         {attempt}/{}",
+                        REDIAL_BACKOFF_SECS.len()
+                    ));
+                }
+            }
+            (WatchdogState::Recovered(note), Some(session)) if session.is_alive() => {
+                if self.state == TransportState::Degraded {
+                    self.state = TransportState::Connected;
+                    self.message = Some(note.clone());
+                }
+            }
+            (_, Some(session)) if !session.is_alive() => {
+                if self.state == TransportState::Connected
+                    || self.state == TransportState::Degraded
+                {
+                    // Watchdog will pick this up within seconds;
+                    // Degraded until it gives up.
+                    self.state = TransportState::Degraded;
                     self.message = Some(
-                        "Foxy h2 session died (edge closed or keepalive \
-                         unanswered); reconnect required"
+                        "Foxy h2 session died; redial watchdog starting"
                             .to_string(),
                     );
                 }
-                Some(session) if session.is_latched() => {
+            }
+            (_, Some(session)) if session.is_latched() => {
+                if self.state == TransportState::Connected {
                     self.state = TransportState::Degraded;
                     self.message = Some(
                         "Foxy pass rejected by edge; re-minting a fresh pass"
                             .to_string(),
                     );
                 }
-                _ => {}
             }
-        } else if self.state == TransportState::Degraded {
-            // Recover once the refresh loop clears the latch.
-            if let Some(session) = &self.session {
-                if !session.is_alive() {
-                    self.state = TransportState::Failed;
-                } else if !session.is_latched() {
+            (_, Some(session)) if session.is_alive() && !session.is_latched() => {
+                if self.state == TransportState::Degraded {
                     self.state = TransportState::Connected;
                 }
             }
+            _ => {}
         }
+        let dropped = self.udp_stats.non_dns_dropped.load(Ordering::Relaxed);
+        if dropped > 0 && !self.udp_drop_notified {
+            self.udp_drop_notified = true;
+            self.events.push(StatusEvent::Log {
+                level: "warn".to_string(),
+                message: format!(
+                    "Foxy: non-DNS UDP dropped ({dropped} so far, {} DNS \
+                     relayed); Guardian CONNECT is TCP-only",
+                    self.udp_stats.dns_relayed.load(Ordering::Relaxed)
+                ),
+            });
+        }
+        let message = match (&self.message, dropped) {
+            (Some(base), d) if d > 0 => {
+                Some(format!("{base}; non-DNS UDP dropped: {d}"))
+            }
+            (base, _) => base.clone(),
+        };
         TransportStatus {
             state: self.state,
             session_secs: self
                 .connected_at
                 .map(|at| at.elapsed().as_secs())
                 .unwrap_or(0),
-            message: self.message.clone(),
+            message,
             ..TransportStatus::default()
         }
     }

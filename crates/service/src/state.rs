@@ -27,6 +27,10 @@ use minab_fum_ipc::{
 use crate::chain::{ChainOuter, ChainTransport};
 use crate::dns_tunnel_transport::{DnsTunnelPaths, DnsTunnelTransport, LanternTransport};
 use crate::foxy_transport::{FoxyPaths, FoxyTransport};
+use crate::lan_share::{
+    install_firewall_rule, remove_firewall_rule, share_addresses, start_lan_share,
+    LanShareFront,
+};
 use crate::killswitch::{
     generate_wfp_filters, load_intent, save_intent, FilterSpec, KillSwitchIntent,
     KillSwitchSession, WfpPolicy,
@@ -106,6 +110,9 @@ struct ActiveSession {
     last_sample: Instant,
     started: Instant,
     watcher: Option<NetWatcher>,
+    /// Share-over-LAN front + firewall rule port, when enabled.
+    lan_share: Option<LanShareFront>,
+    lan_firewall_port: Option<u16>,
 }
 
 struct PendingRecovery {
@@ -146,6 +153,32 @@ impl Default for ServiceState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+
+/// Loopback SOCKS the LAN-share front relays to, per protocol.
+/// VPN mode: the bridge address (Tor front 1821, else internal
+/// 1819). SOCKS mode: each transport's own listener.
+fn lan_upstream_addr(config: &CoreConfig) -> std::net::SocketAddr {
+    use minab_fum_core::Protocol as P;
+    if config.tunnel_mode == TunnelMode::Vpn {
+        return bridge_socks_addr(config);
+    }
+    let port = match config.protocol {
+        P::Tor => minab_fum_core::tor::TOR_FRONT_PORT,
+        P::Foxy => minab_fum_core::foxy::FOXY_SOCKS_PORT,
+        P::Shard => minab_fum_core::shard::SHARD_SOCKS_PORT,
+        P::Lantern => minab_fum_core::lantern::LANTERN_SOCKS_PORT,
+        P::DnsTunnel => {
+            if config.dns_tunnel.method.uses_ssh() {
+                minab_fum_core::dns_tunnel::DNS_TUNNEL_SSH_SOCKS_PORT
+            } else {
+                minab_fum_core::dns_tunnel::DNS_TUNNEL_SOCKS_PORT
+            }
+        }
+        _ => config.socks_port,
+    };
+    std::net::SocketAddr::from(([127, 0, 0, 1], port))
 }
 
 impl ServiceState {
@@ -668,6 +701,10 @@ impl ServiceState {
             }
         };
 
+        let mut session = session;
+        if config.lan_sharing {
+            self.setup_lan_share(&config, &mut session, &mut notes);
+        }
         self.session = Some(session);
         self.status.state = TunnelState::Connected;
         self.status.exit_ip = proven.exit_ip;
@@ -699,6 +736,68 @@ impl ServiceState {
             ),
         );
         Ok(())
+    }
+
+    /// Share-over-LAN: front on the user SOCKS port relaying to
+    /// the transport's loopback SOCKS (loopback-only transports
+    /// and VPN mode included), Windows Firewall rule scoped to
+    /// LocalSubnet, and the concrete LAN address(es) in notes.
+    /// Failure is a loud note, never a silent no-op.
+    fn setup_lan_share(
+        &mut self,
+        config: &CoreConfig,
+        session: &mut ActiveSession,
+        notes: &mut Vec<String>,
+    ) {
+        let upstream = lan_upstream_addr(config);
+        match start_lan_share(config.socks_port, upstream) {
+            Ok(front) => {
+                self.log(
+                    "info",
+                    format!(
+                        "LAN share front listening on {} -> {upstream}",
+                        front.addr()
+                    ),
+                );
+                session.lan_share = Some(front);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                notes.push(format!(
+                    "LAN share: port {} already published by the transport",
+                    config.socks_port
+                ));
+            }
+            Err(e) => {
+                notes.push(format!(
+                    "LAN share NOT active: could not bind 0.0.0.0:{}: {e}",
+                    config.socks_port
+                ));
+                return;
+            }
+        }
+        match install_firewall_rule(config.socks_port) {
+            Ok(()) => {
+                session.lan_firewall_port = Some(config.socks_port);
+            }
+            Err(e) => notes.push(format!(
+                "LAN share firewall rule NOT installed ({e}); other \
+                 devices may be blocked by Windows Firewall"
+            )),
+        }
+        let addresses = share_addresses(&local_ipv4_addrs(), config.socks_port);
+        if addresses.is_empty() {
+            notes.push(
+                "LAN share active but no private LAN address found on \
+                 this machine; check the network connection"
+                    .to_string(),
+            );
+        } else {
+            notes.push(format!(
+                "LAN share: other devices use {} (SOCKS5, no auth, \
+                 LAN only; shared UDP not claimed)",
+                addresses.join(", ")
+            ));
+        }
     }
 
     /// SOCKS mode: no adapter/routes/bridge. WFP kill switch
@@ -743,6 +842,8 @@ impl ServiceState {
             last_sample: Instant::now(),
             started: Instant::now(),
             watcher: Some(NetWatcher::start(physical)),
+            lan_share: None,
+            lan_firewall_port: None,
         })
     }
 
@@ -926,6 +1027,8 @@ impl ServiceState {
                 last_sample: Instant::now(),
                 started: Instant::now(),
                 watcher: Some(NetWatcher::start(physical)),
+                lan_share: None,
+                lan_firewall_port: None,
             })
         })();
 
@@ -1035,6 +1138,17 @@ impl ServiceState {
             self.remove_wfp();
         }
         if let Some(mut session) = self.session.take() {
+            if let Some(mut front) = session.lan_share.take() {
+                front.stop();
+            }
+            if let Some(port) = session.lan_firewall_port.take() {
+                if let Err(e) = remove_firewall_rule(port) {
+                    self.log(
+                        "warn",
+                        format!("LAN share firewall rule removal failed: {e}"),
+                    );
+                }
+            }
             if let Some(watcher) = session.watcher.take() {
                 watcher.stop();
             }

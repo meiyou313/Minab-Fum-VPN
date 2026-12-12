@@ -6,8 +6,12 @@
 //! Soar client), wait for its loopback SOCKS, and report Connected
 //! only after the shared data-plane probe returns real bytes.
 //! +SSH variants layer Windows OpenSSH dynamic forwarding over the
-//! tunnel's TCP forward. Missing material/engine
-//! stays honest NotImplemented. See docs/dns-tunnels.md.
+//! tunnel's TCP forward. The service provisions its own ed25519
+//! client keypair on first +SSH use (ssh-keygen) and surfaces the
+//! public key + fingerprint for the server's authorized_keys;
+//! the host key is pinned/verified by fingerprint through the
+//! tunnel. Missing material/engine stays honest
+//! NotImplemented. See docs/dns-tunnels.md.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -211,6 +215,110 @@ pub(crate) fn data_base() -> PathBuf {
         })
 }
 
+/// Provisioned SSH client key material for +SSH variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshKeyProvision {
+    pub private_key: PathBuf,
+    pub public_key: String,
+    /// `SHA256:...` fingerprint of the public key.
+    pub fingerprint: String,
+    /// True when this call generated the keypair: the server
+    /// cannot accept it yet, so the caller must surface the
+    /// public key instead of attempting a doomed login.
+    pub newly_generated: bool,
+}
+
+fn ssh_keygen() -> &'static str {
+    if cfg!(windows) {
+        "ssh-keygen.exe"
+    } else {
+        "ssh-keygen"
+    }
+}
+
+/// Fingerprint a public-key line (`ssh-ed25519 AAAA... comment`)
+/// with the same SHA256 scheme as host keys. Pure, tested.
+pub fn public_key_fingerprint(public_key: &str) -> Option<String> {
+    let blob = public_key.split_whitespace().nth(1)?;
+    ssh_host_key_fingerprint(blob)
+}
+
+/// Ensure the service-owned SSH client keypair exists in
+/// `data_dir` (`ssh_key` / `ssh_key.pub`), generating an
+/// ed25519 pair with ssh-keygen when absent. An existing
+/// private key is never overwritten; a missing `.pub` is
+/// re-derived (`ssh-keygen -y`). A corrupt/unreadable existing
+/// key is an honest error naming the file.
+pub fn provision_ssh_key(data_dir: &PathBuf) -> Result<SshKeyProvision, String> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("create dns-tunnel data dir: {e}"))?;
+    let private_key = data_dir.join("ssh_key");
+    let public_path = data_dir.join("ssh_key.pub");
+    let mut newly_generated = false;
+    if !private_key.is_file() {
+        // A stray .pub without its private half cannot log in;
+        // remove it so ssh-keygen does not prompt/refuse.
+        let _ = std::fs::remove_file(&public_path);
+        let out = Command::new(ssh_keygen())
+            .args([
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "minab-fum-dns-tunnel",
+                "-f",
+            ])
+            .arg(&private_key)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("spawn {}: {e}", ssh_keygen()))?;
+        if !out.status.success() || !private_key.is_file() {
+            return Err(format!(
+                "ssh-keygen failed to provision {}: {}",
+                private_key.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        newly_generated = true;
+    }
+    if !public_path.is_file() {
+        let out = Command::new(ssh_keygen())
+            .arg("-y")
+            .arg("-f")
+            .arg(&private_key)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("spawn {}: {e}", ssh_keygen()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "existing SSH private key {} is unreadable/corrupt \
+                 (ssh-keygen -y failed); replace or remove it",
+                private_key.display()
+            ));
+        }
+        let derived = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        std::fs::write(&public_path, format!("{derived} minab-fum-dns-tunnel\n"))
+            .map_err(|e| format!("write ssh_key.pub: {e}"))?;
+    }
+    let public_key = std::fs::read_to_string(&public_path)
+        .map_err(|e| format!("read ssh_key.pub: {e}"))?
+        .trim()
+        .to_string();
+    let fingerprint = public_key_fingerprint(&public_key).ok_or_else(|| {
+        format!(
+            "ssh_key.pub in {} is not a valid OpenSSH public key",
+            data_dir.display()
+        )
+    })?;
+    Ok(SshKeyProvision {
+        private_key,
+        public_key,
+        fingerprint,
+        newly_generated,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct DnsTunnelPaths {
     pub data_dir: PathBuf,
@@ -245,6 +353,8 @@ pub struct DnsTunnelTransport {
     exit_ip: Option<String>,
     exit_country: Option<String>,
     latency_ms: Option<u32>,
+    ssh_client_fingerprint: Option<String>,
+    ssh_host_fingerprint: Option<String>,
 }
 
 impl DnsTunnelTransport {
@@ -260,6 +370,8 @@ impl DnsTunnelTransport {
             exit_ip: None,
             exit_country: None,
             latency_ms: None,
+            ssh_client_fingerprint: None,
+            ssh_host_fingerprint: None,
         }
     }
 
@@ -274,7 +386,7 @@ impl DnsTunnelTransport {
         engine: &mut Child,
         config: &CoreConfig,
         ssh_key: &PathBuf,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let settings = &config.dns_tunnel;
         let ssh = &settings.ssh;
         wait_for_listen(engine, DNS_TUNNEL_SOCKS_PORT, Duration::from_secs(60))?;
@@ -382,7 +494,9 @@ impl DnsTunnelTransport {
             cmd.spawn()
                 .map_err(|e| format!("spawn ssh.exe: {e}"))?,
         );
-        Ok(())
+        // The verified host-key fingerprint, for status/logs.
+        Ok(ssh_host_key_fingerprint(&blob)
+            .unwrap_or_else(|| "SHA256:unknown".to_string()))
     }
 
     /// Write generated client config for Master-lineage engines.
@@ -447,16 +561,26 @@ impl Transport for DnsTunnelTransport {
                 binary.display()
             )));
         }
-        // +SSH needs the service-owned private key up front;
-        // BatchMode ssh with no key can only fail obscurely.
+        // +SSH: provision the service-owned client keypair.
+        // A freshly generated key cannot be authorised on the
+        // server yet, so surface the public key + fingerprint
+        // and stop honestly instead of a doomed BatchMode login.
         let ssh_key = self.paths.data_dir.join("ssh_key");
-        if settings.method.uses_ssh() && !ssh_key.is_file() {
-            return Err(TransportError::NotImplemented(format!(
-                "{} + SSH needs a private key at {} (put the matching \
-                 public key in the SSH server's authorized_keys)",
-                settings.method.display_name(),
-                ssh_key.display()
-            )));
+        if settings.method.uses_ssh() {
+            let provision = provision_ssh_key(&self.paths.data_dir)
+                .map_err(TransportError::Failed)?;
+            self.ssh_client_fingerprint = Some(provision.fingerprint.clone());
+            if provision.newly_generated {
+                self.state = TransportState::Disconnected;
+                self.message = Some(format!(
+                    "SSH client key provisioned ({}); add this public key \
+                     to the SSH server's authorized_keys, then reconnect: {}",
+                    provision.fingerprint, provision.public_key
+                ));
+                return Err(TransportError::NotImplemented(
+                    self.message.clone().unwrap_or_default(),
+                ));
+            }
         }
         ensure_port_free(DNS_TUNNEL_SOCKS_PORT).map_err(TransportError::Failed)?;
         if settings.method.uses_ssh() {
@@ -498,7 +622,10 @@ impl Transport for DnsTunnelTransport {
         // +SSH: OpenSSH dynamic forward over the tunnel TCP forward.
         let probe_port = if settings.method.uses_ssh() {
             match self.start_ssh_leg(&mut child, config, &ssh_key) {
-                Ok(()) => DNS_TUNNEL_SSH_SOCKS_PORT,
+                Ok(host_fp) => {
+                    self.ssh_host_fingerprint = Some(host_fp);
+                    DNS_TUNNEL_SSH_SOCKS_PORT
+                }
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -530,6 +657,14 @@ impl Transport for DnsTunnelTransport {
                 self.latency_ms = Some(latency);
                 self.state = TransportState::Connected;
                 self.connected_at = Some(Instant::now());
+                if let (Some(client), Some(host)) = (
+                    &self.ssh_client_fingerprint,
+                    &self.ssh_host_fingerprint,
+                ) {
+                    self.message = Some(format!(
+                        "SSH client key {client}; verified host key {host}"
+                    ));
+                }
                 Ok(())
             }
             Err(e) => {
@@ -644,6 +779,17 @@ mod tests {
     }
 
     #[test]
+    fn public_key_fingerprint_matches_host_scheme() {
+        let blob = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let line = format!("ssh-ed25519 {blob} minab-fum-dns-tunnel");
+        assert_eq!(
+            public_key_fingerprint(&line),
+            ssh_host_key_fingerprint(blob)
+        );
+        assert!(public_key_fingerprint("nonsense").is_none());
+    }
+
+    #[test]
     fn host_key_selection_tofu_pin_and_mismatch() {
         let blob = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         let scan = format!("# comment\n[127.0.0.1]:1824 ssh-ed25519 {blob}\n");
@@ -662,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn ssh_variant_without_key_file_is_honest() {
+    fn ssh_variant_provisions_key_and_surfaces_public_key() {
         let base = std::env::temp_dir().join(format!(
             "minab-fum-dns-test-{}",
             std::process::id()
@@ -687,12 +833,17 @@ mod tests {
         config.dns_tunnel.ssh.host = "203.0.113.10".into();
         config.dns_tunnel.ssh.user = "tunnel".into();
         let result = t.start(&config);
+        // Keypair was provisioned on disk before the honest stop.
+        assert!(data.join("ssh_key").is_file());
+        assert!(data.join("ssh_key.pub").is_file());
         let _ = std::fs::remove_dir_all(&base);
         match result {
             Err(TransportError::NotImplemented(msg)) => {
-                assert!(msg.contains("ssh_key"), "{msg}");
+                assert!(msg.contains("authorized_keys"), "{msg}");
+                assert!(msg.contains("SHA256:"), "{msg}");
+                assert!(msg.contains("ssh-ed25519"), "{msg}");
             }
-            other => panic!("expected ssh_key gate, got {other:?}"),
+            other => panic!("expected provisioning gate, got {other:?}"),
         }
     }
 }

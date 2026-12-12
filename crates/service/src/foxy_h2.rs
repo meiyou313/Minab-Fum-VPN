@@ -289,7 +289,7 @@ impl H2Session {
             HealthVerdict::SessionUnhealthy => {
                 // 10 distinct silent targets: session is dead in
                 // practice. Stop claiming Connected; the user (or
-                // a future redial watchdog) reconnects.
+                // the redial watchdog) reconnects.
                 self.alive.store(false, Ordering::Relaxed);
             }
             _ => {}
@@ -495,6 +495,70 @@ impl H2Session {
                 }
             }
         }
+    }
+}
+
+
+impl H2Session {
+    /// One DNS-over-TCP exchange on an opened CONNECT flow to a
+    /// resolver :53 (length-prefixed query/answer). Used by the
+    /// SOCKS front's UDP ASSOCIATE: Guardian CONNECT is TCP-only,
+    /// so DNS UDP is carried this way and non-DNS UDP is dropped
+    /// counted, never sent direct.
+    pub async fn exchange_dns(
+        &self,
+        flow: OpenFlow,
+        query: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if query.is_empty() || query.len() > u16::MAX as usize {
+            return Err("bad DNS query length".to_string());
+        }
+        let OpenFlow {
+            mut send_stream,
+            mut recv_stream,
+            _permit,
+        } = flow;
+        let mut framed = Vec::with_capacity(query.len() + 2);
+        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        framed.extend_from_slice(query);
+        send_stream.reserve_capacity(framed.len());
+        let cap = match std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await {
+            Some(Ok(cap)) => cap,
+            _ => return Err("h2 stream closed for DNS query".to_string()),
+        };
+        if cap < framed.len() {
+            return Err("h2 flow-control window too small for DNS query".to_string());
+        }
+        send_stream
+            .send_data(Bytes::from(framed), true)
+            .map_err(|e| format!("h2 DNS send: {e}"))?;
+        let read = async {
+            let mut buf: Vec<u8> = Vec::new();
+            while buf.len() < 2
+                || buf.len() < 2 + u16::from_be_bytes([buf[0], buf[1]]) as usize
+            {
+                match recv_stream.data().await {
+                    Some(Ok(chunk)) => {
+                        let len = chunk.len();
+                        buf.extend_from_slice(&chunk);
+                        let _ = recv_stream.flow_control().release_capacity(len);
+                        if buf.len() > 65537 {
+                            return Err("DNS answer too large".to_string());
+                        }
+                    }
+                    Some(Err(e)) => return Err(format!("h2 DNS recv: {e}")),
+                    None => return Err("h2 DNS stream ended early".to_string()),
+                }
+            }
+            let answer_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+            if answer_len == 0 {
+                return Err("empty DNS answer".to_string());
+            }
+            Ok(buf[2..2 + answer_len].to_vec())
+        };
+        tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .map_err(|_| "DNS-over-TCP answer timeout".to_string())?
     }
 }
 

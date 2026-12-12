@@ -31,7 +31,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -188,17 +188,56 @@ fn encode_udp_datagram(addr: &FrontAddr, port: u16, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What the front does with one UDP datagram. Tor carries TCP
+/// streams only: there is no UDP carrier (no udpgw endpoint is
+/// bundled or configured), so non-DNS UDP is dropped — counted
+/// and surfaced in status/logs, never silently and never direct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpDisposition {
+    /// Port 53: answered via tor DNSPort (TCP retry on truncation).
+    DnsRelay,
+    /// Non-DNS UDP (QUIC, games, VoIP...): dropped, app must
+    /// fall back to TCP. Counted for honest status reporting.
+    DropNonDns,
+    DropEmpty,
+}
+
+fn udp_disposition(port: u16, payload_len: usize) -> UdpDisposition {
+    if payload_len == 0 {
+        UdpDisposition::DropEmpty
+    } else if port == 53 {
+        UdpDisposition::DnsRelay
+    } else {
+        UdpDisposition::DropNonDns
+    }
+}
+
+/// Front UDP counters, shared with relay threads.
+#[derive(Debug, Default)]
+pub struct TorUdpStats {
+    pub dns_relayed: AtomicU64,
+    pub non_dns_dropped: AtomicU64,
+}
+
 /// The running front. Dropping (or `stop`) ends the accept loop;
 /// per-connection threads are detached and bounded by socket
 /// timeouts, and they only ever talk to loopback tor ports.
 pub struct TorFront {
     stop: Arc<AtomicBool>,
     addr: SocketAddr,
+    stats: Arc<TorUdpStats>,
 }
 
 impl TorFront {
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub fn udp_stats(&self) -> (u64, u64) {
+        (
+            self.stats.dns_relayed.load(Ordering::Relaxed),
+            self.stats.non_dns_dropped.load(Ordering::Relaxed),
+        )
     }
 
     pub fn stop(&mut self) {
@@ -229,6 +268,8 @@ fn start_tor_front(
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
+    let stats = Arc::new(TorUdpStats::default());
+    let accept_stats = Arc::clone(&stats);
     let accept_stop = Arc::clone(&stop);
     std::thread::spawn(move || {
         while !accept_stop.load(Ordering::SeqCst) {
@@ -238,8 +279,11 @@ fn start_tor_front(
                         continue;
                     }
                     let conn_stop = Arc::clone(&accept_stop);
+                    let conn_stats = Arc::clone(&accept_stats);
                     std::thread::spawn(move || {
-                        let _ = handle_front_conn(stream, tor_socks, tor_dns, &conn_stop);
+                        let _ = handle_front_conn(
+                            stream, tor_socks, tor_dns, &conn_stop, &conn_stats,
+                        );
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -249,7 +293,7 @@ fn start_tor_front(
             }
         }
     });
-    Ok(TorFront { stop, addr })
+    Ok(TorFront { stop, addr, stats })
 }
 
 fn read_exact_vec(stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<()> {
@@ -348,6 +392,7 @@ fn handle_front_conn(
     tor_socks: SocketAddr,
     tor_dns: SocketAddr,
     stop: &AtomicBool,
+    stats: &Arc<TorUdpStats>,
 ) -> io::Result<()> {
     // Accepted sockets can inherit the listener's nonblocking flag
     // on Windows; this handler is written for blocking I/O.
@@ -411,9 +456,12 @@ fn handle_front_conn(
             socks_reply(&mut client, 0x00, bound)?;
             let alive = Arc::new(AtomicBool::new(true));
             let relay_alive = Arc::clone(&alive);
+            let relay_stats = Arc::clone(stats);
             let client_ip = client.peer_addr().map(|a| a.ip()).ok();
             std::thread::spawn(move || {
-                run_udp_relay(relay, tor_dns, client_ip, &relay_alive);
+                run_udp_relay(
+                    relay, tor_socks, tor_dns, client_ip, &relay_alive, &relay_stats,
+                );
             });
             // Hold the association open until the client goes away.
             let _ = client.set_read_timeout(Some(Duration::from_millis(500)));
@@ -438,15 +486,45 @@ fn handle_front_conn(
     }
 }
 
+/// DNS-over-TCP through tor's SOCKS to `addr:port`
+/// (length-prefixed, RFC 1035 §4.2.2). `None` on any failure.
+fn dns_over_tcp_via_tor(
+    tor_socks: SocketAddr,
+    addr: &FrontAddr,
+    port: u16,
+    query: &[u8],
+) -> Option<Vec<u8>> {
+    if query.len() > u16::MAX as usize {
+        return None;
+    }
+    let mut stream = dial_via_tor(tor_socks, addr, port).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    stream
+        .write_all(&(query.len() as u16).to_be_bytes())
+        .ok()?;
+    stream.write_all(query).ok()?;
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len).ok()?;
+    let mut answer = vec![0u8; u16::from_be_bytes(len) as usize];
+    if answer.is_empty() {
+        return None;
+    }
+    stream.read_exact(&mut answer).ok()?;
+    Some(answer)
+}
+
 /// UDP relay for one association. Only DNS (destination port 53) is
 /// carried, via tor's DNSPort; everything else is dropped so it can
 /// never leave outside Tor. Replies are wrapped with the original
 /// destination as source, as SOCKS5 UDP requires.
 fn run_udp_relay(
     relay: UdpSocket,
+    tor_socks: SocketAddr,
     tor_dns: SocketAddr,
     client_ip: Option<IpAddr>,
     alive: &AtomicBool,
+    stats: &Arc<TorUdpStats>,
 ) {
     let _ = relay.set_read_timeout(Some(Duration::from_millis(500)));
     let mut buf = [0u8; 65535];
@@ -472,10 +550,15 @@ fn run_udp_relay(
         let Some((addr, port, payload)) = parse_udp_datagram(&buf[..len]) else {
             continue;
         };
-        if port != 53 || payload.is_empty() {
-            // Non-DNS UDP has no carrier through Tor here. Drop it:
-            // apps fall back to TCP; nothing leaks direct.
-            continue;
+        match udp_disposition(port, payload.len()) {
+            UdpDisposition::DnsRelay => {}
+            UdpDisposition::DropNonDns => {
+                // No UDP carrier through Tor: drop (never direct),
+                // count it so status/logs say so honestly.
+                stats.non_dns_dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            UdpDisposition::DropEmpty => continue,
         }
         // One thread per query: a slow DNSPort answer must not stall
         // other datagrams on the same association.
@@ -483,6 +566,7 @@ fn run_udp_relay(
         let Ok(relay_clone) = relay.try_clone() else {
             continue;
         };
+        let thread_stats = Arc::clone(stats);
         std::thread::spawn(move || {
             let Ok(dns_socket) = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             else {
@@ -494,7 +578,24 @@ fn run_udp_relay(
             }
             let mut answer = [0u8; 65535];
             if let Ok((answer_len, _)) = dns_socket.recv_from(&mut answer) {
-                let wrapped = encode_udp_datagram(&addr, port, &answer[..answer_len]);
+                // TC bit set: the UDP answer is truncated. Retry
+                // the same query as DNS-over-TCP through tor to
+                // the resolver the client asked for; on any
+                // failure return the truncated answer unchanged
+                // (the client's own TCP retry then goes through
+                // the CONNECT relay, still inside Tor).
+                let truncated = answer_len >= 3 && answer[2] & 0x02 != 0;
+                let tcp_answer = if truncated {
+                    dns_over_tcp_via_tor(tor_socks, &addr, port, &query)
+                } else {
+                    None
+                };
+                let final_answer: &[u8] = match &tcp_answer {
+                    Some(full) => full,
+                    None => &answer[..answer_len],
+                };
+                thread_stats.dns_relayed.fetch_add(1, Ordering::Relaxed);
+                let wrapped = encode_udp_datagram(&addr, port, final_answer);
                 let _ = relay_clone.send_to(&wrapped, peer);
             }
         });
@@ -526,6 +627,7 @@ pub struct TorTransport {
     last_probe: Option<Instant>,
     logs: LogQueue,
     events: Vec<StatusEvent>,
+    udp_drop_notified: bool,
 }
 
 impl TorTransport {
@@ -552,6 +654,7 @@ impl TorTransport {
             last_probe: None,
             logs: Arc::new(Mutex::new(VecDeque::new())),
             events: Vec::new(),
+            udp_drop_notified: false,
         }
     }
 
@@ -1022,6 +1125,12 @@ impl Transport for TorTransport {
                 format!("tor SOCKS front listening on {}", front.addr()),
             );
         }
+        self.udp_drop_notified = false;
+        self.log(
+            "warn",
+            "Tor carries TCP only: DNS UDP is relayed via tor,              non-DNS UDP (QUIC etc.) is dropped, never sent direct"
+                .to_string(),
+        );
         self.config = Some(config.clone());
         self.exit_ip = None;
         self.exit_country = None;
@@ -1067,6 +1176,31 @@ impl Transport for TorTransport {
 
     fn poll_status(&mut self) -> TransportStatus {
         self.supervise();
+        let (dns_relayed, udp_dropped) = self
+            .front
+            .as_ref()
+            .map(|f| f.udp_stats())
+            .unwrap_or((0, 0));
+        if udp_dropped > 0 && !self.udp_drop_notified {
+            self.udp_drop_notified = true;
+            self.events.push(StatusEvent::Log {
+                level: "warn".to_string(),
+                message: format!(
+                    "Tor: non-DNS UDP is being dropped ({udp_dropped} so far,                      {dns_relayed} DNS relayed); Tor has no UDP carrier,                      affected apps must fall back to TCP"
+                ),
+            });
+        }
+        let message = match (&self.message, udp_dropped) {
+            (Some(base), dropped) if dropped > 0 => Some(format!(
+                "{base}; non-DNS UDP dropped: {dropped} (Tor is TCP-only)"
+            )),
+            (None, dropped) if dropped > 0 && self.state == TransportState::Connected => {
+                Some(format!(
+                    "Tor connected (TCP + DNS only); non-DNS UDP dropped: {dropped}"
+                ))
+            }
+            (base, _) => base.clone(),
+        };
         TransportStatus {
             state: self.state,
             exit_ip: self.exit_ip.clone(),
@@ -1080,7 +1214,7 @@ impl Transport for TorTransport {
             up_bps: 0,
             session_down_bytes: 0,
             session_up_bytes: 0,
-            message: self.message.clone(),
+            message,
             endpoint_ip: None,
         }
     }
@@ -1100,6 +1234,13 @@ impl Drop for TorTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_disposition_is_honest() {
+        assert_eq!(udp_disposition(53, 29), UdpDisposition::DnsRelay);
+        assert_eq!(udp_disposition(443, 100), UdpDisposition::DropNonDns);
+        assert_eq!(udp_disposition(53, 0), UdpDisposition::DropEmpty);
+    }
 
     #[test]
     fn cmethod_parsing() {
