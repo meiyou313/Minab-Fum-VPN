@@ -777,25 +777,25 @@ impl WarpIdentity {
     /// upstream `PersistedIdentity` serialization).
     pub fn to_aether_toml(&self) -> String {
         let mut out = String::new();
-        let mut line = |key: &str, value: &str| {
+        let line = |out: &mut String, key: &str, value: &str| {
             out.push_str(key);
             out.push_str(" = ");
             out.push_str(&Self::toml_escape(value));
             out.push('\n');
         };
-        line("device_id", &self.device_id);
-        line("access_token", &self.access_token);
-        line("cert_pem", &self.cert_pem);
-        line("key_pem", &self.key_pem);
+        line(&mut out, "device_id", &self.device_id);
+        line(&mut out, "access_token", &self.access_token);
+        line(&mut out, "cert_pem", &self.cert_pem);
+        line(&mut out, "key_pem", &self.key_pem);
         out.push_str(&format!("cert_issued_at = {}\n", self.cert_issued_at));
-        line("ipv4", &self.ipv4);
-        line("ipv6", &self.ipv6);
-        line("wg_private_key", &self.wg_private_key);
-        line("wg_peer_public_key", &self.wg_peer_public_key);
-        line("client_id", &self.client_id);
-        line("organization", &self.organization);
-        line("gateway_proxy", &self.gateway_proxy);
-        line("assigned_endpoint", &self.assigned_endpoint);
+        line(&mut out, "ipv4", &self.ipv4);
+        line(&mut out, "ipv6", &self.ipv6);
+        line(&mut out, "wg_private_key", &self.wg_private_key);
+        line(&mut out, "wg_peer_public_key", &self.wg_peer_public_key);
+        line(&mut out, "client_id", &self.client_id);
+        line(&mut out, "organization", &self.organization);
+        line(&mut out, "gateway_proxy", &self.gateway_proxy);
+        line(&mut out, "assigned_endpoint", &self.assigned_endpoint);
         out
     }
 
