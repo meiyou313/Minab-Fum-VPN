@@ -15,14 +15,14 @@ final full audit passes. CI artifacts are development builds only.
 | Area | Items | Status |
 | --- | --- | --- |
 | Home screen (Orbit dial, exit card, rail, slot card, metrics) | §1.2 | 🟡 Phase 1: static disconnected UI |
-| Launch / language picker / splash | §1.1 | ⚪ i18n skeleton only |
+| Launch / language picker / splash | §1.1 | 🟡 Phase 3a: splash overlay (Android timings) + one-time language picker sheet; logo is shield glyph until brand icon lands |
 | Connection mode, Scanner screens | §1.3–1.4 | 🟡 Phase 2: screens + persisted settings |
 | Settings (10 sections) | §1.5 | 🟡 Phase 2: all sections, persisted; sub-screens pending |
 | Tunnel controls, Logs screens | §1.6–1.7 | 🟡 Phase 2: screens + persisted settings |
-| Traffic, DNS, MTU screens | §1.8–1.10 | ⚪ not started (honest placeholder rows) |
-| Warp Setting (exit route, scanner, Identity Vault) | §1.11 | ⚪ not started |
-| Foxy account & settings | §1.12 | ⚪ not started |
-| Split tunneling, Donate | §1.13–1.14 | ⚪ not started |
+| Traffic, DNS, MTU screens | §1.8–1.10 | 🟡 Phase 3a: screens + persisted settings; DNS Test probes real resolvers (UDP/DoT/DoH in Rust), Real fetch test live; traffic counters wait for engine (honest waiting/zero) |
+| Warp Setting (exit route, scanner, Identity Vault) | §1.11 | 🟡 Phase 3a: full UI + persisted per-transport exit/scanner/strategy; provisioning engine pending (START says not-yet, no fake key) |
+| Foxy account & settings | §1.12 | 🟡 Phase 3a: account/connection/tuning UI + persisted TLS-split & multiplex; sign-in + server list pending engine (honest not-yet) |
+| Split tunneling, Donate | §1.13–1.14 | 🟡 Phase 3a: mode + app picker (Start Menu/Program Files scan, .exe browse dialog, path entry, search, persisted); Donate cards with upstream addresses — **ownership question: keep upstream author's addresses or replace with this project's own before release?** |
 | Tray / notifications / navigation | §1.15 | 🟡 tray stub (Open/Quit) |
 | WireGuard / MASQUE / WoW (Rust core) | §2.1–2.3 | 🟡 Phase 2: transport trait + config/env projection + sidecar integration plan (docs/core-integration.md); engine not yet integrated |
 | Psiphon / Tor | §2.4–2.5 | ⚪ not started |
@@ -31,8 +31,8 @@ final full audit passes. CI artifacts are development builds only.
 | DNS tunnels ×11 (README only upstream) | §3 | ⚪ engines to source/build |
 | Windows service: Wintun, routes, DNS, kill switch, split tunnel | §4 | 🟡 Phase 2: IPC protocol + service state machine + route/kill-switch/split logic & design; Windows executors not yet implemented |
 | Profiles, identity, secure storage, backup | §5 | 🟡 Phase 2: 4-profile settings store + clipboard backup/restore; identity/DPAPI pending |
-| Stats, logs, updater | §6 | 🟡 Phase 2: real app log buffer + Logs screen; stats/updater pending |
-| Appearance (Orbit dark / Porcelain light), 4 languages | §7 | 🟡 Phase 2: both palettes switchable, 238 i18n keys × 4 languages; Vazirmatn OFL-verified, font files not yet vendored (binary upload pending) |
+| Stats, logs, updater | §6 | 🟡 Phase 3a: log buffer + Logs screen + update-check UI (GitHub releases API, Later/Update dialog, browser download); live stats pending engine |
+| Appearance (Orbit dark / Porcelain light), 4 languages | §7 | 🟡 Phase 2: both palettes switchable, 343 i18n keys × 4 languages; Vazirmatn OFL-verified, font files not yet vendored (binary upload pending) |
 | Settings schema parity | §8 | 🟡 Phase 2: settings.json schema mirrors §8 keys/defaults |
 
 ## Known discrepancies in upstream (decisions recorded)
@@ -45,13 +45,15 @@ final full audit passes. CI artifacts are development builds only.
   was removed — port the code, not the docs.
 - **TUN engine picker** (BadVPN/Zeptun/Hev) has no honest 1:1 Windows
   mapping; final approach decided during the service phase.
-- Donate addresses / Telegram / source links: replace with this project's
-  own before release.
+- Donate addresses currently shown are the upstream author's
+  (MainActivity.DONATE_ADDRESSES) — **decision needed: keep or replace
+  with this project's own before release.** Telegram link still unset.
 
 ## Phases
 
 1. Scaffold + Home UI + docs + Windows CI ✅
-2. **Service/IPC/core skeleton + Mode/Scanner/Settings/Tunnel-controls/Logs screens** ← current
+2. Service/IPC/core skeleton + Mode/Scanner/Settings/Tunnel-controls/Logs screens ✅
+3a. **Remaining UI screens (Traffic/DNS/MTU/Warp/Foxy/Split/Donate, splash, language picker, update check)** ← current
 3. Aether sidecar build spike + supervision; Wintun/routes/DNS/kill-switch Windows executors; WireGuard/MASQUE/WoW live
 4. Psiphon, Tor, Foxy, SHARD; chains; scanner/MTU/identity/profiles
 5. Lantern + DNS tunnels; remaining screens; full 4-language string table

@@ -342,9 +342,206 @@ fn clear_gateway_cache(state: State<'_, AppState>) -> Result<u32, String> {
     Ok(removed)
 }
 
+
+// ---------- phase 3a: DNS probe + installed apps ----------
+
+fn dns_query_packet() -> Vec<u8> {
+    // A query for example.com, RD set (mirrors Android dnsProbeQuery).
+    let mut q = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    for label in ["example", "com"] {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    q
+}
+
+fn split_host_port(body: &str, default_port: u16) -> (String, u16) {
+    let body = body.trim().trim_end_matches('/');
+    if let Some(rest) = body.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
+            return (host.to_string(), port);
+        }
+    }
+    match body.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !host.contains(':') => {
+            (host.to_string(), port.parse().unwrap_or(default_port))
+        }
+        _ => (body.to_string(), default_port),
+    }
+}
+
+fn probe_udp(entry: &str) -> bool {
+    use std::net::UdpSocket;
+    use std::time::Duration;
+    let (host, port) = split_host_port(entry, 53);
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return false };
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(4)));
+    if sock.connect((host.as_str(), port)).is_err() { return false; }
+    if sock.send(&dns_query_packet()).is_err() { return false; }
+    let mut buf = [0u8; 512];
+    matches!(sock.recv(&mut buf), Ok(n) if n >= 12)
+}
+
+fn probe_dot(entry: &str) -> bool {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let body = entry.trim()
+        .trim_start_matches("tls://").trim_start_matches("dot://")
+        .trim_start_matches("TLS://").trim_start_matches("DOT://");
+    let (host, port) = split_host_port(body, 853);
+    let Ok(addr) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
+        .ok().and_then(|mut i| i.next()).ok_or(()) else { return false };
+    let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else { return false };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let Ok(connector) = native_tls::TlsConnector::new() else { return false };
+    let Ok(mut tls) = connector.connect(&host, stream) else { return false };
+    let query = dns_query_packet();
+    let mut framed = vec![(query.len() >> 8) as u8, query.len() as u8];
+    framed.extend_from_slice(&query);
+    if tls.write_all(&framed).is_err() { return false; }
+    let mut buf = [0u8; 512];
+    matches!(tls.read(&mut buf), Ok(n) if n >= 2)
+}
+
+fn probe_doh(entry: &str) -> bool {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let raw = entry.trim();
+    let url = if raw.to_lowercase().starts_with("doh:") { raw[4..].trim() } else { raw };
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, "/dns-query".to_string()),
+    };
+    let (host, port) = split_host_port(authority, 443);
+    // base64url of the query, no padding (RFC 8484 GET form).
+    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let q = dns_query_packet();
+    let mut b64 = String::new();
+    for chunk in q.chunks(3) {
+        let n = chunk.len();
+        let v = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        b64.push(B64[(v >> 18) as usize & 63] as char);
+        b64.push(B64[(v >> 12) as usize & 63] as char);
+        if n > 1 { b64.push(B64[(v >> 6) as usize & 63] as char); }
+        if n > 2 { b64.push(B64[v as usize & 63] as char); }
+    }
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let Ok(addr) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
+        .ok().and_then(|mut i| i.next()).ok_or(()) else { return false };
+    let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else { return false };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let Ok(connector) = native_tls::TlsConnector::new() else { return false };
+    let Ok(mut tls) = connector.connect(&host, stream) else { return false };
+    let req = format!(
+        "GET {path}{sep}dns={b64} HTTP/1.1\r\nHost: {host}\r\nAccept: application/dns-message\r\nConnection: close\r\n\r\n"
+    );
+    if tls.write_all(req.as_bytes()).is_err() { return false; }
+    let mut buf = [0u8; 256];
+    match tls.read(&mut buf) {
+        Ok(n) if n > 12 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.starts_with("HTTP/1.1 2") || head.starts_with("HTTP/1.0 2")
+        }
+        _ => false,
+    }
+}
+
+/// Probe each resolver entry the way Android testDnsServers does:
+/// plain = UDP/53, tls:// = DoT/853, https://|doh: = DoH GET.
+#[tauri::command]
+async fn dns_probe(entries: Vec<String>) -> Vec<bool> {
+    tauri::async_runtime::spawn_blocking(move || {
+        entries
+            .iter()
+            .map(|entry| {
+                let low = entry.to_lowercase();
+                if low.starts_with("tls://") || low.starts_with("dot://") {
+                    probe_dot(entry)
+                } else if low.starts_with("https://") || low.starts_with("doh:") {
+                    probe_doh(entry)
+                } else {
+                    probe_udp(entry)
+                }
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[derive(serde::Serialize)]
+struct InstalledApp {
+    name: String,
+    path: String,
+}
+
+/// Best-effort installed-program list for the split-tunnel picker:
+/// Start Menu shortcuts (all users + current user) plus top-level
+/// Program Files folders. The .exe browse dialog covers the rest.
+#[tauri::command]
+fn list_installed_apps() -> Vec<InstalledApp> {
+    let mut apps: Vec<InstalledApp> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(pd) = std::env::var("ProgramData") {
+        roots.push(std::path::PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Ok(ad) = std::env::var("APPDATA") {
+        roots.push(std::path::PathBuf::from(ad).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<(String, String)>) {
+        if depth > 4 { return; }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, depth + 1, out);
+            } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    out.push((stem.to_string(), path.to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
+    let mut found: Vec<(String, String)> = Vec::new();
+    for root in &roots {
+        walk(root, 0, &mut found);
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(pf) = std::env::var(var) {
+            if let Ok(entries) = std::fs::read_dir(&pf) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                            found.push((name.to_string(), path.to_string_lossy().into_owned()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (name, path) in found {
+        if seen.insert(path.to_lowercase()) {
+            apps.push(InstalledApp { name, path });
+        }
+    }
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.truncate(600);
+    apps
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             tunnel_status,
@@ -355,7 +552,9 @@ pub fn run() {
             get_logs,
             clear_logs,
             log_event,
-            clear_gateway_cache
+            clear_gateway_cache,
+            dns_probe,
+            list_installed_apps
         ])
         .setup(|app| {
             // Settings store: <app config dir>/settings.json.

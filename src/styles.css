@@ -429,3 +429,99 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 
 /* Android clamps letter-spacing to 0 for fa/zh (joined script). */
 html[lang="fa"] * { letter-spacing: normal !important; }
+
+/* ---------- phase 3a: traffic/dns/mtu/warp/foxy/split/donate/splash ---------- */
+.traffic-metric, .dns-card, .foxy-card, .donate-card, .warp-box { padding: 15px 18px; margin-bottom: 11px; }
+.traffic-head { font-size: 11px; letter-spacing: 0.12em; font-weight: 700; color: var(--muted); }
+.traffic-value { font-size: 18px; font-weight: 600; margin-top: 7px; font-variant-numeric: tabular-nums; }
+.dns-desc { font-size: 13px; color: var(--muted); margin: 6px 0 10px; line-height: 1.5; }
+.dns-card .field { width: 100%; direction: ltr; text-align: left; }
+.dns-status { font-size: 12.5px; color: var(--muted); margin-top: 8px; min-height: 16px; line-height: 1.55; word-break: break-word; }
+.dns-btn { width: 100%; margin-top: 10px; align-self: stretch; text-align: center; }
+.dns-save { width: 100%; padding: 13px; }
+.page-foot { font-size: 12px; color: var(--muted); margin-top: 16px; line-height: 1.55; }
+.mtu-rows { margin-top: 8px; }
+.dimmed { opacity: 0.42; }
+
+.warp-rail { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 14px; }
+.warp-chip {
+  border: 1px solid var(--divider); background: var(--surface-variant); color: var(--muted);
+  border-radius: 12px; padding: 10px 4px; font: inherit; font-size: 13px; font-weight: 650; cursor: pointer;
+}
+.warp-chip[aria-pressed="true"] { color: var(--connected); border-color: var(--connected); background: var(--selected-surface); }
+.warp-head { display: flex; align-items: center; gap: 8px; }
+.warp-dots { display: inline-flex; gap: 4px; }
+.warp-dots i { width: 7px; height: 7px; border-radius: 50%; display: block; }
+.warp-title { font-size: 11px; letter-spacing: 0.06em; font-weight: 700; color: var(--primary-text); }
+.warp-right { margin-inline-start: auto; font-size: 10px; color: var(--muted); }
+.warp-desc { font-size: 11.5px; color: var(--muted); margin: 8px 0 12px; line-height: 1.55; }
+.warp-hint { font-size: 10.5px; color: var(--muted); margin-top: 10px; line-height: 1.5; }
+.seg-row { display: flex; gap: 8px; }
+.seg-btn {
+  flex: 1; border: 1px solid var(--divider); background: var(--surface-variant); color: var(--muted);
+  border-radius: 12px; padding: 12px 6px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.seg-btn[aria-pressed="true"] { color: var(--ink); border-color: var(--primary); background: var(--selected-surface); }
+.warp-chain { margin-top: 10px; }
+.exit-row { display: flex; gap: 10px; margin-top: 12px; }
+.exit-row .field { flex: 1; min-width: 0; direction: ltr; text-align: left; }
+.link-btn { background: none; border: none; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; padding: 10px 0 0; text-decoration: underline; }
+.vault-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+.vault-card {
+  border: 1px solid var(--divider); background: var(--surface-variant); color: var(--ink);
+  border-radius: 16px; padding: 14px 8px; font: inherit; cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; gap: 3px;
+}
+.vault-card[aria-pressed="true"] { border-color: var(--primary); }
+.vault-card.stored { border-color: var(--connected); }
+.vault-card.stored .vault-sub { color: var(--connected); }
+.vault-glyph { font-size: 26px; line-height: 1.15; color: var(--primary-text); }
+.vault-card.stored .vault-glyph { color: var(--connected); }
+.vault-name { font-size: 12px; font-weight: 650; }
+.vault-sub { font-size: 10.5px; color: var(--muted); }
+.vault-start { width: 100%; margin-top: 12px; padding: 14px; letter-spacing: 0.06em; }
+
+.foxy-chip {
+  display: inline-block; margin-top: 10px; font-size: 11px; font-weight: 650;
+  border: 1px solid var(--divider); border-radius: 999px; padding: 5px 11px; color: var(--muted);
+}
+.mux-range { width: 100%; accent-color: var(--primary); margin: 4px 0 2px; }
+
+.split-done { align-self: flex-start; margin-inline-start: auto; }
+.split-search { width: 100%; margin-bottom: 10px; }
+.split-tools { display: flex; gap: 8px; margin-bottom: 10px; }
+.app-list { margin-top: 12px; max-height: 46vh; overflow-y: auto; }
+.app-icon {
+  width: 38px; height: 38px; border-radius: 11px; flex: none; display: grid; place-items: center;
+  background: var(--surface-variant); border: 1px solid var(--divider);
+  font-weight: 700; color: var(--primary-text);
+}
+.app-path { direction: ltr; text-align: left; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[dir="rtl"] .app-path { text-align: right; }
+
+.donate-address {
+  font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px; margin: 9px 0 11px;
+  word-break: break-all; direction: ltr; text-align: left; user-select: text; line-height: 1.55;
+}
+
+.splash {
+  position: fixed; inset: 0; z-index: 60; background: var(--canvas);
+  display: grid; place-items: center; transition: opacity 300ms ease-out;
+}
+.splash-out { opacity: 0; pointer-events: none; }
+.splash-logo { text-align: center; color: var(--primary); animation: splash-in 500ms cubic-bezier(0.2,0,0,1), splash-grow 700ms 500ms cubic-bezier(0.4,0,0.2,1) forwards; }
+.splash-logo svg { width: 120px; height: 120px; }
+.splash-name { font-size: 22px; font-weight: 700; color: var(--ink); margin-top: 14px; }
+@keyframes splash-in { from { opacity: 0; transform: scale(0.82); } to { opacity: 1; transform: scale(1); } }
+@keyframes splash-grow { from { transform: scale(1); } to { transform: scale(1.05); } }
+
+.lang-backdrop { align-items: end; }
+.lang-sheet { width: min(430px, 100%); padding: 24px; border-radius: 28px; display: flex; flex-direction: column; gap: 8px; }
+.lang-sheet h2 { font-size: 22px; font-weight: 650; }
+.lang-sheet p { font-size: 14px; color: var(--muted); margin-bottom: 12px; }
+.lang-row {
+  display: flex; align-items: center; gap: 12px; height: 72px; padding: 0 18px;
+  border: 1px solid var(--divider); border-radius: 18px; background: var(--surface-variant);
+  color: var(--ink); font: inherit; font-size: 16px; font-weight: 600; cursor: pointer; text-align: start;
+}
+.lang-row[aria-pressed="true"] { border-color: var(--primary); background: var(--selected-surface); }

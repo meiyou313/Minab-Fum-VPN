@@ -17,7 +17,7 @@ const APP_VERSION = "0.1.0"; // keep in sync with src-tauri/tauri.conf.json
 const GITHUB_URL = "https://github.com/meiyou313/Minab-Fum-VPN";
 
 type ProtocolId = "wireguard" | "masque" | "wow" | "psiphon" | "tor" | "foxy" | "shard";
-type Screen = "home" | "mode" | "scanner" | "settings" | "tunnel" | "logs";
+type Screen = "home" | "mode" | "scanner" | "settings" | "tunnel" | "logs" | "traffic" | "dns" | "mtu" | "warp" | "foxy" | "split" | "splitapps" | "donate";
 
 // Settings store the Android coreName (WoW = "gool", checklist §8);
 // the UI id stays "wow".
@@ -93,7 +93,13 @@ const state = {
   openPicker: null as string | null,
   scroll: {} as Record<string, number>,
   logs: { tab: "all", paused: false, entries: [] as LogEntry[] },
-  dialog: null as null | { title: string; body: string; confirm: string; action: string; textarea?: string },
+  dialog: null as null | { title: string; body: string; confirm: string; action: string; textarea?: string; url?: string },
+  warpTransport: "masque" as "masque" | "wireguard" | "wow",
+  splitQuery: "",
+  installedApps: [] as { name: string; path: string }[],
+  appsLoading: false,
+  splash: true,
+  langPicker: false,
   anim: "" as "" | "enter" | "exit",
 };
 
@@ -302,7 +308,7 @@ function homeHtml(): string {
 
     <nav class="action-bar">
       <button class="card action-cell" data-nav="logs">${icon("log")}<span>${t("logAction")}</span></button>
-      <button class="card action-cell" disabled title="${t("splitLater")}">${icon("split")}<span>${t("splitAction")}</span></button>
+      <button class="card action-cell" data-nav="split">${icon("split")}<span>${t("splitAction")}</span></button>
       <button class="card action-cell" data-nav="scanner">${icon("scan")}<span>${t("scanAction")}</span></button>
     </nav>
     ${footerWave()}
@@ -440,8 +446,8 @@ function settingsHtml(): string {
       toggleRow("start_with_windows", t("backgroundRunning"), t("startWithWindowsSub")))}
 
     ${section("routing", t("secRoutingData"),
-      navRow("notyet", t("trafficMonitor"), t("waitingTraffic")) +
-      navRow("notyet", t("splitTunneling"), t("splitAll")) +
+      navRow("nav:traffic", t("trafficMonitor"), t("waitingTraffic")) +
+      navRow("nav:split", t("splitTunneling"), splitSummary()) +
       toggleRow("local_network_access", t("localNetwork"), t("localNetworkSub")) +
       toggleRow("iran_bypass", t("bypassIran"), t("bypassIranSub")) +
       pickerRow("perf", t("performance"), labelOf(PERF(), getString("perf_profile")), "perf_profile", PERF(), getString("perf_profile")))}
@@ -452,9 +458,9 @@ function settingsHtml(): string {
       editorRow("socksport", t("socksPort"), "proxy_listen_port") +
       pickerRow("tunengine", t("tunEngine"), labelOf([{ value: "legacy", label: t("tunLegacy") }, { value: "zeptun", label: "Zeptun" }, { value: "hev", label: "Hev" }], getString("tun_engine")), "tun_engine",
         [{ value: "legacy", label: t("tunLegacy") }, { value: "zeptun", label: "Zeptun" }, { value: "hev", label: "Hev" }], getString("tun_engine")) +
-      navRow("notyet", "MTU") +
-      navRow("notyet", t("warpSetting")) +
-      navRow("notyet", t("foxySetting")) +
+      navRow("nav:mtu", "MTU", undefined, getBool("mtu_automatic_scan") ? t("autoScan") : (MTU_METHODS.some((m) => getNumber(m.key) > 0) ? t("customWord") : t("defaultWord"))) +
+      navRow("nav:warp", t("warpSetting")) +
+      navRow("nav:foxy", t("foxySetting")) +
       toggleRow("lan_sharing", t("shareLan"), t("shareLanSub")) +
       navRow("nav:mode", t("connectionMode"), undefined, PROTOCOLS.find((p) => p.id === protocol())?.modeLabel) +
       navRow("nav:tunnel", t("tunnelControls")) +
@@ -494,10 +500,10 @@ function settingsHtml(): string {
       navRow("resetdefaults", t("resetDefaults"), t("resetDefaultsSub")))}
 
     ${section("about", t("secAbout"),
-      navRow("notyet", t("checkUpdates"), `${t("version")} ${APP_VERSION}`) +
+      navRow("checkupdates", t("checkUpdates"), `${t("version")} ${APP_VERSION}`) +
       navRow("github", t("sourceGithub")) +
       navRow("telegram", t("telegramChannel")) +
-      navRow("notyet", t("donate")))}
+      navRow("nav:donate", t("donate")))}
   </div></div>`;
 }
 
@@ -580,7 +586,7 @@ function tunnelHtml(): string {
       ${pickerRow("gwcache", t("gatewayCache"), labelOf(DISCOVERY(), getString("endpoint_discovery")), "endpoint_discovery", DISCOVERY(), getString("endpoint_discovery"))}
       ${navRow("cleargateways", t("clearGateways"))}
       ${navRow("resetidentity", t("resetIdentity"), t("resetIdentitySub"))}
-      ${navRow("notyet", t("customDns"))}
+      ${navRow("nav:dns", t("customDns"), undefined, getString("dns_servers") ? getString("dns_servers") : t("dnsAutomatic"))}
     </div>
 
     <h2 class="group-label">${t("secTroubleshooting")}</h2>
@@ -645,7 +651,637 @@ function startLogsTimer(): void {
   }, 750);
 }
 
+// ---------- Traffic monitor ----------
+
+function fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+function monthBytes(): number {
+  const key = new Date().toISOString().slice(0, 7);
+  if (getString("traffic_month_key") !== key) {
+    setSetting("traffic_month_key", key);
+    setSetting("traffic_month_bytes", 0);
+    return 0;
+  }
+  return getNumber("traffic_month_bytes");
+}
+
+function trafficHtml(): string {
+  const metric = (title: string, value: string): string =>
+    `<section class="card traffic-metric"><div class="traffic-head">${esc(title)}</div>
+     <div class="traffic-value">${esc(value)}</div></section>`;
+  // Counters come from the tunnel engine; until it lands they are
+  // honestly zero / waiting, exactly like Android before traffic.
+  return `<div class="page"><div class="page-scroll">
+    ${pageHead(t("trafficMonitor"), t("trafficSub"))}
+    ${metric(t("liveSpeed"), t("waitingTraffic"))}
+    ${metric(t("thisSession"), t("waitingTraffic"))}
+    ${metric(t("thisMonth"), fmtBytes(monthBytes()))}
+  </div></div>`;
+}
+
+// ---------- DNS ----------
+
+function dnsEntries(raw: string): string[] {
+  return [...new Set(raw.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean))];
+}
+
+function validateDnsEntry(entry: string): string | null {
+  const low = entry.toLowerCase();
+  if (low.startsWith("https://") || low.startsWith("doh:")) {
+    try { new URL(low.startsWith("doh:") ? entry.slice(4) : entry); return null; }
+    catch { return t("invalidDnsEntry"); }
+  }
+  const body = low.replace(/^(tls|dot):\/\//, "");
+  const host = body.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+  if (!host || !/^[0-9a-fA-F.:]+$/.test(host)) return t("invalidDnsEntry");
+  return null;
+}
+
+function dnsHtml(): string {
+  return `<div class="page"><div class="page-scroll">
+    ${pageHead(t("dnsTitle"), t("dnsSub"))}
+    <section class="card dns-card">
+      <div class="traffic-head">${t("dnsTitle")}</div>
+      <p class="dns-desc">${t("dnsFieldDesc")}</p>
+      <input class="field" id="dns-field" value="${esc(getString("dns_servers"))}"
+        placeholder="${esc(t("dnsHint"))}" autocomplete="off" spellcheck="false"/>
+      <div class="dns-status" id="dns-status" role="status"></div>
+      <button class="btn-primary dns-btn" data-dns-test>${t("testBtn")}</button>
+      <button class="btn-ghost dns-btn" data-dns-fetch>${t("realFetchTest")}</button>
+    </section>
+    <button class="btn-primary dns-save" data-dns-save>${t("save")}</button>
+  </div></div>`;
+}
+
+async function dnsTest(): Promise<void> {
+  const field = document.getElementById("dns-field") as HTMLInputElement | null;
+  const status = document.getElementById("dns-status");
+  if (!field || !status) return;
+  const entries = dnsEntries(field.value);
+  if (entries.length === 0) { toast(t("enterAddressFirst")); return; }
+  for (const e of entries) {
+    const problem = validateDnsEntry(e);
+    if (problem) { toast(`${e}: ${problem}`); return; }
+  }
+  status.textContent = t("testing");
+  let results: boolean[] | null = null;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    results = await invoke<boolean[]>("dns_probe", { entries });
+  } catch { results = null; }
+  if (!results) { status.textContent = t("notYetImplemented"); return; }
+  const parts = entries.map((e, i) => `${e}: ${results?.[i] ? t("dnsOk") : t("dnsUnreachable")}`);
+  const ok = results.filter(Boolean).length;
+  status.textContent = `${t("dnsAnswered").replace("{ok}", String(ok)).replace("{n}", String(entries.length))} · ${parts.join(" · ")}`;
+}
+
+async function dnsRealFetch(): Promise<void> {
+  const status = document.getElementById("dns-status");
+  if (!status) return;
+  status.textContent = t("fetching");
+  const targets: [string, string][] = [
+    ["Cloudflare 204", "https://cloudflare.com/cdn-cgi/trace"],
+    ["Google 204", "https://www.google.com/generate_204"],
+    ["example.com", "https://example.com/"],
+  ];
+  const parts: string[] = [];
+  for (const [label, url] of targets) {
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      const body = await res.text();
+      parts.push(`${label} → ${res.ok ? `${body.length} bytes OK` : `HTTP ${res.status}`}`);
+    } catch {
+      parts.push(`${label} → ${t("dnsUnreachable")}`);
+    }
+  }
+  status.textContent = parts.join(" · ");
+}
+
+// ---------- MTU ----------
+
+const MTU_METHODS: { key: string; title: string; def: number }[] = [
+  { key: "mtu_masque", title: "MASQUE", def: 1304 },
+  { key: "mtu_wireguard", title: "WireGuard", def: 1440 },
+  { key: "mtu_wow", title: "WOW", def: 1280 },
+  { key: "mtu_psiphon", title: "Psiphon", def: 1500 },
+  { key: "mtu_tor", title: "Tor", def: 1500 },
+  { key: "mtu_foxy", title: "Foxy", def: 1400 },
+  { key: "mtu_shard", title: "SHARD", def: 1500 },
+];
+
+function mtuHtml(): string {
+  const auto = getBool("mtu_automatic_scan");
+  const rows = MTU_METHODS.map((m) => {
+    const v = getNumber(m.key);
+    const display = v > 0 ? String(v) : `${m.def} (${t("defaultWord").toLowerCase()})`;
+    const open = state.openPicker === m.key && !auto;
+    return `<div class="row-wrap${auto ? " dimmed" : ""}">
+      <button class="row" data-mtu-row="${m.key}" aria-expanded="${open}">
+        <span class="row-main"><span class="row-title">${m.title}</span></span>
+        <span class="row-value">${esc(display)}</span>
+        <span class="row-chevron${open ? " open" : ""}">${icon("chevron")}</span>
+      </button>
+      ${open ? `<div class="picker-body editor-body">
+        <input class="field" id="ed-${m.key}" type="number" min="68" max="1500"
+          value="${v > 0 ? v : ""}" placeholder="${m.def}"/>
+        <button class="btn-primary" data-mtu-save="${m.key}">${t("save")}</button>
+      </div>` : ""}
+    </div>`;
+  }).join("");
+  return `<div class="page"><div class="page-scroll">
+    ${pageHead("MTU", t("mtuSub"))}
+    <div class="card rows-card">
+      ${toggleRow("mtu_automatic_scan", t("autoScan"), t("autoScanSub"))}
+    </div>
+    <div class="card rows-card mtu-rows">${rows}</div>
+    <p class="page-foot">${t("mtuFooter")}</p>
+  </div></div>`;
+}
+
+// ---------- Warp Setting ----------
+
+const WARP_TRANSPORTS = [
+  { id: "masque", label: "MASQUE" },
+  { id: "wireguard", label: "WireGuard" },
+  { id: "wow", label: "WoW" },
+] as const;
+
+function warpBox(title: string, right: string, inner: string, dots: string[]): string {
+  return `<section class="card warp-box">
+    <div class="warp-head">
+      <span class="warp-dots">${dots.map((c) => `<i style="background:${c}"></i>`).join("")}</span>
+      <span class="warp-title">▸ ${esc(title)}</span>
+      <span class="warp-right">${esc(right)}</span>
+    </div>${inner}</section>`;
+}
+
+function warpHtml(): string {
+  const transport = state.warpTransport;
+  const modeKey = `warp_exit_mode_${transport}`;
+  const customKey = `warp_exit_custom_${transport}`;
+  const isCustom = getString(modeKey) === "custom";
+  const chain = getString("warp_exit_chain_mode");
+  const scanner = getString("warp_scanner_mode");
+  const vaultMethod = getString("identity_method");
+  const strategy = getString("identity_strategy");
+  const stored = getSetting<Record<string, boolean>>("identity_stored") ?? {};
+
+  const chips = WARP_TRANSPORTS.map((w) =>
+    `<button class="warp-chip" data-warp-transport="${w.id}" aria-pressed="${w.id === transport}">${w.label}</button>`).join("");
+  const seg = (action: string, value: string, label: string, current: string): string =>
+    `<button class="seg-btn" data-seg="${action}:${value}" aria-pressed="${value === current}">${esc(label)}</button>`;
+
+  const exitInner = `
+    <p class="warp-desc">${t("exitRouteSub")}</p>
+    <div class="seg-row">
+      ${seg("exitmode", "freedom", t("direct"), isCustom ? "custom" : "freedom")}
+      ${seg("exitmode", "custom", t("exitNode"), isCustom ? "custom" : "freedom")}
+    </div>
+    ${isCustom ? `<div class="seg-row warp-chain">
+      ${seg("chainmode", "v2ray-over-warp", t("v2rayOverWarp"), chain)}
+      ${seg("chainmode", "warp-over-v2ray", t("warpOverV2ray"), chain)}
+    </div>
+    <div class="exit-row">
+      <input class="field" id="exit-field" value="${esc(getString(customKey))}"
+        placeholder="${esc(t("exitConfigHint"))}" autocomplete="off" spellcheck="false"/>
+      <button class="btn-primary" data-exit-save>${t("save")}</button>
+    </div>
+    <button class="link-btn" data-exit-clear>${t("clearGoDirect")}</button>` : ""}
+    <div class="warp-hint">${esc(WARP_TRANSPORTS.find((w) => w.id === transport)?.label ?? "")} · ${isCustom ? t("exitNode") : t("direct")} — ${t("perTransport")}</div>`;
+
+  const scannerInner = `
+    <p class="warp-desc">${t("scannerDesc")}</p>
+    <div class="seg-row">
+      ${seg("scanner", "normal", t("normal"), scanner)}
+      ${seg("scanner", "ptech-ipv4", "Ptech-ipv4", scanner)}
+      ${seg("scanner", "ptech-ipv6", "Ptech-ipv6", scanner)}
+    </div>
+    <p class="warp-hint">${t("scannerRevert")}</p>`;
+
+  const vaultProtos = [
+    { id: "masque", name: "MASQUE", glyph: "⬢" },
+    { id: "mim", name: "MiM", glyph: "⬣" },
+    { id: "wireguard", name: "WireGuard", glyph: "⬡" },
+    { id: "gool", name: "WoW", glyph: "⬡" },
+  ];
+  const vaultCards = vaultProtos.map((p) => {
+    const has = stored[p.id] === true;
+    return `<button class="vault-card${has ? " stored" : ""}" data-vault-method="${p.id}"
+      aria-pressed="${vaultMethod === p.id}">
+      <span class="vault-glyph">${has ? "✓" : p.glyph}</span>
+      <span class="vault-name">${p.name}</span>
+      <span class="vault-sub">${has ? t("keyReceived") : t("getKey")}</span>
+    </button>`;
+  }).join("");
+  const vaultInner = `
+    <p class="warp-desc">${t("vaultSub")}</p>
+    <div class="vault-grid">${vaultCards}</div>
+    <div class="seg-row">
+      ${seg("strategy", "relay", t("relay"), strategy)}
+      ${seg("strategy", "ech", t("quantumEch"), strategy)}
+      ${seg("strategy", "shard", "SHARD", strategy)}
+      ${seg("strategy", "plain", t("nativeLink"), strategy)}
+    </div>
+    <button class="btn-primary vault-start" data-vault-start>${t("startGetIdentity")}</button>
+    <div class="dns-status" id="vault-status" role="status"></div>`;
+
+  return `<div class="page"><div class="page-scroll">
+    ${pageHead(t("warpSetting"))}
+    <div class="warp-rail">${chips}</div>
+    ${warpBox(t("exitRoute"), t("directExitNode"), exitInner, ["#FF5F56", "#FFBD2E", "#27C93F"])}
+    ${warpBox(t("endpointScanner"), "", scannerInner, ["#FFBD2E", "#27C93F", "#FF5F56"])}
+    ${warpBox(t("identityVault"), "Relay  ·  ECH  ·  SHARD", vaultInner, ["#27C93F", "#FF5F56", "#FFBD2E"])}
+  </div></div>`;
+}
+
+// ---------- Foxy ----------
+
+function foxyHtml(): string {
+  const splitOptions: Option[] = [
+    { value: "OFF", label: t("disabled") },
+    { value: "FIRST_BYTE", label: t("firstByte") },
+    { value: "SNI", label: t("beforeSni") },
+  ];
+  const streams = getNumber("foxy_multiplex_streams") || 32;
+  const infoRow = (title: string, value: string, action?: string): string =>
+    `<button class="row" ${action ? `data-action="${action}"` : "disabled"}>
+      <span class="row-main"><span class="row-title">${esc(title)}</span></span>
+      <span class="row-value">${esc(value)}</span>
+      ${action ? `<span class="row-chevron">${icon("chevron")}</span>` : ""}
+    </button>`;
+  return `<div class="page"><div class="page-scroll">
+    ${pageHead(`🦊  ${t("foxySetting")}`)}
+    <section class="card foxy-card">
+      <div class="traffic-head">🦊 ${t("foxyAccount")}</div>
+      <span class="foxy-chip">${t("accountNotSignedIn")}</span>
+      <p class="dns-desc">${t("foxySignedOutSub")}</p>
+      <button class="btn-primary dns-btn" data-action="notyet">${t("signInFirefox")}</button>
+      <p class="warp-hint">${t("foxyFastlyLine")}</p>
+    </section>
+    <section class="card foxy-card">
+      <div class="traffic-head">⚡ ${t("connectionWord")}</div>
+      ${infoRow(t("server"), t("autoRecommended"), "notyet")}
+      ${infoRow(t("statusWord"), t("disconnected"))}
+      ${infoRow(t("monthlyQuota"), t("showsAfterSignIn"))}
+    </section>
+    <section class="card foxy-card">
+      <div class="traffic-head">${t("antiCensorship")}</div>
+      ${pickerRow("foxysplit", t("tlsFragmentation"), labelOf(splitOptions, getString("foxy_tls_split_mode")), "foxy_tls_split_mode", splitOptions, getString("foxy_tls_split_mode"))}
+      <div class="row">
+        <span class="row-main"><span class="row-title">${t("multiplex")}</span></span>
+        <span class="row-value" id="mux-value">${streams} ${t("streams")}</span>
+      </div>
+      <input class="mux-range" id="mux-range" type="range" min="1" max="64" value="${streams}"
+        aria-label="${t("multiplex")}"/>
+      <p class="warp-hint">${t("foxyControlsNote")}</p>
+    </section>
+  </div></div>`;
+}
+
+// ---------- Split tunneling ----------
+
+function splitApps(): string[] {
+  try {
+    const parsed = JSON.parse(getString("split_apps")) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch { return []; }
+}
+
+function splitSummary(): string {
+  const mode = getString("split_mode");
+  if (mode === "include") return `${t("splitInclude")} · ${splitApps().length}`;
+  if (mode === "exclude") return `${t("splitExclude")} · ${splitApps().length}`;
+  return t("splitAll");
+}
+
+function splitHtml(): string {
+  const mode = getString("split_mode");
+  const opt = (value: string, label: string): string =>
+    optionCard("split_mode", { value, label }, mode);
+  return `<div class="page"><div class="page-scroll">
+    <header class="page-head">
+      <button class="icon-btn" data-back aria-label="${t("back")}">${icon("back")}</button>
+      <div class="page-titles"><h1>${t("splitTunneling")}</h1><p>${t("splitSub")}</p></div>
+      <button class="btn-primary split-done" data-back>${t("done")}</button>
+    </header>
+    <h2 class="group-label">${t("modeLabel")}</h2>
+    <div class="option-list">
+      ${opt("all", t("splitAll"))}
+      ${opt("include", t("splitInclude"))}
+      ${opt("exclude", t("splitExclude"))}
+    </div>
+  </div></div>`;
+}
+
+interface InstalledApp { name: string; path: string; }
+
+function splitAppsHtml(): string {
+  const mode = getString("split_mode");
+  const selected = splitApps();
+  const query = state.splitQuery.toLowerCase();
+  const known = new Map<string, InstalledApp>();
+  for (const a of state.installedApps) known.set(a.path, a);
+  for (const p of selected) if (!known.has(p)) known.set(p, { name: p.split(/[\\/]/).pop() ?? p, path: p });
+  const list = [...known.values()]
+    .filter((a) => !query || a.name.toLowerCase().includes(query) || a.path.toLowerCase().includes(query))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const rows = list.map((a) => {
+    const sel = selected.includes(a.path);
+    return `<button class="row app-row" data-split-app="${esc(a.path)}" aria-pressed="${sel}">
+      <span class="app-icon" aria-hidden="true">${esc((a.name[0] ?? "?").toUpperCase())}</span>
+      <span class="row-main"><span class="row-title">${esc(a.name)}</span>
+      <span class="row-sub app-path">${esc(a.path)}</span></span>
+      ${sel ? `<span class="option-marker">${t("selected").toUpperCase()}</span>` : ""}
+    </button>`;
+  }).join("");
+  return `<div class="page"><div class="page-scroll">
+    <header class="page-head">
+      <button class="icon-btn" data-back aria-label="${t("back")}">${icon("back")}</button>
+      <div class="page-titles"><h1>${t("apps")}</h1>
+      <p>${mode === "include" ? t("selectInclude") : t("selectExclude")} · ${t("selectedCount").replace("{n}", String(selected.length))}</p></div>
+      <button class="btn-primary split-done" data-back>${t("done")}</button>
+    </header>
+    <input class="field split-search" id="split-search" value="${esc(state.splitQuery)}"
+      placeholder="${esc(t("searchApps"))}" autocomplete="off"/>
+    <div class="split-tools">
+      <button class="btn-ghost" data-split-browse>${t("browseExe")}</button>
+    </div>
+    <div class="exit-row">
+      <input class="field" id="split-path" placeholder="${esc(t("pathHint"))}" autocomplete="off" spellcheck="false"/>
+      <button class="btn-primary" data-split-addpath>${t("addPath")}</button>
+    </div>
+    <div class="card rows-card app-list">
+      ${state.appsLoading ? `<div class="logs-empty">${t("scanningApps")}</div>`
+        : rows || `<div class="logs-empty">${t("noAppsFound")}</div>`}
+    </div>
+  </div></div>`;
+}
+
+async function loadInstalledApps(): Promise<void> {
+  if (state.installedApps.length > 0 || state.appsLoading) return;
+  state.appsLoading = true;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    state.installedApps = await invoke<InstalledApp[]>("list_installed_apps");
+  } catch {
+    state.installedApps = [];
+  }
+  state.appsLoading = false;
+  if (screen() === "splitapps") render();
+}
+
+async function browseExe(): Promise<void> {
+  try {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      multiple: true,
+      filters: [{ name: "Programs", extensions: ["exe"] }],
+    });
+    const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+    if (paths.length > 0) {
+      const next = [...new Set([...splitApps(), ...paths])];
+      setSetting("split_apps", JSON.stringify(next));
+      render();
+    }
+  } catch {
+    toast(t("notYetImplemented"));
+  }
+}
+
+// ---------- Donate ----------
+
+// Upstream MSN-GUARD addresses (MainActivity.DONATE_ADDRESSES).
+// Ownership question flagged in PARITY.md — replace before release
+// if these should be this project's own.
+const DONATE_ADDRESSES: [string, string][] = [
+  ["Ethereum Chain", "0xA9e165Db72a6f1B3261dfcFb7cc9ADD725Ea2f25"],
+  ["Bitcoin", "bc1q4ntxszj643n0ujj3uuncljk8uyprug4swprxlg"],
+  ["Tron Chain", "TN58EHrD9AvtVEx4FSka5kitwpgXdXbri9"],
+  ["Solana Chain", "3wPEfTm1bCbrU9aqie7xMgAXJK1qXGktRn2yjtjb6LPt"],
+];
+
+function donateHtml(): string {
+  const cards = DONATE_ADDRESSES.map(([chain, address]) =>
+    `<section class="card donate-card">
+      <div class="traffic-head">${esc(chain)}</div>
+      <div class="donate-address">${esc(address)}</div>
+      <button class="btn-ghost" data-donate-copy="${esc(address)}">${t("copyBtn")}</button>
+    </section>`).join("");
+  return `<div class="page"><div class="page-scroll">
+    ${pageHead(t("donate"), t("donateSub"))}
+    ${cards}
+  </div></div>`;
+}
+
+// ---------- Update check ----------
+
+function isNewer(remote: string, current: string): boolean {
+  const parts = (v: string): number[] => v.replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const a = parts(remote);
+  const b = parts(current);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+  }
+  return false;
+}
+
+async function checkForUpdates(): Promise<void> {
+  toast(t("checkingUpdates"));
+  try {
+    const res = await fetch(`https://api.github.com/repos/meiyou313/Minab-Fum-VPN/releases/latest`, {
+      headers: { Accept: "application/vnd.github+json" },
+    });
+    if (res.status === 404) { toast(t("noUpdateAvailable")); return; }
+    if (!res.ok) throw new Error(String(res.status));
+    const data = (await res.json()) as { tag_name?: string; html_url?: string };
+    const remote = data.tag_name ?? "";
+    if (!remote || !isNewer(remote, APP_VERSION)) {
+      state.dialog = { title: t("upToDate"), body: `${t("appName")} ${APP_VERSION}`, confirm: t("done"), action: "dismiss" };
+    } else {
+      state.dialog = {
+        title: t("updateAvailable"),
+        body: `${t("updateBody").replace("{new}", remote.replace(/^v/, "")).replace("{current}", APP_VERSION)}\n\n${t("updateBrowserNote")}`,
+        confirm: t("updateBtn"),
+        action: "openupdate",
+        url: data.html_url ?? `${GITHUB_URL}/releases`,
+      };
+    }
+    render();
+  } catch {
+    toast(t("updateCheckFailed"));
+  }
+}
+
+
 // ---------- render + event wiring ----------
+
+
+function splashHtml(): string {
+  if (!state.splash) return "";
+  return `<div class="splash" id="splash" aria-hidden="true">
+    <div class="splash-logo">${icon("shield")}<div class="splash-name">${t("appName")}</div></div>
+  </div>`;
+}
+
+function langPickerHtml(): string {
+  if (!state.langPicker) return "";
+  const rows = LANGS.map((l) =>
+    `<button class="lang-row" data-lang-pick="${l.code}" aria-pressed="${getLang() === l.code}">
+      <span>${esc(l.label)}</span>
+      ${getLang() === l.code ? `<span class="option-marker">${t("selected").toUpperCase()}</span>` : ""}
+    </button>`).join("");
+  return `<div class="dialog-backdrop lang-backdrop">
+    <div class="card lang-sheet" role="dialog" aria-modal="true" aria-label="${t("language")}">
+      <h2>${t("language")}</h2>
+      <p>${t("chooseLanguageSub")}</p>
+      ${rows}
+    </div>
+  </div>`;
+}
+
+function bindScreens(): void {
+  document.querySelectorAll<HTMLElement>("[data-lang-pick]").forEach((el) =>
+    el.addEventListener("click", () => {
+      const code = el.dataset.langPick as Lang;
+      setSetting("app_language", code);
+      setSetting("language_chosen", true);
+      setLang(code);
+      logEvent(`First-run language chosen: ${code}`);
+      state.langPicker = false;
+      render();
+    }));
+  document.querySelector<HTMLElement>("[data-dns-test]")?.addEventListener("click", () => void dnsTest());
+  document.querySelector<HTMLElement>("[data-dns-fetch]")?.addEventListener("click", () => void dnsRealFetch());
+  document.querySelector<HTMLElement>("[data-dns-save]")?.addEventListener("click", () => {
+    const field = document.getElementById("dns-field") as HTMLInputElement | null;
+    if (!field) return;
+    const entries = dnsEntries(field.value);
+    for (const e of entries) {
+      const problem = validateDnsEntry(e);
+      if (problem) { toast(`${e}: ${problem}`); return; }
+    }
+    setSetting("dns_servers", entries.join(", "));
+    logEvent(entries.length ? `Custom DNS saved: ${entries.join(", ")}` : "Custom DNS cleared (automatic)");
+    toast(t("dnsSaved"));
+    back();
+  });
+  document.querySelectorAll<HTMLElement>("[data-mtu-row]").forEach((el) =>
+    el.addEventListener("click", () => {
+      if (getBool("mtu_automatic_scan")) { toast(t("autoScanLocked")); return; }
+      const id = el.dataset.mtuRow ?? "";
+      state.openPicker = state.openPicker === id ? null : id;
+      rerenderKeepScroll();
+    }));
+  document.querySelectorAll<HTMLElement>("[data-mtu-save]").forEach((el) =>
+    el.addEventListener("click", () => {
+      const key = el.dataset.mtuSave ?? "";
+      const method = MTU_METHODS.find((m) => m.key === key);
+      const field = document.getElementById(`ed-${key}`) as HTMLInputElement | null;
+      if (!method || !field) return;
+      const raw = field.value.trim();
+      if (raw === "") {
+        setSetting(key, 0);
+        toast(t("mtuReset").replace("{method}", method.title).replace("{value}", String(method.def)));
+      } else {
+        const v = Number(raw);
+        if (!Number.isInteger(v) || v < 68 || v > 1500) { toast(t("mtuInvalid")); return; }
+        setSetting(key, v);
+        toast(t("mtuSet").replace("{method}", method.title).replace("{value}", String(v)));
+      }
+      state.openPicker = null;
+      rerenderKeepScroll();
+    }));
+  document.querySelectorAll<HTMLElement>("[data-warp-transport]").forEach((el) =>
+    el.addEventListener("click", () => {
+      state.warpTransport = el.dataset.warpTransport as typeof state.warpTransport;
+      setSetting("identity_method", state.warpTransport);
+      rerenderKeepScroll();
+    }));
+  document.querySelectorAll<HTMLElement>("[data-seg]").forEach((el) =>
+    el.addEventListener("click", () => {
+      const raw = el.dataset.seg ?? "";
+      const sep = raw.indexOf(":");
+      const group = raw.slice(0, sep);
+      const value = raw.slice(sep + 1);
+      if (group === "exitmode") setSetting(`warp_exit_mode_${state.warpTransport}`, value);
+      else if (group === "chainmode") setSetting("warp_exit_chain_mode", value);
+      else if (group === "scanner") { setSetting("warp_scanner_mode", value); toast(`Scanner: ${value === "normal" ? t("normal") : value}`); }
+      else if (group === "strategy") setSetting("identity_strategy", value);
+      rerenderKeepScroll();
+    }));
+  document.querySelector<HTMLElement>("[data-exit-save]")?.addEventListener("click", () => {
+    const field = document.getElementById("exit-field") as HTMLInputElement | null;
+    const raw = field?.value.trim() ?? "";
+    if (!raw) { toast(t("pasteConfigFirst")); return; }
+    setSetting(`warp_exit_custom_${state.warpTransport}`, raw);
+    setSetting(`warp_exit_mode_${state.warpTransport}`, "custom");
+    toast(t("warpExitSaved"));
+    rerenderKeepScroll();
+  });
+  document.querySelector<HTMLElement>("[data-exit-clear]")?.addEventListener("click", () => {
+    setSetting(`warp_exit_custom_${state.warpTransport}`, "");
+    setSetting(`warp_exit_mode_${state.warpTransport}`, "freedom");
+    rerenderKeepScroll();
+  });
+  document.querySelectorAll<HTMLElement>("[data-vault-method]").forEach((el) =>
+    el.addEventListener("click", () => {
+      setSetting("identity_method", el.dataset.vaultMethod ?? "masque");
+      rerenderKeepScroll();
+    }));
+  document.querySelector<HTMLElement>("[data-vault-start]")?.addEventListener("click", () => {
+    // Identity provisioning is engine work (phase 4); the UI state is
+    // persisted, but no key is claimed until the engine stores one.
+    const status = document.getElementById("vault-status");
+    if (status) status.textContent = t("notYetImplemented");
+    toast(t("notYetImplemented"));
+  });
+  const mux = document.getElementById("mux-range") as HTMLInputElement | null;
+  mux?.addEventListener("input", () => {
+    const label = document.getElementById("mux-value");
+    if (label) label.textContent = `${mux.value} ${t("streams")}`;
+  });
+  mux?.addEventListener("change", () => {
+    setSetting("foxy_multiplex_streams", Number(mux.value));
+  });
+  document.querySelectorAll<HTMLElement>("[data-split-app]").forEach((el) =>
+    el.addEventListener("click", () => {
+      const path = el.dataset.splitApp ?? "";
+      const current = splitApps();
+      const next = current.includes(path) ? current.filter((p) => p !== path) : [...current, path];
+      setSetting("split_apps", JSON.stringify(next));
+      rerenderKeepScroll();
+    }));
+  const search = document.getElementById("split-search") as HTMLInputElement | null;
+  search?.addEventListener("input", () => {
+    state.splitQuery = search.value;
+    const pos = search.selectionStart;
+    render();
+    const again = document.getElementById("split-search") as HTMLInputElement | null;
+    again?.focus();
+    if (pos !== null) again?.setSelectionRange(pos, pos);
+  });
+  document.querySelector<HTMLElement>("[data-split-browse]")?.addEventListener("click", () => void browseExe());
+  document.querySelector<HTMLElement>("[data-split-addpath]")?.addEventListener("click", () => {
+    const field = document.getElementById("split-path") as HTMLInputElement | null;
+    const raw = field?.value.trim() ?? "";
+    if (!raw) return;
+    setSetting("split_apps", JSON.stringify([...new Set([...splitApps(), raw])]));
+    render();
+  });
+  document.querySelectorAll<HTMLElement>("[data-donate-copy]").forEach((el) =>
+    el.addEventListener("click", () => {
+      void copyText(el.dataset.donateCopy ?? "").then((ok) => {
+        if (ok) toast(t("addressCopied"));
+      });
+    }));
+}
 
 function dialogHtml(): string {
   const d = state.dialog;
@@ -674,14 +1310,24 @@ function render(): void {
     : current === "scanner" ? scannerHtml()
     : current === "settings" ? settingsHtml()
     : current === "tunnel" ? tunnelHtml()
+    : current === "traffic" ? trafficHtml()
+    : current === "dns" ? dnsHtml()
+    : current === "mtu" ? mtuHtml()
+    : current === "warp" ? warpHtml()
+    : current === "foxy" ? foxyHtml()
+    : current === "split" ? splitHtml()
+    : current === "splitapps" ? splitAppsHtml()
+    : current === "donate" ? donateHtml()
     : logsHtml();
-  app.innerHTML = `<div class="screen${state.anim === "enter" ? " page-enter" : ""}">${body}</div>${dialogHtml()}`;
+  app.innerHTML = `<div class="screen${state.anim === "enter" ? " page-enter" : ""}">${body}</div>${dialogHtml()}${splashHtml()}${langPickerHtml()}`;
   state.anim = "";
   const scroller = app.querySelector<HTMLElement>(".page-scroll");
   if (scroller && state.scroll[current]) scroller.scrollTop = state.scroll[current];
   bindCommon();
+  bindScreens();
   if (current === "home") bindHome();
   if (current === "logs") startLogsTimer();
+  if (current === "splitapps") void loadInstalledApps();
 }
 
 function rerenderKeepScroll(): void {
@@ -756,6 +1402,11 @@ function handlePick(group: string, value: string): void {
     setSetting("language_chosen", true);
     setLang(value as Lang);
     logEvent(`Language set to ${value}`);
+  } else if (group === "split_mode") {
+    setSetting("split_mode", value);
+    state.openPicker = null;
+    if (value === "all") { render(); } else { nav("splitapps"); }
+    return;
   } else if (group === "wireguard_verification") {
     setSetting("wireguard_data_check", value === "strict");
   } else {
@@ -769,6 +1420,7 @@ async function handleAction(action: string): Promise<void> {
   if (action.startsWith("nav:")) { nav(action.slice(4) as Screen); return; }
   switch (action) {
     case "notyet": notYet(); return;
+    case "checkupdates": void checkForUpdates(); return;
     case "telegram": toast(t("telegramNotSet")); return;
     case "github": window.open(GITHUB_URL, "_blank"); return;
     case "backup": {
@@ -820,7 +1472,12 @@ async function handleDialogConfirm(): Promise<void> {
     return;
   }
   state.dialog = null;
-  if (d.action === "resetdefaults") {
+  if (d.action === "openupdate") {
+    window.open(d.url ?? `${GITHUB_URL}/releases`, "_blank");
+    render();
+  } else if (d.action === "dismiss") {
+    render();
+  } else if (d.action === "resetdefaults") {
     await resetSettings();
     applyAppearance();
     toast(t("resetDone"));
@@ -843,6 +1500,7 @@ function bindCommon(): void {
     el.addEventListener("click", () => {
       const key = el.dataset.toggle ?? "";
       setSetting(key, !getBool(key));
+      if (key === "mtu_automatic_scan") toast(getBool(key) ? t("autoScanOn") : t("autoScanOff"));
       rerenderKeepScroll();
     }));
   document.querySelectorAll<HTMLElement>("[data-picker]").forEach((el) =>
@@ -935,7 +1593,17 @@ async function init(): Promise<void> {
     setLang((["en", "fa", "zh", "ru"] as Lang[]).includes(osLang) ? osLang : "en");
   }
   applyAppearance();
+  state.langPicker = !getBool("language_chosen");
   render();
+  // Opening overlay timing mirrors Android: 500ms in, 700ms grow,
+  // 300ms fade (showOpeningOverlay).
+  window.setTimeout(() => {
+    document.getElementById("splash")?.classList.add("splash-out");
+    window.setTimeout(() => {
+      state.splash = false;
+      document.getElementById("splash")?.remove();
+    }, 320);
+  }, 1250);
   void pollStatus();
 }
 

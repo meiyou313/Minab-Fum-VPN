@@ -19,6 +19,9 @@ export const GLOBAL_KEYS = new Set([
   "theme_mode",
   "sections_open",
   "log_wrap",
+  "traffic_month_bytes",
+  "traffic_month_key",
+  "identity_stored",
 ]);
 
 /** Defaults for profile keys (checklist §8 / Android enums) + globals. */
@@ -29,6 +32,9 @@ export const DEFAULTS: SettingsMap = {
   theme_mode: "dark",
   sections_open: { profile: true },
   log_wrap: true,
+  traffic_month_bytes: 0,
+  traffic_month_key: "",
+  identity_stored: {},
 
   default_protocol: "wireguard",
   tunnel_mode: "vpn",
@@ -77,6 +83,26 @@ export const DEFAULTS: SettingsMap = {
   shard_custom_cf_ip: "",
   smart_split_enabled: false,
   split_mode: "all",
+  split_apps: "[]",
+  mtu_masque: 0,
+  mtu_wireguard: 0,
+  mtu_wow: 0,
+  mtu_psiphon: 0,
+  mtu_tor: 0,
+  mtu_foxy: 0,
+  mtu_shard: 0,
+  warp_exit_mode_masque: "freedom",
+  warp_exit_mode_wireguard: "freedom",
+  warp_exit_mode_wow: "freedom",
+  warp_exit_custom_masque: "",
+  warp_exit_custom_wireguard: "",
+  warp_exit_custom_wow: "",
+  warp_exit_chain_mode: "v2ray-over-warp",
+  identity_method: "masque",
+  identity_strategy: "relay",
+  foxy_selected_country: "auto",
+  foxy_tls_split_mode: "OFF",
+  foxy_multiplex_streams: 32,
 };
 
 const LS_KEY = "minab-fum-vpn-settings";
