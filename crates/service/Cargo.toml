@@ -14,3 +14,29 @@ path = "src/main.rs"
 minab-fum-ipc = { path = "../ipc" }
 minab-fum-core = { path = "../core" }
 serde_json = { workspace = true }
+serde = { workspace = true }
+# Userspace TCP/IP stack for the Wintun<->SOCKS bridge (tun_bridge.rs).
+# Pinned to the same major line the vendored aether core uses, so the
+# API surface is the one already proven in third_party/aether.
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp"] }
+
+[target.'cfg(windows)'.dependencies]
+# Win32 bindings for the executors (pipe server, Wintun loader, IP
+# Helper routes/DNS, WFP kill switch, SCM). Feature list is kept to
+# exactly the surfaces those modules call.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+] }

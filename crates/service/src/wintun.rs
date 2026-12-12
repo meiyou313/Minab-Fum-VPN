@@ -7,14 +7,26 @@
 //! installer ship the exact signed DLL, and makes a missing/tampered
 //! DLL a clean startup error instead of a loader failure.
 //!
-//! Phase 2 status: the state machine and validation below are real;
-//! the actual DLL calls are **not** implemented (no vendored DLL, no
-//! Windows API binding yet), so [`WintunAdapter::open`] returns
-//! [`WintunError::NotImplemented`] on every platform. Nothing here
-//! creates an adapter or claims one exists.
+//! Phase 6 status: the dynamic loader is implemented —
+//! `LoadLibraryExW` on the `wintun.dll` beside the service exe
+//! (application-dir + System32 search only), every export resolved
+//! by name, adapter create/open with a pinned GUID, session
+//! start/end, and [`PacketIo`] over the session ring
+//! (`WintunReceivePacket`/`WintunAllocateSendPacket`+`WintunSendPacket`).
+//! The DLL itself is fetched pinned+hashed in CI packaging and is
+//! never committed (docs/wintun-licence.md); when it is absent,
+//! `open` fails with a clear [`WintunError::Dll`] and no adapter is
+//! claimed. Authenticode verification of the DLL before load is
+//! still pending (docs/windows-executors.md) — the install
+//! directory being admin-writable-only is the interim control.
+//! Nothing here has run on a real Windows machine yet.
 
+use std::ffi::c_void;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
+
+use crate::tun_bridge::PacketIo;
+use crate::win_util::{guid_parse, Guid};
 
 /// Adapter name shown in Windows network settings.
 pub const DEFAULT_ADAPTER_NAME: &str = "Minab Fum VPN";
@@ -32,7 +44,7 @@ pub const MAX_PACKET_SIZE: usize = 0xFFFF;
 
 /// Exports the dynamic loader must resolve from `wintun.dll`, in load
 /// order. Kept as data so the loader (and its tests) have one list.
-pub const REQUIRED_EXPORTS: [&str; 12] = [
+pub const REQUIRED_EXPORTS: [&str; 14] = [
     "WintunCreateAdapter",
     "WintunOpenAdapter",
     "WintunCloseAdapter",
@@ -45,7 +57,12 @@ pub const REQUIRED_EXPORTS: [&str; 12] = [
     "WintunGetReadWaitEvent",
     "WintunReceivePacket",
     "WintunReleaseReceivePacket",
+    "WintunAllocateSendPacket",
+    "WintunSendPacket",
 ];
+
+/// Pinned adapter GUID (stable NLA identity across reconnects).
+pub const DEFAULT_ADAPTER_GUID: &str = "7f3a2c10-4b5d-4e6f-8a9b-0c1d2e3f4051";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterConfig {
@@ -144,6 +161,43 @@ impl fmt::Display for WintunError {
 
 impl std::error::Error for WintunError {}
 
+/// Function-pointer table resolved from `wintun.dll` (the documented
+/// `wintun.h` API — the only surface the prebuilt-binaries licence
+/// permits). Handles are opaque pointers.
+struct WintunDll {
+    #[cfg(windows)]
+    module: *mut c_void,
+    create_adapter: unsafe extern "system" fn(*const u16, *const u16, *const Guid) -> *mut c_void,
+    open_adapter: unsafe extern "system" fn(*const u16, *const u16) -> *mut c_void,
+    close_adapter: unsafe extern "system" fn(*mut c_void),
+    #[allow(dead_code)]
+    delete_driver: unsafe extern "system" fn() -> i32,
+    get_adapter_luid: unsafe extern "system" fn(*mut c_void, *mut u64),
+    get_running_driver_version: unsafe extern "system" fn() -> u32,
+    #[allow(dead_code)]
+    set_logger: *const c_void,
+    start_session: unsafe extern "system" fn(*mut c_void, u32) -> *mut c_void,
+    end_session: unsafe extern "system" fn(*mut c_void),
+    get_read_wait_event: unsafe extern "system" fn(*mut c_void) -> *mut c_void,
+    receive_packet: unsafe extern "system" fn(*mut c_void, *mut u32) -> *mut u8,
+    release_receive_packet: unsafe extern "system" fn(*mut c_void, *const u8),
+    allocate_send_packet: unsafe extern "system" fn(*mut c_void, u32) -> *mut u8,
+    send_packet: unsafe extern "system" fn(*mut c_void, *const u8),
+}
+
+#[cfg(windows)]
+impl Drop for WintunDll {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            unsafe {
+                windows_sys::Win32::System::LibraryLoader::FreeLibrary(
+                    self.module as windows_sys::Win32::Foundation::HMODULE,
+                );
+            }
+        }
+    }
+}
+
 /// Adapter handle + lifecycle state machine.
 ///
 /// Transitions: `Closed --open--> Open --start_session-->
@@ -153,13 +207,26 @@ impl std::error::Error for WintunError {}
 pub struct WintunAdapter {
     config: AdapterConfig,
     state: AdapterState,
+    dll: Option<WintunDll>,
+    adapter: *mut c_void,
+    session: *mut c_void,
+    luid: Option<u64>,
 }
+
+// SAFETY: the adapter/session handles are uniquely owned by this
+// struct and only touched through &mut self; the pump thread may
+// own the whole adapter.
+unsafe impl Send for WintunAdapter {}
 
 impl WintunAdapter {
     pub fn new(config: AdapterConfig) -> Self {
         WintunAdapter {
             config,
             state: AdapterState::Closed,
+            dll: None,
+            adapter: std::ptr::null_mut(),
+            session: std::ptr::null_mut(),
+            luid: None,
         }
     }
 
@@ -171,9 +238,19 @@ impl WintunAdapter {
         &self.config
     }
 
-    /// Create/open the adapter. Phase 2: validates, then honestly
-    /// fails — the dynamic DLL loader and `WintunCreateAdapter` call
-    /// land with DLL vendoring (see docs/service-design.md).
+    /// Adapter LUID once open (route/WFP executors key on it).
+    pub fn luid(&self) -> Option<u64> {
+        self.luid
+    }
+
+    /// Running Wintun driver version, once the DLL is loaded.
+    pub fn driver_version(&self) -> Option<u32> {
+        self.dll
+            .as_ref()
+            .map(|dll| unsafe { (dll.get_running_driver_version)() })
+    }
+
+    /// Create/open the adapter via the dynamically loaded DLL.
     pub fn open(&mut self) -> Result<(), WintunError> {
         self.config.validate()?;
         if self.state != AdapterState::Closed {
@@ -183,14 +260,42 @@ impl WintunAdapter {
             )));
         }
         #[cfg(windows)]
-        return Err(WintunError::NotImplemented(
-            "wintun.dll is not vendored/loaded in this build; no adapter was created"
-                .to_string(),
-        ));
+        {
+            let dll = win::load_dll()?;
+            let pool = crate::win_util::wide(ADAPTER_POOL);
+            let name = crate::win_util::wide(&self.config.name);
+            let guid_text = self
+                .config
+                .guid
+                .clone()
+                .unwrap_or_else(|| DEFAULT_ADAPTER_GUID.to_string());
+            let guid = guid_parse(&guid_text).ok_or_else(|| {
+                WintunError::InvalidConfig(format!("bad adapter GUID {guid_text:?}"))
+            })?;
+            let mut adapter = unsafe {
+                (dll.create_adapter)(pool.as_ptr(), name.as_ptr(), &guid)
+            };
+            if adapter.is_null() {
+                // Adapter may already exist (previous run); open it.
+                adapter = unsafe { (dll.open_adapter)(pool.as_ptr(), name.as_ptr()) };
+            }
+            if adapter.is_null() {
+                return Err(WintunError::Os(crate::win_util::win::last_error(
+                    "WintunCreateAdapter/WintunOpenAdapter",
+                )));
+            }
+            let mut luid: u64 = 0;
+            unsafe { (dll.get_adapter_luid)(adapter, &mut luid) };
+            self.dll = Some(dll);
+            self.adapter = adapter;
+            self.luid = if luid == 0 { None } else { Some(luid) };
+            self.state = AdapterState::Open;
+            Ok(())
+        }
         #[cfg(not(windows))]
-        return Err(WintunError::NotImplemented(
+        Err(WintunError::NotImplemented(
             "Wintun is Windows-only; no adapter was created".to_string(),
-        ));
+        ))
     }
 
     pub fn start_session(&mut self) -> Result<(), WintunError> {
@@ -200,8 +305,17 @@ impl WintunAdapter {
                 self.state
             )));
         }
-        // Unreachable in phase 2 (open never succeeds), kept correct
-        // for when the loader lands.
+        let dll = self
+            .dll
+            .as_ref()
+            .ok_or_else(|| WintunError::InvalidState("DLL not loaded".to_string()))?;
+        let session = unsafe { (dll.start_session)(self.adapter, self.config.ring_capacity) };
+        if session.is_null() {
+            return Err(WintunError::Os(
+                "WintunStartSession returned NULL".to_string(),
+            ));
+        }
+        self.session = session;
         self.state = AdapterState::SessionActive;
         Ok(())
     }
@@ -213,13 +327,199 @@ impl WintunAdapter {
                 self.state
             )));
         }
+        if let Some(dll) = self.dll.as_ref() {
+            if !self.session.is_null() {
+                unsafe { (dll.end_session)(self.session) };
+            }
+        }
+        self.session = std::ptr::null_mut();
         self.state = AdapterState::Open;
         Ok(())
     }
 
+    /// Block until packets are readable or `timeout_ms` passes.
+    /// Returns true when the read event is signalled.
+    pub fn wait_readable(&self, timeout_ms: u32) -> bool {
+        #[cfg(windows)]
+        {
+            if let Some(dll) = self.dll.as_ref() {
+                if !self.session.is_null() {
+                    let event = unsafe { (dll.get_read_wait_event)(self.session) };
+                    if !event.is_null() {
+                        let result = unsafe {
+                            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                                event as windows_sys::Win32::Foundation::HANDLE,
+                                timeout_ms,
+                            )
+                        };
+                        return result == 0; // WAIT_OBJECT_0
+                    }
+                }
+            }
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = timeout_ms;
+            false
+        }
+    }
+
     /// Idempotent teardown; always ends `Closed`.
     pub fn close(&mut self) {
+        if self.state == AdapterState::SessionActive {
+            let _ = self.end_session();
+        }
+        if let Some(dll) = self.dll.as_ref() {
+            if !self.adapter.is_null() {
+                unsafe { (dll.close_adapter)(self.adapter) };
+            }
+        }
+        self.adapter = std::ptr::null_mut();
+        self.session = std::ptr::null_mut();
+        self.luid = None;
+        self.dll = None;
         self.state = AdapterState::Closed;
+    }
+}
+
+impl Drop for WintunAdapter {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl PacketIo for WintunAdapter {
+    fn wait_readable(&self, timeout_ms: u32) -> bool {
+        // Inherent method (Wintun read-wait event).
+        WintunAdapter::wait_readable(self, timeout_ms)
+    }
+
+    fn receive(&mut self) -> Option<Vec<u8>> {
+        let dll = self.dll.as_ref()?;
+        if self.session.is_null() {
+            return None;
+        }
+        let mut size: u32 = 0;
+        let packet = unsafe { (dll.receive_packet)(self.session, &mut size) };
+        if packet.is_null() || size == 0 {
+            return None;
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(packet, size as usize) }.to_vec();
+        unsafe { (dll.release_receive_packet)(self.session, packet) };
+        Some(bytes)
+    }
+
+    fn send(&mut self, packet: &[u8]) -> Result<(), String> {
+        let dll = self
+            .dll
+            .as_ref()
+            .ok_or_else(|| "wintun.dll not loaded".to_string())?;
+        if self.session.is_null() {
+            return Err("Wintun session not active".to_string());
+        }
+        if packet.len() > MAX_PACKET_SIZE {
+            return Err(format!("packet of {} bytes exceeds Wintun max", packet.len()));
+        }
+        let buffer =
+            unsafe { (dll.allocate_send_packet)(self.session, packet.len() as u32) };
+        if buffer.is_null() {
+            return Err("WintunAllocateSendPacket returned NULL (ring full?)".to_string());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(packet.as_ptr(), buffer, packet.len());
+            (dll.send_packet)(self.session, buffer);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+
+    use super::{WintunDll, WintunError, REQUIRED_EXPORTS};
+    use crate::win_util::win::last_error;
+    use crate::win_util::wide;
+
+    /// `wintun.dll` beside the service executable — never PATH,
+    /// never the current directory.
+    fn dll_path() -> Result<PathBuf, WintunError> {
+        let exe = std::env::current_exe()
+            .map_err(|e| WintunError::Dll(format!("current_exe: {e}")))?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| WintunError::Dll("service exe has no directory".into()))?;
+        Ok(dir.join("wintun.dll"))
+    }
+
+    pub fn load_dll() -> Result<WintunDll, WintunError> {
+        let path = dll_path()?;
+        if !path.is_file() {
+            return Err(WintunError::Dll(format!(
+                "{} not found; the signed wintun.dll ships beside the                  service in the installer (fetched pinned in CI,                  docs/wintun-licence.md) — no adapter was created",
+                path.display()
+            )));
+        }
+        let path_wide = wide(&path.to_string_lossy());
+        let module = unsafe {
+            LoadLibraryExW(
+                windows_sys::core::PCWSTR(path_wide.as_ptr()),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return Err(WintunError::Dll(last_error("LoadLibraryExW(wintun.dll)")));
+        }
+        // Resolve every required export by name; a missing one is a
+        // clean error naming it, never a null call.
+        let mut resolved: Vec<*const c_void> = Vec::new();
+        for name in REQUIRED_EXPORTS {
+            let cname = std::ffi::CString::new(name).unwrap();
+            let proc = unsafe {
+                GetProcAddress(module, windows_sys::core::PCSTR(cname.as_ptr() as *const u8))
+            };
+            match proc {
+                Some(f) => resolved.push(f as *const c_void),
+                None => {
+                    unsafe {
+                        windows_sys::Win32::System::LibraryLoader::FreeLibrary(module);
+                    }
+                    return Err(WintunError::Dll(format!(
+                        "wintun.dll is missing required export {name}"
+                    )));
+                }
+            }
+        }
+        // SAFETY: exports resolved above in REQUIRED_EXPORTS order;
+        // signatures are the documented wintun.h prototypes.
+        unsafe {
+            Ok(WintunDll {
+                module: module as *mut c_void,
+                create_adapter: std::mem::transmute(resolved[0]),
+                open_adapter: std::mem::transmute(resolved[1]),
+                close_adapter: std::mem::transmute(resolved[2]),
+                delete_driver: std::mem::transmute(resolved[3]),
+                get_adapter_luid: std::mem::transmute(resolved[4]),
+                get_running_driver_version: std::mem::transmute(resolved[5]),
+                set_logger: resolved[6],
+                start_session: std::mem::transmute(resolved[7]),
+                end_session: std::mem::transmute(resolved[8]),
+                get_read_wait_event: std::mem::transmute(resolved[9]),
+                receive_packet: std::mem::transmute(resolved[10]),
+                release_receive_packet: std::mem::transmute(resolved[11]),
+                allocate_send_packet: std::mem::transmute(resolved[12]),
+                send_packet: std::mem::transmute(resolved[13]),
+            })
+        }
     }
 }
 
@@ -243,9 +543,15 @@ mod tests {
 
     #[test]
     fn open_fails_honestly_and_state_stays_closed() {
+        // Non-Windows: NotImplemented. Windows without the shipped
+        // DLL beside the test exe: a clear Dll error. Either way no
+        // adapter is claimed.
         let mut adapter = WintunAdapter::new(AdapterConfig::default());
         let err = adapter.open().unwrap_err();
-        assert!(matches!(err, WintunError::NotImplemented(_)));
+        assert!(matches!(
+            err,
+            WintunError::NotImplemented(_) | WintunError::Dll(_) | WintunError::Os(_)
+        ));
         assert_eq!(adapter.state(), AdapterState::Closed);
         assert!(adapter.start_session().is_err());
         adapter.close();

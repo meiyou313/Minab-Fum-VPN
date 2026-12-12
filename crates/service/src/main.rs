@@ -7,15 +7,20 @@
 //! The Tauri UI talks to it over a local named pipe; it never elevates
 //! the UI itself.
 //!
-//! Phase 2 status — implemented: IPC protocol handling and the service
-//! state machine (exercisable via `--console`), route/DNS transaction
-//! logic, kill-switch and split-tunnel filter-spec generation, Wintun
-//! adapter state machine. Not yet implemented (honest errors, no fake
-//! success): the named-pipe server transport, Wintun DLL loading,
-//! route/DNS/WFP OS executors, Windows service install/uninstall, and
-//! every tunnel engine (Connect returns `NotImplemented`).
+//! Phase 6 status — implemented: named-pipe IPC server with
+//! same-user ACL, Wintun dynamic loader + session PacketIo, IP
+//! Helper route/DNS executor with crash-recovery persistence, WFP
+//! kill-switch session + watchdog + intent re-arm, SCM
+//! install/uninstall + service dispatcher, smoltcp TUN bridge.
+//! Still pending (honest errors, no fake success): wiring the
+//! adapter/routes/bridge into the connect path, split-tunnel
+//! enforcement, and every engine gap recorded in PARITY.md. Nothing
+//! has run on a real Windows machine yet.
 
 mod chain;
+mod routes_win;
+mod service_install;
+mod win_util;
 mod dns_tunnel_transport;
 mod foxy_transport;
 mod shard_transport;
@@ -29,7 +34,6 @@ mod tun_bridge;
 // Phase 2: these modules are implemented logic awaiting their OS
 // executors; nothing calls them yet, hence allow(dead_code) until the
 // connect path wires them in. Their unit tests exercise them.
-#[allow(dead_code)]
 mod killswitch;
 #[allow(dead_code)]
 mod routes;
@@ -82,12 +86,12 @@ USAGE:
 
 MODES:
     --service     Serve the named-pipe IPC endpoint (default; run by
-                  the Windows Service Control Manager). Not yet
-                  implemented: exits with an explanatory error.
+                  the Windows Service Control Manager, or directly
+                  from an elevated console).
     --console     Serve the same IPC protocol (newline-delimited
                   JSON) over stdin/stdout, for development/testing.
-    --install     Install as a Windows service. Not yet implemented.
-    --uninstall   Remove the Windows service. Not yet implemented.
+    --install     Install as a Windows service (needs Administrator).
+    --uninstall   Remove the Windows service (needs Administrator).
     --help        Show this text.
     --version     Show the version.
 ";
@@ -107,28 +111,60 @@ fn main() -> ExitCode {
             eprintln!("minab-fum-service: unknown argument {arg:?}\n\n{USAGE}");
             ExitCode::from(2)
         }
-        Mode::Install => {
-            eprintln!(
-                "minab-fum-service: --install is not implemented yet; \
-                 no Windows service was registered. \
-                 (Design: docs/service-design.md)"
-            );
-            ExitCode::from(2)
-        }
-        Mode::Uninstall => {
-            eprintln!(
-                "minab-fum-service: --uninstall is not implemented yet; \
-                 nothing was removed. (Design: docs/service-design.md)"
-            );
-            ExitCode::from(2)
-        }
-        Mode::Service => match ipc_server::run_named_pipe_server() {
-            Ok(()) => ExitCode::SUCCESS,
+        Mode::Install => match service_install::install() {
+            Ok(message) => {
+                println!("minab-fum-service: {message}");
+                ExitCode::SUCCESS
+            }
             Err(message) => {
-                eprintln!("minab-fum-service: {message}");
+                eprintln!("minab-fum-service: install failed: {message}");
                 ExitCode::FAILURE
             }
         },
+        Mode::Uninstall => match service_install::uninstall() {
+            Ok(message) => {
+                println!("minab-fum-service: {message}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("minab-fum-service: uninstall failed: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Mode::Service => {
+            // Crash recovery before accepting connects: roll back a
+            // leftover route/DNS plan, re-arm kill-switch intent.
+            let state = std::sync::Arc::new(std::sync::Mutex::new(
+                ServiceState::new(),
+            ));
+            {
+                let mut executor = routes_win::platform_executor();
+                match routes_win::recover_persisted_plan(executor.as_mut()) {
+                    Ok(Some(note)) => {
+                        if let Ok(mut guard) = state.lock() {
+                            guard.log("warn", note);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!(
+                        "minab-fum-service: route-plan recovery failed: {e}"
+                    ),
+                }
+            }
+            if let Ok(mut guard) = state.lock() {
+                guard.recover_kill_switch();
+            }
+            let serve_state = std::sync::Arc::clone(&state);
+            match service_install::run_service_mode(move || {
+                ipc_server::run_named_pipe_server(serve_state)
+            }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("minab-fum-service: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Mode::Console => {
             eprintln!(
                 "minab-fum-service {} — console IPC mode (newline JSON on stdin/stdout); \

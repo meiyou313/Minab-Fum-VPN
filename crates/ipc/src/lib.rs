@@ -15,6 +15,8 @@
 //! SYSTEM. The protocol itself carries no credentials and no secrets;
 //! identity material never crosses IPC.
 
+pub mod client;
+
 use std::io::{self, BufRead};
 
 use minab_fum_core::CoreConfig;

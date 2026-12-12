@@ -25,7 +25,9 @@
 use std::fmt;
 use std::net::IpAddr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpNet {
     pub addr: IpAddr,
     pub prefix: u8,
@@ -56,7 +58,7 @@ impl fmt::Display for IpNet {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteChange {
     pub destination: IpNet,
     /// `None` = on-link (tunnel interface).
@@ -65,7 +67,7 @@ pub struct RouteChange {
     pub metric: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsChange {
     pub interface_index: u32,
     pub servers: Vec<IpAddr>,
@@ -75,7 +77,7 @@ pub struct DnsChange {
 }
 
 /// A complete, ordered set of changes for one connect.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RoutePlan {
     /// Host routes keeping endpoint traffic on the physical network.
     pub bypass: Vec<RouteChange>,
@@ -277,6 +279,13 @@ impl RouteTransaction {
 
     pub fn applied_count(&self) -> usize {
         self.applied.len()
+    }
+
+    /// Crash recovery: pretend the whole plan was applied so
+    /// `rollback` undoes every step. Safe because the Windows
+    /// executor's delete/restore operations are idempotent.
+    pub fn mark_all_applied(&mut self) {
+        self.applied = self.plan.steps();
     }
 
     /// Rollback steps in the order they must run (reverse of apply).

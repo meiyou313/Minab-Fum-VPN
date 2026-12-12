@@ -1,11 +1,15 @@
 # Windows service design — Minab Fum VPN
 
-Status: phase 3b. Implemented code is in `crates/ipc`, `crates/core` and
-`crates/service`; this document records the decisions and the parts
-that are designed but **not yet implemented**. Nothing in this build
-creates a tunnel, an adapter, a route, or a firewall filter, and the
-service says so in every response (no fake connected / fake kill
-switch states).
+Status: phase 6. The executors designed here are implemented in
+code (named-pipe server + ACL, Wintun loader, IP Helper route/DNS,
+WFP kill switch, SCM install/dispatcher, smoltcp bridge) — see
+`docs/windows-executors.md` for the real-vs-skeleton table and the
+verification checklist. Nothing has run on a real Windows machine
+yet, the connect path does not yet orchestrate
+adapter→routes→bridge, and the service still never reports fake
+connected / fake kill-switch states. The sections below remain the
+design record; where they say "not yet implemented", phase 6 has
+since implemented it unless windows-executors.md lists it as a gap.
 
 ## Shape
 

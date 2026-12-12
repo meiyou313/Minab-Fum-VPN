@@ -1,22 +1,25 @@
 //! Service state machine: handles IPC requests, owns the log ring and
 //! the reported [`TunnelStatus`].
 //!
-//! Phase 2 honesty contract: no core engine is integrated yet, so
-//! `Connect` validates the config, records the attempt in the log and
-//! returns a structured `NotImplemented` error. The status stays
-//! `Disconnected` — never `Connecting`/`Connected` for a tunnel that
-//! does not exist. Likewise `SetKillSwitch` records the desired state
-//! but reports `kill_switch_enforced: false` and errors, because no
-//! WFP filters are installed yet.
+//! Honesty contract: `Connected` is only reported after a transport
+//! proves traffic, and `kill_switch_enforced` is only true while a
+//! WFP session is actually installed (phase 6). Toggling the kill
+//! switch while disconnected records + persists the intent (armed);
+//! filters install when a tunnel is up (or on service-start
+//! recovery), never as a fake claim.
 
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use minab_fum_core::{
-    transport_for, CoreConfig, StatusEvent, Transport, TransportError,
+    transport_for, CoreConfig, StatusEvent, Transport, TransportError, TunnelMode,
 };
 
 use crate::chain::ChainTransport;
+use crate::killswitch::{
+    generate_filters, load_intent, save_intent, watchdog_decide, KillSwitchConfig,
+    KillSwitchIntent, KillSwitchSession, WatchdogAction,
+};
 use crate::dns_tunnel_transport::{DnsTunnelPaths, DnsTunnelTransport, LanternTransport};
 use crate::foxy_transport::{FoxyPaths, FoxyTransport};
 use crate::shard_transport::{ShardPaths, ShardTransport};
@@ -38,6 +41,11 @@ pub struct ServiceState {
     #[allow(dead_code)]
     last_config: Option<CoreConfig>,
     transport: Option<Box<dyn Transport>>,
+    /// Installed WFP session, when the kill switch is enforced.
+    kill_switch_session: Option<KillSwitchSession>,
+    /// Wintun adapter LUID once the connect path creates it; the
+    /// kill-switch TUN permit keys on it.
+    tun_luid: Option<u64>,
     logs: VecDeque<LogEntry>,
     next_seq: u64,
 }
@@ -54,13 +62,19 @@ impl ServiceState {
             status: TunnelStatus::default(),
             last_config: None,
             transport: None,
+            kill_switch_session: None,
+            tun_luid: None,
             logs: VecDeque::new(),
             next_seq: 1,
         };
+        // Restore persisted kill-switch intent (desired only;
+        // enforcement re-arms via recover_kill_switch in service
+        // mode, so constructing state never blocks traffic).
+        state.status.kill_switch_desired = load_intent().desired;
         state.log(
             "info",
             format!(
-                "minab-fum-service {} started (phase 3b: WARP-family core sidecar supervised when present)",
+                "minab-fum-service {} started (phase 6: named-pipe IPC, Wintun/routes/DNS/WFP executors)",
                 env!("CARGO_PKG_VERSION")
             ),
         );
@@ -176,6 +190,33 @@ impl ServiceState {
                 self.transport = Some(transport);
                 self.status.state = TunnelState::Connecting;
                 self.status.message = None;
+                if self.status.kill_switch_desired {
+                    save_intent(KillSwitchIntent {
+                        desired: true,
+                        allow_lan: load_intent().allow_lan,
+                    });
+                    // Install now only when the TUN permit can be
+                    // included (adapter known) or in SOCKS mode
+                    // (no TUN to permit). Otherwise filters would
+                    // block the tunnel itself; stay armed-pending
+                    // and say so.
+                    let socks_mode = self
+                        .last_config
+                        .as_ref()
+                        .map(|c| c.tunnel_mode == TunnelMode::Socks)
+                        .unwrap_or(false);
+                    if self.tun_luid.is_some() || socks_mode {
+                        if let Err(message) = self.install_kill_switch() {
+                            self.log("error", message);
+                        }
+                    } else {
+                        self.log(
+                            "warn",
+                            "kill switch armed but not enforced yet:                              Wintun adapter LUID unknown (connect path                              wiring pending); traffic is NOT being blocked"
+                                .to_string(),
+                        );
+                    }
+                }
                 Response::Status {
                     status: self.status.clone(),
                 }
@@ -203,10 +244,22 @@ impl ServiceState {
         if let Some(mut transport) = self.transport.take() {
             let _ = transport.stop();
         }
+        // Watchdog: filters come down only when the user does not
+        // want the kill switch; desired + disconnect stays armed.
+        let action = watchdog_decide(
+            self.status.kill_switch_desired,
+            self.kill_switch_session.is_some(),
+            false,
+            true,
+        );
+        if action == WatchdogAction::Remove {
+            self.remove_kill_switch();
+        }
         let was = self.status.state;
         self.status = TunnelStatus {
             protocol: self.status.protocol.clone(),
             kill_switch_desired: self.status.kill_switch_desired,
+            kill_switch_enforced: self.kill_switch_session.is_some(),
             ..TunnelStatus::default()
         };
         self.log(
@@ -220,17 +273,108 @@ impl ServiceState {
 
     fn set_kill_switch(&mut self, enabled: bool) -> Response {
         self.status.kill_switch_desired = enabled;
-        // WFP enforcement is designed (killswitch module) but not
-        // installed yet. Recording the desire while claiming
-        // enforcement would be a fake safety state, so error honestly
-        // and keep kill_switch_enforced false.
-        self.status.kill_switch_enforced = false;
-        let message = format!(
-            "kill switch desired state recorded ({enabled}), but WFP enforcement \
-             is not implemented in this build; traffic is NOT being blocked"
+        save_intent(KillSwitchIntent {
+            desired: enabled,
+            allow_lan: load_intent().allow_lan,
+        });
+        if !enabled {
+            self.remove_kill_switch();
+            self.log("info", "kill switch off; WFP filters removed".to_string());
+            return Response::Status {
+                status: self.status.clone(),
+            };
+        }
+        let tunnel_up = matches!(
+            self.status.state,
+            TunnelState::Connecting | TunnelState::Connected | TunnelState::Degraded
         );
-        self.log("warn", message.clone());
-        Response::error(ErrorCode::NotImplemented, message)
+        if tunnel_up && self.tun_luid.is_some() {
+            match self.install_kill_switch() {
+                Ok(()) => Response::Status {
+                    status: self.status.clone(),
+                },
+                Err(message) => {
+                    self.log("error", message.clone());
+                    Response::error(ErrorCode::Internal, message)
+                }
+            }
+        } else {
+            // Armed: intent persisted, filters install on connect /
+            // service-start recovery. Enforced stays honestly false.
+            self.status.kill_switch_enforced =
+                self.kill_switch_session.is_some();
+            let message = "kill switch armed: intent saved; WFP filters                            install when the tunnel is up (traffic is not                            being blocked yet)"
+                .to_string();
+            self.log("info", message.clone());
+            self.status.message = Some(message);
+            Response::Status {
+                status: self.status.clone(),
+            }
+        }
+    }
+
+    /// Record the Wintun adapter LUID from the connect path.
+    pub fn set_tun_luid(&mut self, luid: Option<u64>) {
+        self.tun_luid = luid;
+    }
+
+    fn install_kill_switch(&mut self) -> Result<(), String> {
+        if self.kill_switch_session.is_some() {
+            self.status.kill_switch_enforced = true;
+            return Ok(());
+        }
+        let service_exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "minab-fum-service.exe".to_string());
+        let config = KillSwitchConfig {
+            enabled: true,
+            allow_lan: load_intent().allow_lan,
+        };
+        let filters = generate_filters(&config, &service_exe, self.tun_luid);
+        match KillSwitchSession::install(&filters) {
+            Ok(session) => {
+                let count = session.filter_count();
+                self.kill_switch_session = Some(session);
+                self.status.kill_switch_enforced = true;
+                self.log(
+                    "info",
+                    format!("kill switch enforced: {count} WFP filters installed"),
+                );
+                Ok(())
+            }
+            Err(message) => {
+                self.status.kill_switch_enforced = false;
+                Err(format!(
+                    "kill switch could not be enforced: {message};                      traffic is NOT being blocked"
+                ))
+            }
+        }
+    }
+
+    fn remove_kill_switch(&mut self) {
+        if let Some(session) = self.kill_switch_session.take() {
+            session.remove();
+        }
+        self.status.kill_switch_enforced = false;
+    }
+
+    /// Service-start recovery: re-arm persisted kill-switch intent
+    /// before accepting connects (docs/service-design.md). Called
+    /// only in service mode, never from `new()`/console/tests, so
+    /// merely constructing state cannot block a developer machine.
+    pub fn recover_kill_switch(&mut self) {
+        let intent = load_intent();
+        self.status.kill_switch_desired = intent.desired;
+        if intent.desired && self.kill_switch_session.is_none() {
+            match self.install_kill_switch() {
+                Ok(()) => self.log(
+                    "warn",
+                    "kill switch re-armed from persisted intent after restart"
+                        .to_string(),
+                ),
+                Err(message) => self.log("error", message),
+            }
+        }
     }
 
     /// Fold the transport's polled status into the reported status.
@@ -324,11 +468,28 @@ mod tests {
 
     #[test]
     fn kill_switch_is_not_faked() {
+        // Point intent persistence at a temp dir so the test does
+        // not touch real state.
+        let _guard = crate::routes_win::STATE_DIR_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "minab-fum-state-test-{}",
+            std::process::id()
+        ));
+        std::env::set_var("MINAB_FUM_STATE_DIR", &dir);
         let mut state = ServiceState::new();
         let response = state.handle(Request::SetKillSwitch { enabled: true });
-        assert!(response.is_error());
+        // Armed while disconnected: desired + persisted, but never
+        // claimed enforced without installed WFP filters.
+        assert!(!response.is_error());
         assert!(state.status().kill_switch_desired);
         assert!(!state.status().kill_switch_enforced);
+        assert!(load_intent().desired);
+        let response = state.handle(Request::SetKillSwitch { enabled: false });
+        assert!(!response.is_error());
+        assert!(!state.status().kill_switch_desired);
+        assert!(!load_intent().desired);
+        std::env::remove_var("MINAB_FUM_STATE_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

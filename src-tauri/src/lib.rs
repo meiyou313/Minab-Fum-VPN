@@ -208,7 +208,11 @@ fn default_settings() -> Map<String, Value> {
 }
 
 /// Connection state reported to the frontend. Mirrors the Android
-/// `TunnelStatus` states; this phase only ever reports `Disconnected`.
+/// `TunnelStatus` states. Phase 6: read from the privileged service
+/// over the named pipe when it is running; when the service is
+/// absent the honest disconnected state is reported with
+/// `service_available: false` so the UI can offer install/repair
+/// instead of pretending.
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelStatus {
@@ -222,10 +226,41 @@ pub struct TunnelStatus {
     pub up_bps: u64,
     pub session_down_bytes: u64,
     pub session_up_bytes: u64,
+    pub kill_switch_desired: bool,
+    pub kill_switch_enforced: bool,
+    pub service_available: bool,
+    pub message: Option<String>,
 }
 
 #[tauri::command]
 fn tunnel_status(state: State<'_, AppState>) -> TunnelStatus {
+    // Real status from the service when reachable.
+    if let Ok(service_status) = minab_fum_ipc::client::status() {
+        let state_name = match service_status.state {
+            minab_fum_ipc::TunnelState::Disconnected => "disconnected",
+            minab_fum_ipc::TunnelState::Connecting => "connecting",
+            minab_fum_ipc::TunnelState::Connected => "connected",
+            minab_fum_ipc::TunnelState::Degraded => "degraded",
+            minab_fum_ipc::TunnelState::Failed => "failed",
+        };
+        return TunnelStatus {
+            state: state_name.into(),
+            protocol: service_status.protocol,
+            exit_ip: service_status.exit_ip,
+            exit_country: service_status.exit_country,
+            latency_ms: service_status.latency_ms,
+            session_secs: service_status.session_secs,
+            down_bps: service_status.down_bps,
+            up_bps: service_status.up_bps,
+            session_down_bytes: service_status.session_down_bytes,
+            session_up_bytes: service_status.session_up_bytes,
+            kill_switch_desired: service_status.kill_switch_desired,
+            kill_switch_enforced: service_status.kill_switch_enforced,
+            service_available: true,
+            message: service_status.message,
+        };
+    }
+    // Service absent: honest disconnected, protocol from settings.
     let stored = state.read_stored();
     let profile = stored
         .get("active_profile")
@@ -252,6 +287,130 @@ fn tunnel_status(state: State<'_, AppState>) -> TunnelStatus {
         up_bps: 0,
         session_down_bytes: 0,
         session_up_bytes: 0,
+        kill_switch_desired: false,
+        kill_switch_enforced: false,
+        service_available: false,
+        message: Some(
+            "Minab Fum VPN service is not installed or not running".into(),
+        ),
+    }
+}
+
+/// Service presence/version for the repair flow: `Ping` over IPC.
+/// Returns the service version, or an honest error when absent.
+#[tauri::command]
+fn service_version() -> Result<String, String> {
+    let (protocol_version, service_version) =
+        minab_fum_ipc::client::ping().map_err(|e| e.to_string())?;
+    if protocol_version != minab_fum_ipc::PROTOCOL_VERSION {
+        return Err(format!(
+            "service protocol v{protocol_version} does not match app              v{}; reinstall/repair the service",
+            minab_fum_ipc::PROTOCOL_VERSION
+        ));
+    }
+    Ok(service_version)
+}
+
+/// Install/repair the Windows service via one UAC elevation: runs
+/// `minab-fum-service.exe --install` (beside the app exe) with the
+/// `runas` verb and waits for its exit code. The app itself never
+/// elevates and never writes service registration directly.
+#[tauri::command]
+fn install_service_elevated() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        win_elevate::run_service_elevated("--install")
+    }
+    #[cfg(not(windows))]
+    {
+        Err("service install is Windows-only".to_string())
+    }
+}
+
+/// Remove the Windows service via one UAC elevation (`--uninstall`).
+#[tauri::command]
+fn uninstall_service_elevated() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        win_elevate::run_service_elevated("--uninstall")
+    }
+    #[cfg(not(windows))]
+    {
+        Err("service uninstall is Windows-only".to_string())
+    }
+}
+
+#[cfg(windows)]
+mod win_elevate {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn run_service_elevated(arg: &str) -> Result<String, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| "app exe has no directory".to_string())?;
+        let service_exe = dir.join("minab-fum-service.exe");
+        if !service_exe.is_file() {
+            return Err(format!(
+                "{} not found beside the app; reinstall Minab Fum VPN",
+                service_exe.display()
+            ));
+        }
+        let verb = wide("runas");
+        let file = wide(&service_exe.to_string_lossy());
+        let params = wide(arg);
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = windows_sys::core::PCWSTR(verb.as_ptr());
+        info.lpFile = windows_sys::core::PCWSTR(file.as_ptr());
+        info.lpParameters = windows_sys::core::PCWSTR(params.as_ptr());
+        info.nShow = SW_HIDE;
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            if code == windows_sys::Win32::Foundation::ERROR_CANCELLED {
+                return Err(
+                    "Administrator approval was declined; the service                      was not changed"
+                        .to_string(),
+                );
+            }
+            return Err(format!(
+                "could not start elevated service helper: Win32 error {code:?}"
+            ));
+        }
+        if info.hProcess.is_null() {
+            return Err("elevated helper started without a process handle".into());
+        }
+        unsafe {
+            WaitForSingleObject(info.hProcess, INFINITE);
+        }
+        let mut exit_code: u32 = 1;
+        let ok = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
+        unsafe {
+            CloseHandle(info.hProcess);
+        }
+        if ok == 0 {
+            return Err("could not read elevated helper exit code".into());
+        }
+        if exit_code != 0 {
+            return Err(format!(
+                "service helper {arg} failed with exit code {exit_code}"
+            ));
+        }
+        Ok(format!("service helper {arg} completed"))
     }
 }
 
@@ -562,6 +721,9 @@ pub fn run() {
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             tunnel_status,
+            service_version,
+            install_service_elevated,
+            uninstall_service_elevated,
             get_settings,
             set_setting,
             save_settings,
