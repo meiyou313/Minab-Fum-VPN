@@ -591,7 +591,7 @@ pub fn handle_identity_action(action: IdentityAction) -> Response {
 // ---------------------------------------------------------------------
 
 #[cfg(windows)]
-mod win_crypto {
+pub(crate) mod win_crypto {
     use std::ffi::c_void;
 
     use crate::win_util::wide;
