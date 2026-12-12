@@ -40,9 +40,17 @@ and server versions must match.
    local SOCKS5 on 1824 into the TUN bridge. One codebase could
    serve all three labels (Cotten compatibility), but ship each
    label's own pinned engine to avoid silent protocol drift.
-2. **dnstt family** (DNSTT/VayDNS/NoizDNS): sidecar argv
-   (`-udp resolver:53 -pubkey HEX domain 127.0.0.1:1824`) or
-   VayDNS library embedding. These forward TCP only — pair with
+2. **dnstt family** (DNSTT/VayDNS/NoizDNS): sidecar argv.
+   Verified against upstream docs/source 2026-12-12: stock
+   dnstt-client takes exactly one of `-udp ADDR` / `-doh URL` /
+   `-dot ADDR` plus `-pubkey HEX DOMAIN LOCALADDR` (64-hex key;
+   no `-max-qname-len`/`-record-type`/rate flag — Go exits on
+   unknown flags, so those settings are refused for DNSTT and
+   only emitted for VayDNS, whose `-record-type` values are
+   lowercase `txt/null/cname/a/aaaa/mx/ns/srv/caa` and which adds
+   `-rps`). Plain TCP DNS does not exist in this lineage and is
+   refused; DoH resolver entries are https URLs, DoT entries
+   host[:port] (default 853). These forward TCP only — pair with
    SSH (+SSH variants) or a server-side SOCKS for general use.
    NoizDNS: **do not vendor** until the submodule origin/licence
    is inspected; label exists in UI/settings, transport reports
@@ -64,8 +72,18 @@ and server versions must match.
    trade-off in UI/docs. Not yet live-tested against a real
    soar-server; the data-plane probe gates Connected.
 4. **+SSH**: SSH dynamic forward (SOCKS on 1825) through the
-   tunnel endpoint; key-based auth only, host-key pinning,
-   passwords never stored in settings.
+   tunnel endpoint; key-based auth only (service-owned
+   `dns-tunnel/ssh_key`, refused honestly when absent),
+   passwords never stored in settings. Host-key verification is
+   real: `ssh-keyscan` through the tunnel, fingerprint checked
+   against the settings pin when supplied, otherwise a TOFU pin
+   persisted in `dns-tunnel/ssh_host_key.pin` (the tunnel leg is
+   already authenticated by the engine server key; later connects
+   are strictly verified, mismatch is a hard failure), then
+   `ssh.exe -o StrictHostKeyChecking=yes` against a
+   service-owned known_hosts. A UI field for the fingerprint
+   pin + key provisioning is still missing (settings keys
+   `dns_tunnel_ssh_host_key` etc. are not projected yet).
 5. **Connected** only after a real data-plane probe through the
    tunnel SOCKS (same rule as every transport).
 
@@ -143,6 +161,36 @@ Two generations must not be confused (research 2026-12-12):
   transport in `crates/service/src/dns_tunnel_transport.rs`
   (daemon+CLI supervision, honest missing-engine/Pro gates).
 
+## Transport support matrix (verified 2026-12-12)
+
+| Method | UDP | TCP | DoH | DoT | Resolvers required |
+|---|---|---|---|---|---|
+| MasterDNS / StormDNS | yes | refused | refused | refused | yes (client_resolvers.txt) |
+| CottenDNS | `RESOLVER_TRANSPORT` udp/tcp/doh/dot (DoT/DoH need matching server listener + verifiable cert) | | | | yes |
+| DNSTT / VayDNS | `-udp` | refused (no such mode) | `-doh URL` | `-dot host:853` | no (default resolver) |
+| Soar | yes | yes (`-tcp only`) | refused | refused | no (seeds + discovery) |
+
+Unsupported combinations and VayDNS-only advanced fields
+(max QNAME / record type / rate) on other methods are refused
+in `validate_for_connect()` instead of being silently ignored
+or crashing the engine; the lenient `validate()` stays shape-only
+so stale DNS settings cannot block other protocols. Master-lineage
+TOML explicitly disables SOCKS auth, the local DNS listener and
+(Storm/Cotten) the local HTTP API whose sample default is on
+(:9157); `-config` + `-resolvers` pin both generated files
+(flags verified in Master/Storm READMEs; Cotten is the Storm
+fork). The transport refuses to start if loopback 1824/1825 is
+already taken (no false-positive probe), logs engine output to
+`dns-tunnel/engine.log`, and Connected still requires the
+data-plane probe with both engine and ssh children alive.
+
+Packaging: engine fetch is atomic + PE-magic-checked with
+licence notices staged for every engine (including bare-exe
+VayDNS and source-built DNSTT); `stage_packaging.py` removes
+stale pre-staged payloads when an explicit source is missing
+instead of shipping a previous build, and `ci_sidecars.py`
+deletes stale optional sidecars before rebuilding them.
+
 ## Implemented in phase 5
 
 - `crates/core/src/dns_tunnel.rs`: 11-method enum, settings model,
@@ -159,11 +207,14 @@ Two generations must not be confused (research 2026-12-12):
 
 ## Not yet / decisions
 
-- Engine sidecar builds in CI (Go toolchain, pinned commits +
-  hashes, licence notices) and supervisor spawn/probe wiring.
+- Live Windows/operator-server test of every engine (argv/config
+  verified against upstream docs, not yet against real servers;
+  Cotten `-resolvers`/`API_ENABLED` and Master unknown-TOML-key
+  tolerance assumed from lineage).
 - Soar live test against an operator soar-server (wrapper built
   in CI, argv wired); NoizDNS licence inspection.
-- SSH chaining implementation (key storage, host-key pin UX).
+- SSH key provisioning + fingerprint-pin UI (transport pinning
+  implemented; see +SSH above).
 - Lantern: permission decision (opt-in flag above), then opt-in CI
   build (Go 1.26.10) + Windows run spike: novpn SOCKS semantics,
   smart-routing, `Version=dev` config acceptance, official-install

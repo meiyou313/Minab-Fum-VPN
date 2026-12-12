@@ -1010,6 +1010,20 @@ pub(crate) mod win_crypto {
     }
 }
 
+/// Off-Windows stub: DPAPI does not exist there, so token storage
+/// fails honestly instead of silently storing plaintext. This also
+/// keeps the service crate compiling/testing on Linux CI/dev boxes.
+#[cfg(not(windows))]
+pub(crate) mod win_crypto {
+    pub fn dpapi_protect(_plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        Err("DPAPI token storage is Windows-only; nothing was stored".to_string())
+    }
+
+    pub fn dpapi_unprotect(_protected: &[u8]) -> Result<Vec<u8>, String> {
+        Err("DPAPI token storage is Windows-only; nothing was read".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -24,7 +24,7 @@ use minab_fum_ipc::{
     PROTOCOL_VERSION,
 };
 
-use crate::chain::ChainTransport;
+use crate::chain::{ChainOuter, ChainTransport};
 use crate::dns_tunnel_transport::{DnsTunnelPaths, DnsTunnelTransport, LanternTransport};
 use crate::foxy_transport::{FoxyPaths, FoxyTransport};
 use crate::killswitch::{
@@ -44,7 +44,9 @@ use crate::routes_win::{
     rollback_persisted, set_adapter_address, set_adapter_mtu, DefaultRoute,
 };
 use crate::shard_transport::{ShardPaths, ShardTransport};
-use crate::split_tunnel::{app_filter_specs, SplitMode, SplitTunnelConfig};
+use crate::split_tunnel::{
+    app_filter_specs, dns_leak_note, routing_guarantee, SplitMode, SplitTunnelConfig,
+};
 use crate::supervisor::{SidecarPaths, SidecarTransport};
 use crate::tor_transport::{TorPaths, TorTransport};
 use crate::tun_bridge::{BridgeConfig, BridgeEngine};
@@ -424,6 +426,15 @@ impl ServiceState {
     }
 
     fn make_transport(config: &CoreConfig) -> Box<dyn Transport> {
+        // Generic chain (chain matrix in chain.rs): outer leg from
+        // config, inner is the selected protocol. Impossible
+        // combinations fail in ChainTransport::start with the
+        // matrix reason; core validate() rejects them earlier.
+        if let Some(outer_protocol) = config.chain_outer_protocol {
+            if let Some(outer) = ChainOuter::from_protocol(outer_protocol) {
+                return Box::new(ChainTransport::with_outer(outer, config.protocol));
+            }
+        }
         match config.protocol {
             protocol if protocol.is_warp_family() => Box::new(SidecarTransport::new(
                 protocol,
@@ -454,13 +465,12 @@ impl ServiceState {
             self.log("warn", format!("connect rejected: {message}"));
             return Response::error(ErrorCode::InvalidConfig, message);
         }
-        if config.split_tunnel.mode == SplitTunnelMode::Include
-            && config.split_tunnel.apps.is_empty()
+        // Include-nothing would report Connected while no app is
+        // tunnelled, and a malformed app-id would abort the WFP
+        // transaction mid-connect: reject both up front, named.
+        if let Err(message) =
+            SplitTunnelConfig::from_core(&config.split_tunnel).validate()
         {
-            // Include-nothing would report Connected while no
-            // app is tunnelled: reject instead of faking it.
-            let message =
-                "split tunneling include mode needs at least one app".to_string();
             self.log("warn", format!("connect rejected: {message}"));
             return Response::error(ErrorCode::InvalidConfig, message);
         }
@@ -550,6 +560,21 @@ impl ServiceState {
         }
         if split.mode == SplitMode::Exclude && split.apps.is_empty() {
             notes.push("split exclude list is empty; all apps use the tunnel".to_string());
+        }
+        if split.is_active() && config.tunnel_mode == TunnelMode::Vpn {
+            notes.push(format!(
+                "split tunneling: {}",
+                routing_guarantee(split.mode)
+            ));
+            if let Some(note) = dns_leak_note(split.mode, config.kill_switch) {
+                notes.push(note.to_string());
+            }
+            if split.mode == SplitMode::Include && config.kill_switch {
+                notes.push(
+                    "kill switch protection is PARTIAL in split include mode:                      block-all is suppressed so non-listed apps can go direct"
+                        .to_string(),
+                );
+            }
         }
 
         let mut transport = Self::make_transport(&config);
@@ -869,23 +894,8 @@ impl ServiceState {
             } else {
                 Vec::new()
             };
-            if split.mode == SplitMode::Include && split.is_active() {
-                notes.push(
-                    "split include mode: kill-switch block-all suppressed so non-listed \
-                     apps can go direct; listed apps are blocked off-TUN. Device routes \
-                     still capture traffic into the TUN (no per-app routing without a \
-                     callout driver), so direct routing is not guaranteed"
-                        .to_string(),
-                );
-            }
-            if split.mode == SplitMode::Exclude && split.is_active() {
-                notes.push(
-                    "split exclude mode: listed apps are permitted past the kill switch, \
-                     but device routes still deliver their packets to the TUN (no per-app \
-                     routing without a callout driver)"
-                        .to_string(),
-                );
-            }
+            // Split guarantee / partial-protection notes are added
+            // once in connect_internal (routing_guarantee etc.).
             if config.kill_switch || !split_specs.is_empty() {
                 let block_all = split.mode != SplitMode::Include;
                 let count = self
@@ -1153,7 +1163,9 @@ impl ServiceState {
                 .map(|c| c.allow_lan)
                 .unwrap_or_else(|| load_intent().allow_lan),
             block_all,
+            block_dns_leak: true,
         };
+        let protection = policy.protection_level(!split.is_empty());
         let filters = generate_wfp_filters(&policy, &service_exe, tun_luid, split);
         if filters.is_empty() {
             self.remove_wfp();
@@ -1167,6 +1179,10 @@ impl ServiceState {
         match KillSwitchSession::install(&filters) {
             Ok(session) => {
                 let count = session.filter_count();
+                self.log(
+                    "info",
+                    format!("WFP protection level: {protection:?} ({count} filters)"),
+                );
                 self.wfp_session = Some(session);
                 self.wfp_has_kill_switch = policy.kill_switch;
                 self.status.kill_switch_enforced = policy.kill_switch;

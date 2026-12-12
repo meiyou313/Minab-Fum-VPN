@@ -443,6 +443,15 @@ pub struct CoreConfig {
     pub chain_outer_mode: ChainOuterMode,
     /// Outer transport for Tor-over-WARP.
     pub chain_outer_mode_tor: ChainOuterMode,
+    /// Generic chain outer protocol (Tor/Psiphon/Foxy/SHARD or a
+    /// WARP-family method) for the inner `protocol`. `None` = no
+    /// generic chain; the legacy `chain_*_over_warp` booleans are
+    /// the Android WARP-outer form. Setting both forms is rejected
+    /// in `validate`. The service's chain matrix
+    /// (`crates/service/src/chain.rs`) is the authority on which
+    /// combinations can actually run.
+    #[serde(default)]
+    pub chain_outer_protocol: Option<Protocol>,
     /// Tor settings (mode, manual bridges, exit region).
     pub tor: TorSettings,
     /// Psiphon settings (mode, CDN edges/SNIs, egress region).
@@ -513,6 +522,7 @@ impl Default for CoreConfig {
             chain_tor_over_warp: false,
             chain_outer_mode: ChainOuterMode::Auto,
             chain_outer_mode_tor: ChainOuterMode::Auto,
+            chain_outer_protocol: None,
             tor: TorSettings::default(),
             psiphon: PsiphonSettings::default(),
             foxy: FoxySettings::default(),
@@ -654,6 +664,33 @@ impl CoreConfig {
                 return Err(
                     "SHARD cannot run in SOCKS proxy tunnel mode; use VPN mode".to_string(),
                 );
+            }
+        }
+        if let Some(outer) = self.chain_outer_protocol {
+            if self.chain_psiphon_over_warp || self.chain_tor_over_warp {
+                return Err(
+                    "set only one chain style: chain_outer_protocol or the                      legacy chain_*_over_warp flags, not both"
+                        .to_string(),
+                );
+            }
+            if outer == self.protocol {
+                return Err(format!(
+                    "{} over {} is not supported: same-protocol chains                      collide on one data directory and SOCKS front",
+                    self.protocol.wire_name(),
+                    outer.wire_name()
+                ));
+            }
+            if matches!(outer, Protocol::Lantern | Protocol::DnsTunnel) {
+                return Err(format!(
+                    "{} cannot be a chain outer leg (no SOCKS front)",
+                    outer.wire_name()
+                ));
+            }
+            if !matches!(self.protocol, Protocol::Tor | Protocol::Psiphon) {
+                return Err(format!(
+                    "{} cannot be the inner leg of a chain: only Tor and                      Psiphon accept an upstream SOCKS proxy",
+                    self.protocol.wire_name()
+                ));
             }
         }
         if self.mim && self.protocol != Protocol::Masque {
@@ -949,4 +986,32 @@ mod tests {
         cfg.split_tunnel.apps = vec!["C:\\Apps\\foo.exe".to_string()];
         assert!(cfg.validate().is_ok());
     }
+    #[test]
+    fn generic_chain_outer_validation() {
+        // Tor over Foxy / Psiphon over SHARD: valid generic chains.
+        let mut cfg = CoreConfig::default();
+        cfg.protocol = Protocol::Tor;
+        cfg.chain_outer_protocol = Some(Protocol::Foxy);
+        assert!(cfg.validate().is_ok());
+        cfg.protocol = Protocol::Psiphon;
+        cfg.chain_outer_protocol = Some(Protocol::Shard);
+        assert!(cfg.validate().is_ok());
+        // Same-protocol, non-SOCKS outer, non-upstream inner.
+        cfg.chain_outer_protocol = Some(Protocol::Psiphon);
+        assert!(cfg.validate().is_err());
+        cfg.chain_outer_protocol = Some(Protocol::Lantern);
+        assert!(cfg.validate().is_err());
+        cfg.protocol = Protocol::Foxy;
+        cfg.chain_outer_protocol = Some(Protocol::Tor);
+        assert!(cfg.validate().is_err());
+        // Both chain styles at once is ambiguous: rejected.
+        cfg.protocol = Protocol::Tor;
+        cfg.chain_outer_protocol = Some(Protocol::Foxy);
+        cfg.chain_tor_over_warp = true;
+        assert!(cfg.validate().is_err());
+        // Absent in old JSON: defaults to None.
+        let cfg: CoreConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.chain_outer_protocol, None);
+    }
+
 }

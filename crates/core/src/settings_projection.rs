@@ -155,6 +155,11 @@ pub fn config_from_settings(settings: &Map<String, Value>) -> CoreConfig {
     };
     cfg.chain_outer_mode = outer("chain_outer_mode");
     cfg.chain_outer_mode_tor = outer("chain_outer_mode_tor");
+    // Generic chain outer (service chain matrix decides what can
+    // run). Unknown names stay None rather than guessing a leg.
+    cfg.chain_outer_protocol = g
+        .string("chain_outer_protocol")
+        .and_then(|v| Protocol::from_wire_name(&v));
 
     cfg.tor.mode = match g.string("tor_connection_mode").as_deref() {
         Some("direct") => TorMode::Direct,

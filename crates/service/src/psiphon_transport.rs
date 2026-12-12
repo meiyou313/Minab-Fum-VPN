@@ -100,6 +100,10 @@ struct Attempt {
 pub struct PsiphonTransport {
     paths: PsiphonPaths,
     upstream_proxy_url: Option<String>,
+    /// Chain outer legs listen on CHAIN_SOCKS_PORT so the bridge
+    /// port (1819) stays free for the inner transport; `None`
+    /// keeps the config-derived front port.
+    socks_port_override: Option<u16>,
     config: Option<CoreConfig>,
     material: Option<PsiphonNetworkMaterial>,
     attempts: VecDeque<Attempt>,
@@ -123,6 +127,7 @@ impl PsiphonTransport {
         PsiphonTransport {
             paths,
             upstream_proxy_url,
+            socks_port_override: None,
             config: None,
             material: None,
             attempts: VecDeque::new(),
@@ -142,7 +147,16 @@ impl PsiphonTransport {
         }
     }
 
+    /// Listen on a specific loopback SOCKS port (chain outer leg).
+    pub fn with_socks_port(mut self, port: u16) -> PsiphonTransport {
+        self.socks_port_override = Some(port);
+        self
+    }
+
     fn socks_port(&self) -> u16 {
+        if let Some(port) = self.socks_port_override {
+            return port;
+        }
         match self.config.as_ref() {
             Some(config) if config.tunnel_mode == minab_fum_core::TunnelMode::Socks => {
                 config.socks_port

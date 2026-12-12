@@ -21,6 +21,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 import urllib.request
 import zipfile
 
@@ -64,9 +65,28 @@ DNSTT_COMMIT = "0c5c52a57d899c05428c116898941761a2ed83c2"  # v1.20260501.0
 
 
 def download(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "MinabFumVPN-CI"})
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        return resp.read()
+    last = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "MinabFumVPN-CI"})
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                return resp.read()
+        except Exception as exc:  # transient CDN/network failure
+            last = exc
+            if attempt < 2:
+                time.sleep(5 * (attempt + 1))
+    raise SystemExit(f"download failed after 3 attempts: {url}: {last}")
+
+
+def write_atomic(target: pathlib.Path, blob: bytes) -> None:
+    """Write via a temp sibling + rename, and refuse non-PE
+    payloads: a partial/corrupt engine must never be left where
+    stage_packaging.py would accept it as present."""
+    if not blob.startswith(b"MZ"):
+        raise SystemExit(f"{target.name}: payload is not a Windows PE (no MZ header)")
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_bytes(blob)
+    tmp.replace(target)
 
 
 def fetch_engine(engine: dict, out: pathlib.Path) -> None:
@@ -90,21 +110,38 @@ def fetch_engine(engine: dict, out: pathlib.Path) -> None:
                 raise SystemExit(
                     f"{engine['name']}: expected one client exe in zip, got {exes}"
                 )
-            target.write_bytes(zf.read(exes[0]))
+            write_atomic(target, zf.read(exes[0]))
             # Ship bundled licence/notice files next to the engine.
             for n in names:
                 base = pathlib.Path(n).name
-                if "LICENSE" in base.upper() or "NOTICE" in base.upper():
+                if any(tag in base.upper() for tag in ("LICENSE", "LICENCE", "NOTICE", "COPYING")):
                     (out / f"{engine['name']}-{base}").write_bytes(zf.read(n))
     else:
-        target.write_bytes(blob)
+        write_atomic(target, blob)
+        # Bare-exe engines ship no licence file; stage a notice so
+        # the installer payload carries the licence attribution.
+        (out / f"{engine['name']}-licence.txt").write_text(
+            f"{engine['name']}: {engine['licence']}\nSource: {engine['url']}\n",
+            encoding="utf-8",
+        )
     print(f"{engine['name']}: {target.stat().st_size} bytes, sha256 verified "
           f"({engine['licence']})")
 
 
 def build_dnstt(out: pathlib.Path, work: pathlib.Path) -> None:
-    if not work.exists():
+    if not (work / ".git").exists():
         subprocess.run(["git", "clone", DNSTT_REPO, str(work)], check=True)
+    else:
+        # Reused checkout: it must be the pinned upstream, and the
+        # pinned commit must be present (fetch if a shallow/old
+        # clone lacks it). Fail closed on a foreign tree.
+        remote = subprocess.run(
+            ["git", "remote", "get-url", "origin"], cwd=work,
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        if "bamsoftware.com/git/dnstt" not in remote:
+            raise SystemExit(f"dnstt work dir remote {remote!r} is not upstream; refusing")
+        subprocess.run(["git", "fetch", "origin"], cwd=work, check=False)
     subprocess.run(["git", "checkout", DNSTT_COMMIT], cwd=work, check=True)
     head = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=work, check=True,
@@ -118,6 +155,20 @@ def build_dnstt(out: pathlib.Path, work: pathlib.Path) -> None:
         ["go", "build", "-trimpath", "-o", str(exe), "./dnstt-client"],
         cwd=work, env=env, check=True,
     )
+    if not exe.read_bytes()[:2] == b"MZ":
+        raise SystemExit("dnstt-client.exe: built payload is not a Windows PE")
+    # Ship the upstream licence text beside the engine.
+    for name in ("COPYING", "LICENSE", "LICENCE"):
+        licence = work / name
+        if licence.is_file():
+            (out / f"dnstt-client.exe-{name}").write_bytes(licence.read_bytes())
+            break
+    else:
+        (out / "dnstt-client.exe-licence.txt").write_text(
+            "dnstt-client.exe: CC0-1.0 / public domain (David Fifield)\n"
+            f"Source: {DNSTT_REPO} at {DNSTT_COMMIT}\n",
+            encoding="utf-8",
+        )
     print(f"dnstt-client.exe: {exe.stat().st_size} bytes, built from "
           f"pinned commit {DNSTT_COMMIT[:12]} (CC0-1.0)")
 

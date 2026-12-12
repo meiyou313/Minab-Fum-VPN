@@ -58,6 +58,12 @@ def main() -> int:
     # Soar has no upstream client binary: build our wrapper over
     # the pinned getlantern/soar library (fail-closed pin).
     run([py, "scripts/build_soar.py", "--out", str(engines)], True)
+    # Remove stale optional sidecars first: if the build below
+    # fails/refuses, a previous run's binary must not be staged
+    # as if it were built from the current pin.
+    for stale in (sidecars / "psiphon-tunnel-core.exe",
+                  engines / "lanternd.exe", engines / "lantern.exe"):
+        stale.unlink(missing_ok=True)
     psiphon_ok = run(
         [py, "scripts/build_psiphon.py", "--out", str(sidecars)],
         args.require_psiphon,

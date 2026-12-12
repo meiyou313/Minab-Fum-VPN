@@ -145,11 +145,19 @@ def main() -> int:
             size = stage_file(pathlib.Path(source_text), target)
             manifest.append(f"PRESENT {relative} ({size} bytes, from {source_text})")
             print(manifest[-1])
-        elif target.is_file():
+        elif target.is_file() and not source_text:
             # Already staged by an earlier step (e.g. fetch scripts
-            # writing straight into staging/).
+            # writing straight into staging/). Only trusted when no
+            # explicit source was given: with an explicit source
+            # that is missing, a pre-staged file is stale (previous
+            # build) and must not ship as if current.
             manifest.append(f"PRESENT {relative} ({target.stat().st_size} bytes, pre-staged)")
             print(manifest[-1])
+        elif target.is_file():
+            target.unlink()
+            missing.append(name)
+            manifest.append(f"MISSING {relative} (stale pre-staged copy removed)")
+            print(manifest[-1], file=sys.stderr)
         else:
             missing.append(name)
             manifest.append(f"MISSING {relative}")
@@ -178,11 +186,15 @@ def main() -> int:
                 manifest.append(f"PRESENT xray/{extra}")
     # Engine licence texts beside engines/*.exe.
     if args.engines_dir:
-        for licence in sorted(
-            list(pathlib.Path(args.engines_dir).glob("*licence*"))
-            + list(pathlib.Path(args.engines_dir).glob("*-SOURCE.txt"))
-        ):
-            if licence.is_file():
+        # Case-insensitive: fetch scripts stage e.g.
+        # "masterdns-client.exe-LICENSE.txt" (uppercase) on a
+        # case-sensitive filesystem too.
+        for licence in sorted(pathlib.Path(args.engines_dir).iterdir()):
+            lower = licence.name.lower()
+            if licence.is_file() and (
+                any(tag in lower for tag in ("licence", "license", "notice", "copying"))
+                or lower.endswith("-source.txt")
+            ):
                 stage_file(licence, staging / "engines" / licence.name)
                 manifest.append(f"PRESENT engines/{licence.name} (licence)")
 

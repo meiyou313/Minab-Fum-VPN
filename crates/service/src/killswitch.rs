@@ -20,9 +20,23 @@
 //! - Permit loopback (local IPC, SOCKS listener, DNS front).
 //! - Optionally permit LAN destinations (user setting; off by
 //!   default — LAN access is a leak on hostile networks).
+//! - Block DNS/DoT (remote ports 53/853) off-TUN even when LAN is
+//!   allowed: a LAN resolver query is the classic leak, so the DNS
+//!   block outranks the LAN and split-exclude permits but not the
+//!   service/TUN permits (resolution inside the tunnel still works).
 //! - Block everything else, IPv4 and IPv6, at ALE auth-connect /
 //!   auth-receive layers so both outbound connects and inbound
-//!   accepts are covered.
+//!   accepts are covered. Loopback and (opt-in) LAN permits cover
+//!   the receive-accept layers too, or local IPC/SOCKS listeners
+//!   and LAN services would be blocked by our own block-all.
+//!
+//! Split-tunnel include mode is *partial* protection: block-all is
+//! suppressed so non-listed apps can go direct, and the global DNS
+//! block is suppressed with it (direct apps keep their resolver);
+//! included apps get per-app DNS blocks instead
+//! (`split_tunnel::app_filter_specs`). [`ProtectionLevel`] names
+//! this honestly; nothing may report include mode as full
+//! kill-switch protection.
 //!
 //! WFP evaluates higher-weight filters first within a sublayer, so
 //! permits carry higher weights than the block-all. All filters live
@@ -54,7 +68,10 @@ pub enum FilterCondition {
     RemoteLoopback,
     /// Remote address inside this CIDR (LAN permit).
     RemoteNet { addr: IpAddr, prefix: u8 },
-    /// Matches everything (block-all).
+    /// Remote port equals this (DNS-leak block: 53 / 853).
+    RemotePort(u16),
+    /// Matches everything (block-all). Only valid as the sole
+    /// condition; an empty condition list means the same.
     Any,
 }
 
@@ -69,9 +86,58 @@ pub struct FilterSpec {
     pub name: String,
     pub layer: WfpLayer,
     pub action: FilterAction,
-    pub condition: FilterCondition,
+    /// ANDed conditions (WFP semantics). Empty = match all.
+    /// Conjunctions express what one condition cannot, e.g.
+    /// "this app AND remote port 53" for per-app DNS blocks.
+    pub conditions: Vec<FilterCondition>,
     /// Higher wins within the sublayer.
     pub weight: u64,
+}
+
+impl FilterSpec {
+    pub fn new(
+        name: &str,
+        layer: WfpLayer,
+        action: FilterAction,
+        condition: FilterCondition,
+        weight: u64,
+    ) -> FilterSpec {
+        FilterSpec::with_conditions(name, layer, action, vec![condition], weight)
+    }
+
+    pub fn with_conditions(
+        name: &str,
+        layer: WfpLayer,
+        action: FilterAction,
+        conditions: Vec<FilterCondition>,
+        weight: u64,
+    ) -> FilterSpec {
+        FilterSpec {
+            name: name.to_string(),
+            layer,
+            action,
+            conditions,
+            weight,
+        }
+    }
+
+    pub fn has_condition(&self, condition: &FilterCondition) -> bool {
+        self.conditions.contains(condition)
+    }
+
+    /// The app-id path condition, if this spec is app-scoped.
+    pub fn app_path(&self) -> Option<&str> {
+        self.conditions.iter().find_map(|c| match c {
+            FilterCondition::AppPath(path) => Some(path.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn is_block_all(&self) -> bool {
+        self.action == FilterAction::Block
+            && (self.conditions.is_empty()
+                || self.conditions == [FilterCondition::Any])
+    }
 }
 
 // Weight bands. Permits must outrank block-all; app/interface permits
@@ -79,9 +145,21 @@ pub struct FilterSpec {
 // `netsh wfp show filters` dumps.
 pub const WEIGHT_BLOCK_ALL: u64 = 0x1000;
 pub const WEIGHT_LAN_PERMIT: u64 = 0x2000;
+// Split-tunnel app rules (split_tunnel::WEIGHT_SPLIT_APP = 0x2800)
+// sit between LAN and loopback.
 pub const WEIGHT_LOOPBACK_PERMIT: u64 = 0x3000;
+/// DNS/DoT leak block: above loopback/LAN/split permits (a query
+/// to the LAN router or a local stub that forwards direct must not
+/// slip past), below TUN/service permits (in-tunnel resolution and
+/// the service's own endpoint resolution keep working).
+pub const WEIGHT_DNS_BLOCK: u64 = 0x3800;
 pub const WEIGHT_TUN_PERMIT: u64 = 0x4000;
 pub const WEIGHT_SERVICE_PERMIT: u64 = 0x5000;
+
+/// Remote ports blocked off-TUN by the DNS-leak rule: plain DNS
+/// and DNS-over-TLS. DoH (443) cannot be port-blocked without
+/// breaking HTTPS; it is covered by block-all / TUN capture.
+pub const DNS_LEAK_PORTS: [u16; 2] = [53, 853];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KillSwitchConfig {
@@ -125,6 +203,7 @@ pub fn generate_filters(
             kill_switch: config.enabled,
             allow_lan: config.allow_lan,
             block_all: true,
+            block_dns_leak: true,
         },
         service_exe,
         tun_luid,
@@ -139,12 +218,75 @@ pub fn generate_filters(
 pub struct WfpPolicy {
     pub kill_switch: bool,
     pub allow_lan: bool,
-    /// Install the block-all pair. Suppressed in split-tunnel
+    /// Install the block-all set. Suppressed in split-tunnel
     /// include mode, where non-listed apps must go direct (the
     /// included apps are still blocked off-TUN by their app
-    /// filters); the caller logs that the kill switch is then
-    /// partial, never claiming full block-all protection.
+    /// filters); protection is then [`ProtectionLevel::Partial`],
+    /// never full block-all protection.
     pub block_all: bool,
+    /// Block remote ports 53/853 off-TUN. Only applied with
+    /// `block_all`: in include mode the global block would break
+    /// direct apps' resolution, so included apps carry per-app
+    /// DNS blocks from `split_tunnel::app_filter_specs` instead.
+    pub block_dns_leak: bool,
+}
+
+/// How much of the machine the installed set actually protects.
+/// Reported/logged verbatim; include mode must never be sold as
+/// [`ProtectionLevel::Full`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectionLevel {
+    /// Kill switch + block-all (v4+v6, connect+accept).
+    Full,
+    /// Kill switch on but block-all suppressed (split include):
+    /// listed apps are confined to the TUN, everything else can
+    /// go direct by design.
+    Partial,
+    /// No kill switch; only split-tunnel app rules installed.
+    SplitOnly,
+    /// Nothing installed.
+    Off,
+}
+
+impl WfpPolicy {
+    pub fn protection_level(&self, has_split_specs: bool) -> ProtectionLevel {
+        match (self.kill_switch, self.block_all, has_split_specs) {
+            (true, true, _) => ProtectionLevel::Full,
+            (true, false, _) => ProtectionLevel::Partial,
+            (false, _, true) => ProtectionLevel::SplitOnly,
+            (false, _, false) => ProtectionLevel::Off,
+        }
+    }
+
+    pub fn is_partial(&self) -> bool {
+        self.kill_switch && !self.block_all
+    }
+}
+
+/// LAN nets permitted when `allow_lan` is on, per address family.
+/// Includes link-local, multicast (mDNS/SSDP discovery) and the
+/// IPv4 limited broadcast; deliberately excludes CGNAT
+/// 100.64.0.0/10 (that is ISP space, not the user's LAN) and any
+/// public range. DNS to these nets is still blocked by the
+/// higher-weight DNS-leak rule.
+fn lan_nets(v6: bool) -> Vec<(IpAddr, u8)> {
+    if v6 {
+        vec![
+            ("fc00::".parse().unwrap(), 7),   // unique-local
+            ("fe80::".parse().unwrap(), 10),  // link-local
+            ("ff02::".parse().unwrap(), 10),  // link-local multicast
+            ("::1".parse().unwrap(), 128),    // loopback
+        ]
+    } else {
+        vec![
+            ("10.0.0.0".parse().unwrap(), 8),
+            ("172.16.0.0".parse().unwrap(), 12),
+            ("192.168.0.0".parse().unwrap(), 16),
+            ("169.254.0.0".parse().unwrap(), 16), // link-local
+            ("224.0.0.0".parse().unwrap(), 4),    // multicast
+            ("255.255.255.255".parse().unwrap(), 32),
+        ]
+    }
 }
 
 /// Generate the complete filter set for one session. Pure.
@@ -163,45 +305,53 @@ pub fn generate_wfp_filters(
 ) -> Vec<FilterSpec> {
     let mut filters = Vec::new();
     if policy.kill_switch {
+        // Service permit: connect layers only (the service dials
+        // the endpoint; nothing needs to dial the service).
         for layer in CONNECT_LAYERS {
-            filters.push(FilterSpec {
-                name: "MinabFum killswitch: permit service".to_string(),
+            filters.push(FilterSpec::new(
+                "MinabFum killswitch: permit service",
                 layer,
-                action: FilterAction::Permit,
-                condition: FilterCondition::AppPath(service_exe.to_string()),
-                weight: WEIGHT_SERVICE_PERMIT,
-            });
-            filters.push(FilterSpec {
-                name: "MinabFum killswitch: permit loopback".to_string(),
+                FilterAction::Permit,
+                FilterCondition::AppPath(service_exe.to_string()),
+                WEIGHT_SERVICE_PERMIT,
+            ));
+        }
+        // Loopback + LAN permits on ALL layers: block-all also
+        // covers receive-accept, and without these our own SOCKS
+        // front / IPC listeners (loopback accepts) and opt-in LAN
+        // services (inbound) would be blocked by the kill switch.
+        for layer in ALL_LAYERS {
+            filters.push(FilterSpec::new(
+                "MinabFum killswitch: permit loopback",
                 layer,
-                action: FilterAction::Permit,
-                condition: FilterCondition::RemoteLoopback,
-                weight: WEIGHT_LOOPBACK_PERMIT,
-            });
+                FilterAction::Permit,
+                FilterCondition::RemoteLoopback,
+                WEIGHT_LOOPBACK_PERMIT,
+            ));
             if policy.allow_lan {
-                let nets: [(IpAddr, u8); 4] = if is_v6(layer) {
-                    [
-                        ("fc00::".parse().unwrap(), 7),
-                        ("fe80::".parse().unwrap(), 10),
-                        ("ff02::".parse().unwrap(), 10),
-                        ("::1".parse().unwrap(), 128),
-                    ]
-                } else {
-                    [
-                        ("10.0.0.0".parse().unwrap(), 8),
-                        ("172.16.0.0".parse().unwrap(), 12),
-                        ("192.168.0.0".parse().unwrap(), 16),
-                        ("169.254.0.0".parse().unwrap(), 16),
-                    ]
-                };
-                for (addr, prefix) in nets {
-                    filters.push(FilterSpec {
-                        name: "MinabFum killswitch: permit LAN".to_string(),
+                for (addr, prefix) in lan_nets(is_v6(layer)) {
+                    filters.push(FilterSpec::new(
+                        "MinabFum killswitch: permit LAN",
                         layer,
-                        action: FilterAction::Permit,
-                        condition: FilterCondition::RemoteNet { addr, prefix },
-                        weight: WEIGHT_LAN_PERMIT,
-                    });
+                        FilterAction::Permit,
+                        FilterCondition::RemoteNet { addr, prefix },
+                        WEIGHT_LAN_PERMIT,
+                    ));
+                }
+            }
+        }
+        // DNS-leak block (connect layers, v4+v6). Suppressed with
+        // block-all in include mode; see WfpPolicy::block_dns_leak.
+        if policy.block_all && policy.block_dns_leak {
+            for layer in CONNECT_LAYERS {
+                for port in DNS_LEAK_PORTS {
+                    filters.push(FilterSpec::new(
+                        "MinabFum killswitch: block DNS leak",
+                        layer,
+                        FilterAction::Block,
+                        FilterCondition::RemotePort(port),
+                        WEIGHT_DNS_BLOCK,
+                    ));
                 }
             }
         }
@@ -210,13 +360,13 @@ pub fn generate_wfp_filters(
     if (policy.kill_switch || !split.is_empty()) && tun_luid.is_some() {
         let luid = tun_luid.unwrap();
         for layer in ALL_LAYERS {
-            filters.push(FilterSpec {
-                name: "MinabFum killswitch: permit TUN interface".to_string(),
+            filters.push(FilterSpec::new(
+                "MinabFum killswitch: permit TUN interface",
                 layer,
-                action: FilterAction::Permit,
-                condition: FilterCondition::InterfaceLuid(luid),
-                weight: WEIGHT_TUN_PERMIT,
-            });
+                FilterAction::Permit,
+                FilterCondition::InterfaceLuid(luid),
+                WEIGHT_TUN_PERMIT,
+            ));
         }
     }
 
@@ -224,17 +374,69 @@ pub fn generate_wfp_filters(
 
     if policy.kill_switch && policy.block_all {
         for layer in ALL_LAYERS {
-            filters.push(FilterSpec {
-                name: "MinabFum killswitch: block all".to_string(),
+            filters.push(FilterSpec::new(
+                "MinabFum killswitch: block all",
                 layer,
-                action: FilterAction::Block,
-                condition: FilterCondition::Any,
-                weight: WEIGHT_BLOCK_ALL,
-            });
+                FilterAction::Block,
+                FilterCondition::Any,
+                WEIGHT_BLOCK_ALL,
+            ));
         }
     }
 
     filters
+}
+
+/// Validate specs before they reach the WFP executor. Pure; the
+/// installer runs this first so a malformed app-id / port / prefix
+/// fails with a named reason instead of aborting the whole WFP
+/// transaction mid-install (which would also drop the permits).
+pub fn validate_filter_specs(filters: &[FilterSpec]) -> Result<(), String> {
+    for spec in filters {
+        if spec.weight == 0 {
+            return Err(format!("filter '{}' has weight 0", spec.name));
+        }
+        if spec.conditions.len() > 1
+            && spec.conditions.contains(&FilterCondition::Any)
+        {
+            return Err(format!(
+                "filter '{}' combines Any with other conditions",
+                spec.name
+            ));
+        }
+        for condition in &spec.conditions {
+            match condition {
+                FilterCondition::AppPath(path) => {
+                    crate::split_tunnel::validate_app_path(path).map_err(|e| {
+                        format!("filter '{}': {e}", spec.name)
+                    })?;
+                }
+                FilterCondition::RemotePort(0) => {
+                    return Err(format!(
+                        "filter '{}' matches remote port 0",
+                        spec.name
+                    ));
+                }
+                FilterCondition::RemoteNet { addr, prefix } => {
+                    let max = if addr.is_ipv6() { 128 } else { 32 };
+                    if *prefix > max {
+                        return Err(format!(
+                            "filter '{}' prefix /{prefix} exceeds /{max}",
+                            spec.name
+                        ));
+                    }
+                    if addr.is_ipv6() != is_v6(spec.layer) {
+                        return Err(format!(
+                            "filter '{}' address family does not match its layer",
+                            spec.name
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What the watchdog should do on each health tick. Pure decision
@@ -337,6 +539,7 @@ impl KillSwitchSession {
         if filters.is_empty() {
             return Err("no kill-switch filters to install".to_string());
         }
+        validate_filter_specs(filters)?;
         #[cfg(windows)]
         {
             win::install(filters)
@@ -372,11 +575,12 @@ mod win {
         FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmSubLayerAdd0,
         FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
         FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_LOCAL_INTERFACE,
-        FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+        FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
+        FWPM_FILTER0, FWPM_FILTER_CONDITION0,
         FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
         FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
         FWPM_PROVIDER0, FWPM_SESSION0, FWPM_SUBLAYER0, FWP_ACTION_BLOCK,
-        FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_MATCH_EQUAL,
+        FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_MATCH_EQUAL, FWP_UINT16,
         FWP_UINT64, FWP_VALUE0, FWP_V4_ADDR_AND_MASK, FWP_V6_ADDR_AND_MASK,
         FWP_V4_ADDR_MASK, FWP_V6_ADDR_MASK,
     };
@@ -515,16 +719,16 @@ mod win {
     /// Storage that must outlive one FwpmFilterAdd0 call.
     struct ConditionStorage {
         weight: Box<u64>,
-        luid: Option<Box<u64>>,
-        v4_mask: Option<Box<FWP_V4_ADDR_AND_MASK>>,
-        v6_mask: Option<Box<FWP_V6_ADDR_AND_MASK>>,
-        app_blob: Option<*mut FWP_BYTE_BLOB>,
+        luids: Vec<Box<u64>>,
+        v4_masks: Vec<Box<FWP_V4_ADDR_AND_MASK>>,
+        v6_masks: Vec<Box<FWP_V6_ADDR_AND_MASK>>,
+        app_blobs: Vec<*mut FWP_BYTE_BLOB>,
         conditions: Vec<FWPM_FILTER_CONDITION0>,
     }
 
     impl Drop for ConditionStorage {
         fn drop(&mut self) {
-            if let Some(blob) = self.app_blob.take() {
+            for blob in self.app_blobs.drain(..) {
                 let mut ptr = blob as *mut c_void;
                 unsafe {
                     FwpmFreeMemory0(&mut ptr);
@@ -541,8 +745,19 @@ mod win {
         }
     }
 
-    fn build_condition(
+    fn build_conditions(
         spec: &FilterSpec,
+        storage: &mut ConditionStorage,
+    ) -> Result<(), String> {
+        for condition in &spec.conditions {
+            build_one_condition(spec, condition, storage)?;
+        }
+        Ok(())
+    }
+
+    fn build_one_condition(
+        spec: &FilterSpec,
+        cond: &FilterCondition,
         storage: &mut ConditionStorage,
     ) -> Result<(), String> {
         let is_v6 = matches!(
@@ -551,7 +766,7 @@ mod win {
         );
         let mut condition: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
         condition.matchType = FWP_MATCH_EQUAL;
-        match &spec.condition {
+        match cond {
             FilterCondition::Any => return Ok(()),
             FilterCondition::AppPath(path) => {
                 let path_wide = wide(path);
@@ -564,7 +779,7 @@ mod win {
                         "FwpmGetAppIdFromFileName0({path}) failed: status {status:#x}"
                     ));
                 }
-                storage.app_blob = Some(blob);
+                storage.app_blobs.push(blob);
                 condition.fieldKey = FWPM_CONDITION_ALE_APP_ID;
                 condition.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
                 condition.conditionValue.Anonymous.byteBlob = blob;
@@ -574,7 +789,7 @@ mod win {
                 condition.fieldKey = FWPM_CONDITION_IP_LOCAL_INTERFACE;
                 condition.conditionValue.r#type = FWP_UINT64;
                 condition.conditionValue.Anonymous.uint64 = &*boxed as *const u64 as *mut u64;
-                storage.luid = Some(boxed);
+                storage.luids.push(boxed);
             }
             FilterCondition::RemoteLoopback => {
                 condition.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
@@ -586,7 +801,7 @@ mod win {
                     condition.conditionValue.r#type = FWP_V6_ADDR_MASK;
                     condition.conditionValue.Anonymous.v6AddrMask =
                         &*boxed as *const _ as *mut _;
-                    storage.v6_mask = Some(boxed);
+                    storage.v6_masks.push(boxed);
                 } else {
                     // WFP IPv4 addresses/masks are host byte order.
                     let boxed = Box::new(FWP_V4_ADDR_AND_MASK {
@@ -596,7 +811,7 @@ mod win {
                     condition.conditionValue.r#type = FWP_V4_ADDR_MASK;
                     condition.conditionValue.Anonymous.v4AddrMask =
                         &*boxed as *const _ as *mut _;
-                    storage.v4_mask = Some(boxed);
+                    storage.v4_masks.push(boxed);
                 }
             }
             FilterCondition::RemoteNet { addr, prefix } => {
@@ -610,7 +825,7 @@ mod win {
                         condition.conditionValue.r#type = FWP_V4_ADDR_MASK;
                         condition.conditionValue.Anonymous.v4AddrMask =
                             &*boxed as *const _ as *mut _;
-                        storage.v4_mask = Some(boxed);
+                        storage.v4_masks.push(boxed);
                     }
                     IpAddr::V6(v6) => {
                         let boxed = Box::new(FWP_V6_ADDR_AND_MASK {
@@ -620,9 +835,14 @@ mod win {
                         condition.conditionValue.r#type = FWP_V6_ADDR_MASK;
                         condition.conditionValue.Anonymous.v6AddrMask =
                             &*boxed as *const _ as *mut _;
-                        storage.v6_mask = Some(boxed);
+                        storage.v6_masks.push(boxed);
                     }
                 }
+            }
+            FilterCondition::RemotePort(port) => {
+                condition.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+                condition.conditionValue.r#type = FWP_UINT16;
+                condition.conditionValue.Anonymous.uint16 = *port;
             }
         }
         storage.conditions.push(condition);
@@ -632,13 +852,13 @@ mod win {
     fn add_filter(engine: HANDLE, spec: &FilterSpec) -> Result<(), String> {
         let mut storage = ConditionStorage {
             weight: Box::new(spec.weight),
-            luid: None,
-            v4_mask: None,
-            v6_mask: None,
-            app_blob: None,
+            luids: Vec::new(),
+            v4_masks: Vec::new(),
+            v6_masks: Vec::new(),
+            app_blobs: Vec::new(),
             conditions: Vec::new(),
         };
-        build_condition(spec, &mut storage)?;
+        build_conditions(spec, &mut storage)?;
 
         let name = wide(&spec.name);
         let mut provider_key = provider_guid();
@@ -692,35 +912,39 @@ mod tests {
         };
         let filters = generate_filters(&cfg, "C:\\MinabFum\\minab-fum-service.exe", Some(99));
 
-        let blocks: Vec<_> = filters
-            .iter()
-            .filter(|f| f.action == FilterAction::Block)
-            .collect();
+        let blocks: Vec<_> = filters.iter().filter(|f| f.is_block_all()).collect();
         assert_eq!(blocks.len(), 4, "block-all on connect+accept, v4+v6");
+        // IPv6 is covered on every layer, not just v4.
+        for layer in ALL_LAYERS {
+            assert!(blocks.iter().any(|f| f.layer == layer), "{layer:?}");
+        }
 
-        assert!(filters.iter().any(|f| matches!(
-            &f.condition,
-            FilterCondition::AppPath(p) if p.ends_with("minab-fum-service.exe")
-        )));
+        assert!(filters.iter().any(|f| f
+            .app_path()
+            .is_some_and(|p| p.ends_with("minab-fum-service.exe"))));
         assert!(filters
             .iter()
-            .any(|f| f.condition == FilterCondition::InterfaceLuid(99)));
+            .any(|f| f.has_condition(&FilterCondition::InterfaceLuid(99))));
 
-        // Every permit outranks every block, or the tunnel/service
-        // would be blocked by our own kill switch.
+        // Every permit outranks block-all, or the tunnel/service
+        // would be blocked by our own kill switch. (The DNS block
+        // intentionally outranks loopback/LAN permits.)
         let min_permit = filters
             .iter()
             .filter(|f| f.action == FilterAction::Permit)
             .map(|f| f.weight)
             .min()
             .unwrap();
-        let max_block = blocks.iter().map(|f| f.weight).max().unwrap();
-        assert!(min_permit > max_block);
+        assert!(min_permit > WEIGHT_BLOCK_ALL);
+        assert!(WEIGHT_TUN_PERMIT > WEIGHT_DNS_BLOCK);
+        assert!(WEIGHT_SERVICE_PERMIT > WEIGHT_DNS_BLOCK);
+        assert!(WEIGHT_DNS_BLOCK > WEIGHT_LOOPBACK_PERMIT);
 
         // No LAN permits unless asked.
-        assert!(!filters
+        assert!(!filters.iter().any(|f| f
+            .conditions
             .iter()
-            .any(|f| matches!(f.condition, FilterCondition::RemoteNet { .. })));
+            .any(|c| matches!(c, FilterCondition::RemoteNet { .. }))));
     }
 
     #[test]
@@ -730,9 +954,10 @@ mod tests {
             allow_lan: true,
         };
         let filters = generate_filters(&cfg, "C:\\svc.exe", Some(1));
-        assert!(filters
+        assert!(filters.iter().any(|f| f
+            .conditions
             .iter()
-            .any(|f| matches!(f.condition, FilterCondition::RemoteNet { .. })));
+            .any(|c| matches!(c, FilterCondition::RemoteNet { .. }))));
     }
 
     #[test]
@@ -785,22 +1010,21 @@ mod tests {
                 kill_switch: true,
                 allow_lan: false,
                 block_all: false,
+                block_dns_leak: true,
             },
             "C:\\svc.exe",
             Some(99),
             &split,
         );
-        assert!(!filters
-            .iter()
-            .any(|f| f.condition == FilterCondition::Any));
+        assert!(!filters.iter().any(|f| f.is_block_all()));
         let tun_weight = filters
             .iter()
-            .find(|f| f.condition == FilterCondition::InterfaceLuid(99))
+            .find(|f| f.has_condition(&FilterCondition::InterfaceLuid(99)))
             .unwrap()
             .weight;
         let app_block = filters
             .iter()
-            .find(|f| matches!(&f.condition, FilterCondition::AppPath(p) if p.contains("foo.exe")))
+            .find(|f| f.app_path().is_some_and(|p| p.contains("foo.exe")) && f.action == FilterAction::Block)
             .unwrap();
         assert_eq!(app_block.action, FilterAction::Block);
         assert!(tun_weight > app_block.weight);
@@ -813,6 +1037,7 @@ mod tests {
                 kill_switch: false,
                 allow_lan: false,
                 block_all: false,
+                block_dns_leak: true,
             },
             "C:\\svc.exe",
             Some(99),
@@ -821,7 +1046,7 @@ mod tests {
         assert_eq!(filters.len(), 4 + split.len());
         assert!(filters
             .iter()
-            .all(|f| !matches!(&f.condition, FilterCondition::AppPath(p) if p.contains("svc.exe"))));
+            .all(|f| !f.app_path().is_some_and(|p| p.contains("svc.exe"))));
 
         // Exclude permit outranks block-all.
         let split = app_filter_specs(
@@ -836,6 +1061,7 @@ mod tests {
                 kill_switch: true,
                 allow_lan: false,
                 block_all: true,
+                block_dns_leak: true,
             },
             "C:\\svc.exe",
             Some(99),
@@ -843,12 +1069,92 @@ mod tests {
         );
         let permit = filters
             .iter()
-            .find(|f| matches!(&f.condition, FilterCondition::AppPath(p) if p.contains("foo.exe")))
+            .find(|f| f.app_path().is_some_and(|p| p.contains("foo.exe")))
             .unwrap();
         assert_eq!(permit.action, FilterAction::Permit);
         assert!(permit.weight > WEIGHT_BLOCK_ALL);
-        assert!(filters
-            .iter()
-            .any(|f| f.condition == FilterCondition::Any));
+        assert!(filters.iter().any(|f| f.is_block_all()));
     }
+    #[test]
+    fn dns_leak_block_covers_v4_v6_and_outranks_lan() {
+        let cfg = KillSwitchConfig { enabled: true, allow_lan: true };
+        let filters = generate_filters(&cfg, "C:\\svc.exe", Some(1));
+        for layer in CONNECT_LAYERS {
+            for port in DNS_LEAK_PORTS {
+                assert!(filters.iter().any(|f| f.layer == layer
+                    && f.action == FilterAction::Block
+                    && f.has_condition(&FilterCondition::RemotePort(port))),
+                    "dns block {layer:?} port {port}");
+            }
+        }
+        // LAN DNS (router resolver) must not slip past allow_lan.
+        assert!(WEIGHT_DNS_BLOCK > WEIGHT_LAN_PERMIT);
+        // Loopback/LAN permits also cover receive-accept, or our
+        // own SOCKS/IPC listeners would be blocked inbound.
+        for layer in ALL_LAYERS {
+            assert!(filters.iter().any(|f| f.layer == layer
+                && f.has_condition(&FilterCondition::RemoteLoopback)), "{layer:?}");
+            assert!(filters.iter().any(|f| f.layer == layer
+                && f.conditions.iter().any(|c| matches!(c, FilterCondition::RemoteNet { .. }))),
+                "lan {layer:?}");
+        }
+        // No CGNAT in the LAN set (ISP space, not the user's LAN).
+        assert!(!lan_nets(false).iter().any(|(a, _)| a.to_string() == "100.64.0.0"));
+        assert!(validate_filter_specs(&filters).is_ok());
+    }
+
+    #[test]
+    fn include_mode_is_partial_and_suppresses_global_dns_block() {
+        use crate::split_tunnel::{app_filter_specs, SplitMode, SplitTunnelConfig};
+        let split = app_filter_specs(
+            &SplitTunnelConfig::new(SplitMode::Include, vec!["C:\\Apps\\foo.exe".to_string()]),
+            Some(99),
+        );
+        let policy = WfpPolicy {
+            kill_switch: true, allow_lan: true, block_all: false, block_dns_leak: true,
+        };
+        assert_eq!(policy.protection_level(true), ProtectionLevel::Partial);
+        assert!(policy.is_partial());
+        let filters = generate_wfp_filters(&policy, "C:\\svc.exe", Some(99), &split);
+        assert!(!filters.iter().any(|f| f.is_block_all()));
+        // No global (app-less) DNS block: direct apps keep DNS.
+        assert!(!filters.iter().any(|f| f.conditions
+            == [FilterCondition::RemotePort(53)]));
+        // But the included app carries its own DNS block.
+        assert!(filters.iter().any(|f| f.app_path().is_some_and(|p| p.contains("foo.exe"))
+            && f.has_condition(&FilterCondition::RemotePort(53))));
+        // Full / split-only / off naming.
+        let full = WfpPolicy { block_all: true, ..policy };
+        assert_eq!(full.protection_level(false), ProtectionLevel::Full);
+        let off = WfpPolicy { kill_switch: false, ..policy };
+        assert_eq!(off.protection_level(true), ProtectionLevel::SplitOnly);
+        assert_eq!(off.protection_level(false), ProtectionLevel::Off);
+    }
+
+    #[test]
+    fn validate_specs_rejects_bad_app_ids_and_conditions() {
+        let bad_app = vec![FilterSpec::new("x", WfpLayer::AleAuthConnectV4,
+            FilterAction::Permit,
+            FilterCondition::AppPath("relative\\foo.exe".to_string()), 0x2800)];
+        assert!(validate_filter_specs(&bad_app).is_err());
+        let wildcard = vec![FilterSpec::new("x", WfpLayer::AleAuthConnectV4,
+            FilterAction::Permit,
+            FilterCondition::AppPath("C:\\Apps\\*.exe".to_string()), 0x2800)];
+        assert!(validate_filter_specs(&wildcard).is_err());
+        let bad_port = vec![FilterSpec::new("x", WfpLayer::AleAuthConnectV4,
+            FilterAction::Block, FilterCondition::RemotePort(0), WEIGHT_DNS_BLOCK)];
+        assert!(validate_filter_specs(&bad_port).is_err());
+        let wrong_family = vec![FilterSpec::new("x", WfpLayer::AleAuthConnectV4,
+            FilterAction::Permit,
+            FilterCondition::RemoteNet { addr: "fc00::".parse().unwrap(), prefix: 7 },
+            WEIGHT_LAN_PERMIT)];
+        assert!(validate_filter_specs(&wrong_family).is_err());
+        let any_plus = vec![FilterSpec::with_conditions("x", WfpLayer::AleAuthConnectV4,
+            FilterAction::Block,
+            vec![FilterCondition::Any, FilterCondition::RemotePort(53)], WEIGHT_DNS_BLOCK)];
+        assert!(validate_filter_specs(&any_plus).is_err());
+        // Install refuses malformed specs before any OS call.
+        assert!(KillSwitchSession::install(&bad_app).is_err());
+    }
+
 }
