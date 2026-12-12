@@ -756,6 +756,248 @@ pub fn valid_endpoint_url(url: &str) -> bool {
     valid_hostname(host.split(':').next().unwrap_or(""))
 }
 
+// ---------------------------------------------------------------------
+// FxA browser sign-in (WebChannel) + OAuth exchange payloads.
+// Android: FoxyBrowserLogin.kt + FxaAuth.kt. The login page runs in
+// a dedicated WebView2 window; an injected hook forwards
+// WebChannelMessageToChrome envelopes to the app, which replies via
+// WebChannelMessageToContent. Session token -> verified poll ->
+// PKCE authorization code (Hawk-signed, no redirect) -> tokens.
+// ---------------------------------------------------------------------
+
+/// Browser login URL (Firefox-desktop Sync context emits the
+/// session token over WebChannel; VPN scope comes later via API).
+pub const FXA_LOGIN_URL: &str =
+    "https://accounts.firefox.com/?context=fx_desktop_v3&service=sync&action=email";
+pub const FXA_API_BASE: &str = "https://api.accounts.firefox.com/v1";
+pub const FXA_OAUTH_TOKEN_URL: &str = "https://oauth.accounts.firefox.com/v1/token";
+pub const FXA_OAUTH_TOKEN_FALLBACK: &str =
+    "https://api.accounts.firefox.com/v1/oauth/token";
+/// Desktop Firefox UA for the login WebView (Android spoofs mobile;
+/// WebView2 is Chromium, so a desktop Firefox UA is the closer lie —
+/// live behaviour still needs a real Windows spike).
+pub const FXA_LOGIN_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0";
+
+/// Hosts allowed to navigate inside the login window / send
+/// WebChannel messages (Android allowlist).
+pub fn fxa_host_allowed(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "accounts.firefox.com" | "api.accounts.firefox.com" | "oauth.accounts.firefox.com"
+    ) || host == "mozilla.org"
+        || host.ends_with(".mozilla.org")
+        || host.ends_with(".firefox.com")
+}
+
+/// JS hook injected at document creation. Forwards envelopes by
+/// navigating a hidden iframe to `minab-foxy://webchannel/<b64url>`
+/// which the app intercepts and cancels (no Tauri IPC capability is
+/// granted to the remote FxA origin). `__foxyReply` is called by the
+/// app via script evaluation.
+pub const FXA_WEBCHANNEL_HOOK_JS: &str = r#"
+(function () {
+  if (window.__foxyHookInstalled) return;
+  window.__foxyHookInstalled = true;
+  function b64url(s) {
+    return btoa(unescape(encodeURIComponent(s)))
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function forward(detail) {
+    try {
+      var payload = JSON.stringify(detail);
+      var f = document.createElement('iframe');
+      f.style.display = 'none';
+      f.src = 'minab-foxy://webchannel/' + b64url(payload);
+      (document.documentElement || document).appendChild(f);
+      setTimeout(function () { f.remove(); }, 1000);
+    } catch (e) {}
+  }
+  window.addEventListener('WebChannelMessageToChrome', function (e) { forward(e.detail); });
+  document.addEventListener('WebChannelMessageToChrome', function (e) { forward(e.detail); });
+  window.__foxyReply = function (id, messageId, command, data) {
+    var detail = { id: id, message: { messageId: messageId, command: command, data: data } };
+    window.dispatchEvent(new CustomEvent('WebChannelMessageToContent', { detail: detail }));
+    document.dispatchEvent(new CustomEvent('WebChannelMessageToContent', { detail: detail }));
+  };
+})();
+"#;
+
+/// What one WebChannel envelope asks the app to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebChannelAction {
+    /// Reply with this JSON data object.
+    Reply(serde_json::Value),
+    /// Session token captured; `verified=false` means stash as
+    /// pending until a verified command / status poll confirms.
+    SessionToken { token: String, verified: bool },
+    /// A verified-flavoured command arrived; dispatch any pending.
+    VerifiedSignal,
+    Ignore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebChannelMessage {
+    pub id: String,
+    pub message_id: Option<String>,
+    pub command: String,
+    pub action: WebChannelAction,
+}
+
+/// Parse one envelope `{id, message:{command, data, messageId}}`.
+pub fn parse_webchannel(envelope_json: &str) -> Option<WebChannelMessage> {
+    let value: Value = serde_json::from_str(envelope_json).ok()?;
+    let id = value.get("id")?.as_str()?.to_string();
+    let message = value.get("message")?;
+    let command = message.get("command")?.as_str()?.to_string();
+    let message_id = message
+        .get("messageId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let data = message.get("data").cloned().unwrap_or(Value::Null);
+    let action = match command.as_str() {
+        "fxaccounts:fxa_status" => WebChannelAction::Reply(serde_json::json!({
+            "capabilities": {}, "signedInUser": null
+        })),
+        "fxaccounts:can_link_account" => {
+            WebChannelAction::Reply(serde_json::json!({ "ok": true }))
+        }
+        "fxaccounts:login" | "fxaccounts:oauth_login" => {
+            let token = data
+                .get("sessionToken")
+                .or_else(|| data.get("token"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !valid_session_token(token) {
+                WebChannelAction::Reply(serde_json::json!({ "ok": true }))
+            } else {
+                let verified = data.get("verified").and_then(|v| v.as_bool());
+                let reason = data
+                    .get("verificationReason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                WebChannelAction::SessionToken {
+                    token: token.to_ascii_lowercase(),
+                    verified: verified != Some(false) && reason.is_empty(),
+                }
+            }
+        }
+        other if other.contains("verified") => WebChannelAction::VerifiedSignal,
+        _ => WebChannelAction::Reply(serde_json::json!({ "ok": true })),
+    };
+    Some(WebChannelMessage {
+        id,
+        message_id,
+        command,
+        action,
+    })
+}
+
+/// JS to evaluate in the login window to answer one envelope.
+pub fn webchannel_reply_js(msg: &WebChannelMessage, data: &Value) -> String {
+    format!(
+        "window.__foxyReply({}, {}, {}, {})",
+        serde_json::to_string(&msg.id).unwrap_or_else(|_| "\"account_updates\"".into()),
+        serde_json::to_string(&msg.message_id).unwrap_or_else(|_| "null".into()),
+        serde_json::to_string(&msg.command).unwrap_or_else(|_| "\"\"".into()),
+        data
+    )
+}
+
+/// PKCE authorization request body (Hawk-signed POST, no redirect).
+pub fn oauth_authorization_body(state: &str, code_challenge: &str) -> String {
+    serde_json::json!({
+        "client_id": FXA_CLIENT_ID,
+        "response_type": "code",
+        "scope": FXA_SCOPE,
+        "state": state,
+        "access_type": "offline",
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+    })
+    .to_string()
+}
+
+pub fn oauth_token_body(code: &str, code_verifier: &str) -> String {
+    serde_json::json!({
+        "client_id": FXA_CLIENT_ID,
+        "grant_type": "authorization_code",
+        "code": code,
+        "code_verifier": code_verifier,
+    })
+    .to_string()
+}
+
+pub fn oauth_refresh_body(refresh_token: &str) -> String {
+    serde_json::json!({
+        "client_id": FXA_CLIENT_ID,
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "scope": FXA_SCOPE,
+    })
+    .to_string()
+}
+
+/// Parse `{code, state}` and require the state echo to match.
+pub fn parse_authorization_code(body: &str, expected_state: &str) -> Result<String, String> {
+    let value: Value =
+        serde_json::from_str(body).map_err(|e| format!("authorization response: {e}"))?;
+    let state = value.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    if state != expected_state {
+        return Err("authorization state mismatch; refusing token exchange".to_string());
+    }
+    value
+        .get("code")
+        .and_then(|v| v.as_str())
+        .filter(|c| !c.is_empty())
+        .map(|c| c.to_string())
+        .ok_or_else(|| "authorization response has no code".to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FxaTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_in_secs: u64,
+}
+
+pub fn parse_oauth_tokens(body: &str) -> Result<FxaTokens, String> {
+    let value: Value =
+        serde_json::from_str(body).map_err(|e| format!("token response: {e}"))?;
+    let access_token = value
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "token response has no access_token".to_string())?
+        .to_string();
+    Ok(FxaTokens {
+        access_token,
+        refresh_token: value
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.to_string()),
+        expires_in_secs: value
+            .get("expires_in")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(24 * 60 * 60),
+    })
+}
+
+/// `GET /v1/recovery_email/status` body -> verified?
+pub fn parse_verified_status(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("verified").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+/// base64url without padding (PKCE verifier/state from random bytes).
+pub fn base64url_nopad(bytes: &[u8]) -> String {
+    base64_encode(bytes, true, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,5 +1204,60 @@ mod tests {
         assert_eq!(settings.multiplex_streams, 64);
         assert_eq!(settings.country(), Some("DE".to_string()));
         assert_eq!(FoxySettings::default().country(), None);
+    }
+
+    #[test]
+    fn webchannel_login_capture() {
+        let token = "ab".repeat(32);
+        let env = format!(
+            r#"{{"id":"account_updates","message":{{"command":"fxaccounts:oauth_login","messageId":"m1","data":{{"sessionToken":"{token}","verified":true}}}}}}"#
+        );
+        let msg = parse_webchannel(&env).unwrap();
+        assert_eq!(
+            msg.action,
+            WebChannelAction::SessionToken { token: token.clone(), verified: true }
+        );
+        let env_pending = format!(
+            r#"{{"id":"account_updates","message":{{"command":"fxaccounts:login","data":{{"sessionToken":"{token}","verified":false,"verificationReason":"login"}}}}}}"#
+        );
+        assert_eq!(
+            parse_webchannel(&env_pending).unwrap().action,
+            WebChannelAction::SessionToken { token, verified: false }
+        );
+        // Forged/short token never captures.
+        let bad = r#"{"id":"account_updates","message":{"command":"fxaccounts:login","data":{"sessionToken":"xyz"}}}"#;
+        assert!(matches!(
+            parse_webchannel(bad).unwrap().action,
+            WebChannelAction::Reply(_)
+        ));
+        let status = parse_webchannel(
+            r#"{"id":"account_updates","message":{"command":"fxaccounts:fxa_status","data":{}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(status.action, WebChannelAction::Reply(_)));
+        assert!(fxa_host_allowed("accounts.firefox.com"));
+        assert!(fxa_host_allowed("vpn.mozilla.org"));
+        assert!(!fxa_host_allowed("evil.example"));
+        assert!(!fxa_host_allowed("firefox.com.evil.example"));
+    }
+
+    #[test]
+    fn oauth_exchange_payloads() {
+        let body = oauth_authorization_body("st", "ch");
+        assert!(body.contains("\"code_challenge_method\":\"S256\""));
+        assert!(!body.contains("redirect_uri"));
+        assert_eq!(
+            parse_authorization_code(r#"{"code":"c1","state":"st"}"#, "st").unwrap(),
+            "c1"
+        );
+        assert!(parse_authorization_code(r#"{"code":"c1","state":"xx"}"#, "st").is_err());
+        let tokens = parse_oauth_tokens(
+            r#"{"access_token":"at","refresh_token":"rt","expires_in":3600}"#,
+        )
+        .unwrap();
+        assert_eq!(tokens.expires_in_secs, 3600);
+        assert!(parse_verified_status(r#"{"verified":true}"#));
+        assert!(!parse_verified_status(r#"{"verified":false}"#));
+        assert_eq!(base64url_nopad(&[0xff, 0xee]), "_-4");
     }
 }

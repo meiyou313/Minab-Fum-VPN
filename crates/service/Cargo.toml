@@ -19,6 +19,14 @@ serde = { workspace = true }
 # Pinned to the same major line the vendored aether core uses, so the
 # API surface is the one already proven in third_party/aether.
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp"] }
+# Foxy h2 data plane (foxy_h2.rs): TLS+ALPN h2 CONNECT to Fastly edge.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+h2 = "0.4"
+http = "1"
+bytes = "1"
 
 [target.'cfg(windows)'.dependencies]
 # Win32 bindings for the executors (pipe server, Wintun loader, IP

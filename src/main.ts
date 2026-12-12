@@ -1016,7 +1016,8 @@ function foxyHtml(): string {
       <div class="traffic-head">🦊 ${t("foxyAccount")}</div>
       <span class="foxy-chip">${t("accountNotSignedIn")}</span>
       <p class="dns-desc">${t("foxySignedOutSub")}</p>
-      <button class="btn-primary dns-btn" data-action="notyet">${t("signInFirefox")}</button>
+      <button class="btn-primary dns-btn" data-action="foxysignin">${t("signInFirefox")}</button>
+      <button class="btn-ghost dns-btn" data-action="foxysignout">${t("signOut")}</button>
       <p class="warp-hint">${t("foxyFastlyLine")}</p>
     </section>
     <section class="card foxy-card">
@@ -1628,6 +1629,22 @@ async function handleAction(action: string): Promise<void> {
   if (action.startsWith("nav:")) { nav(action.slice(4) as Screen); return; }
   switch (action) {
     case "notyet": notYet(); return;
+    case "foxysignin": {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("foxy_sign_in");
+        toast(t("foxySignInOpened"));
+      } catch (e) { toast(String(e)); }
+      return;
+    }
+    case "foxysignout": {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("foxy_sign_out");
+        toast(t("foxySignedOut"));
+      } catch (e) { toast(String(e)); }
+      return;
+    }
     case "checkupdates": void checkForUpdates(); return;
     case "sharddelay": {
       state.shardDelay = t("connecting");

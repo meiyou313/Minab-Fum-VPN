@@ -36,4 +36,6 @@ windows-sys = { version = "0.59", features = [
     # ShellExecuteExW/SHELLEXECUTEINFOW are gated behind this in windows-sys 0.59.
     "Win32_System_Registry",
     "Win32_UI_WindowsAndMessaging",
+    # BCryptGenRandom for PKCE verifier/state.
+    "Win32_Security_Cryptography",
 ] }

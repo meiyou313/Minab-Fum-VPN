@@ -55,10 +55,47 @@ fn https(
     Ok((status, headers, body.to_string()))
 }
 
-/// SOCKS front skeleton: real listener + greeting/CONNECT parse,
-/// honest refusal (reply 0x01) until the h2 data plane can carry
-/// the stream. Fake-DNS and local destinations refused per policy.
-fn run_socks_front(stop: Arc<AtomicBool>) {
+/// Parse a SOCKS5 CONNECT request into `host:port` authority.
+/// Returns (authority, host_for_policy).
+fn parse_socks_connect(buf: &[u8]) -> Option<(String, String)> {
+    if buf.len() < 4 || buf[0] != 5 || buf[1] != 1 {
+        return None;
+    }
+    match buf[3] {
+        1 if buf.len() >= 10 => {
+            let ip = std::net::Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
+            let port = u16::from_be_bytes([buf[8], buf[9]]);
+            Some((format!("{ip}:{port}"), ip.to_string()))
+        }
+        3 if buf.len() > 5 => {
+            let len = buf[4] as usize;
+            if buf.len() < 5 + len + 2 {
+                return None;
+            }
+            let host = String::from_utf8_lossy(&buf[5..5 + len]).into_owned();
+            let port = u16::from_be_bytes([buf[5 + len], buf[6 + len]]);
+            Some((format!("{host}:{port}"), host))
+        }
+        4 if buf.len() >= 22 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[4..20]);
+            let ip = std::net::Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([buf[20], buf[21]]);
+            Some((format!("[{ip}]:{port}"), ip.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// SOCKS front: greeting/CONNECT parse, policy refusal for fake-DNS
+/// and local destinations, otherwise hand the flow to the h2
+/// session (CONNECT to the edge). Success reply is sent before the
+/// pump; an edge refusal closes the flow (documented).
+fn run_socks_front(
+    stop: Arc<AtomicBool>,
+    runtime: tokio::runtime::Handle,
+    session: Arc<crate::foxy_h2::H2Session>,
+) {
     let listener = match TcpListener::bind(("127.0.0.1", FOXY_SOCKS_PORT)) {
         Ok(l) => l,
         Err(_) => return,
@@ -67,34 +104,63 @@ fn run_socks_front(stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((mut stream, _)) => {
+                let runtime = runtime.clone();
+                let session = session.clone();
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 512];
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    // greeting
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                     if stream.read(&mut buf).unwrap_or(0) < 2 || buf[0] != 5 {
                         return;
                     }
                     let _ = stream.write_all(&[5, 0]);
                     let n = stream.read(&mut buf).unwrap_or(0);
-                    if n < 4 || buf[0] != 5 {
+                    let Some((authority, host)) = parse_socks_connect(&buf[..n]) else {
+                        let _ = stream.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+                        return;
+                    };
+                    if is_fake_dns_address(&host) || is_local_destination(&host) {
+                        let _ = stream.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
                         return;
                     }
-                    // CONNECT target policy check (domain form).
-                    let mut reply = [5u8, 1, 0, 1, 0, 0, 0, 0, 0, 0];
-                    if buf[3] == 3 && n > 5 {
-                        let len = buf[4] as usize;
-                        if 5 + len <= n {
-                            let host = String::from_utf8_lossy(&buf[5..5 + len]).into_owned();
-                            if is_fake_dns_address(&host) || is_local_destination(&host) {
-                                reply[1] = 2; // not allowed by ruleset
-                            }
-                        }
+                    if stream
+                        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                        .is_err()
+                    {
+                        return;
                     }
-                    let _ = stream.write_all(&reply);
+                    let _ = stream.set_read_timeout(None);
+                    let _ = stream.set_nonblocking(true);
+                    runtime.spawn(async move {
+                        match tokio::net::TcpStream::from_std(stream) {
+                            Ok(client) => {
+                                let _ = session.pump_flow(authority, client).await;
+                            }
+                            Err(_) => {}
+                        }
+                    });
                 });
             }
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
+    }
+}
+
+#[cfg(test)]
+mod socks_tests {
+    use super::parse_socks_connect;
+
+    #[test]
+    fn parse_targets() {
+        let mut domain = vec![5, 1, 0, 3, 11];
+        domain.extend_from_slice(b"example.com");
+        domain.extend_from_slice(&443u16.to_be_bytes());
+        assert_eq!(
+            parse_socks_connect(&domain).unwrap().0,
+            "example.com:443"
+        );
+        let v4 = [5, 1, 0, 1, 1, 2, 3, 4, 0, 80];
+        assert_eq!(parse_socks_connect(&v4).unwrap().0, "1.2.3.4:80");
+        assert!(parse_socks_connect(&[5, 3, 0, 1]).is_none());
     }
 }
 
@@ -139,6 +205,8 @@ pub struct FoxyTransport {
     connected_at: Option<Instant>,
     events: Vec<StatusEvent>,
     front_stop: Option<Arc<AtomicBool>>,
+    runtime: Option<tokio::runtime::Runtime>,
+    session: Option<Arc<crate::foxy_h2::H2Session>>,
 }
 
 impl FoxyTransport {
@@ -150,6 +218,8 @@ impl FoxyTransport {
             connected_at: None,
             events: Vec::new(),
             front_stop: None,
+            runtime: None,
+            session: None,
         }
     }
 
@@ -224,6 +294,47 @@ impl FoxyTransport {
             .unwrap_or_default()
     }
 
+    /// Store OAuth tokens from the app sign-in flow, DPAPI-sealed
+    /// under the service account (same blob `access_token` reads).
+    pub fn store_tokens(
+        &self,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        expires_in_secs: u64,
+    ) -> Result<(), String> {
+        if access_token.trim().is_empty() {
+            return Err("empty Foxy access token".to_string());
+        }
+        let plain = serde_json::json!({
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_in_secs": expires_in_secs,
+            "stored_at_unix": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        })
+        .to_string();
+        let sealed = crate::identity::win_crypto::dpapi_protect(plain.as_bytes())?;
+        std::fs::create_dir_all(&self.paths.data_dir)
+            .map_err(|e| format!("foxy data dir: {e}"))?;
+        std::fs::write(self.paths.token_blob(), sealed)
+            .map_err(|e| format!("write foxy token blob: {e}"))?;
+        let _ = std::fs::remove_file(self.paths.data_dir.join("pending.dpapi"));
+        Ok(())
+    }
+
+    pub fn sign_out(&self) -> Result<(), String> {
+        for name in ["tokens.dpapi", "pending.dpapi"] {
+            let path = self.paths.data_dir.join(name);
+            if path.is_file() {
+                std::fs::remove_file(&path)
+                    .map_err(|e| format!("remove foxy {name}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn sign_in_state(&self) -> FoxySignIn {
         if self.paths.data_dir.join("pending.dpapi").is_file() {
             FoxySignIn::Pending
@@ -260,22 +371,77 @@ impl Transport for FoxyTransport {
                     &countries, pinned.as_deref(), &std::collections::HashMap::new(),
                 ).map_err(TransportError::Failed)?;
                 let pass = self.mint_pass(&token).map_err(TransportError::Failed)?;
-                let edge_host = country.candidates.first()
-                    .map(|e| e.host.clone()).unwrap_or_default();
+                let edge = country.candidates.first().cloned().ok_or_else(|| {
+                    TransportError::Failed("Foxy country has no edge candidate".into())
+                })?;
+                let edge_host = edge.host.clone();
+                let edge_port = if edge.port == 0 { 443 } else { edge.port };
                 let edge_ips = self.doh_resolve(&edge_host);
-                // SOCKS front up (refuses streams until h2 lands).
+                let addr: std::net::SocketAddr = edge_ips
+                    .first()
+                    .and_then(|ip| format!("{ip}:{edge_port}").parse().ok())
+                    .or_else(|| {
+                        std::net::ToSocketAddrs::to_socket_addrs(&(
+                            edge_host.as_str(),
+                            edge_port,
+                        ))
+                        .ok()
+                        .and_then(|mut it| it.next())
+                    })
+                    .ok_or_else(|| {
+                        TransportError::Failed(format!(
+                            "could not resolve Foxy edge {edge_host}"
+                        ))
+                    })?;
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .map_err(|e| TransportError::Failed(format!("foxy runtime: {e}")))?;
+                let settings = config.foxy.normalised();
+                let session = runtime
+                    .block_on(crate::foxy_h2::connect_session(
+                        addr,
+                        &edge_host,
+                        pass.token.clone(),
+                        settings.tls_split_mode,
+                        settings.multiplex_streams,
+                    ))
+                    .map_err(TransportError::Failed)?;
+                let session = Arc::new(session);
                 let stop = Arc::new(AtomicBool::new(false));
                 let flag = stop.clone();
-                std::thread::spawn(move || run_socks_front(flag));
+                let handle = runtime.handle().clone();
+                let front_session = session.clone();
+                std::thread::spawn(move || run_socks_front(flag, handle, front_session));
                 self.front_stop = Some(stop);
-                self.message = Some(format!(
-                    "Foxy control plane OK: {} via {} ({} edge IPs), pass expires {:?}; HTTP/2 data plane not integrated yet",
-                    country.code, edge_host, edge_ips.len(), pass.expires_at
-                ));
-                Err(TransportError::NotImplemented(
-                    "Foxy HTTP/2 data plane is not integrated in this build; control plane and SOCKS front are up, no tunnel was started"
-                        .to_string(),
-                ))
+                self.session = Some(session);
+                self.runtime = Some(runtime);
+                // Connected only after real bytes through the front.
+                std::thread::sleep(Duration::from_millis(300));
+                match crate::supervisor::probe_data_plane(
+                    std::net::SocketAddr::from(([127, 0, 0, 1], FOXY_SOCKS_PORT)),
+                    Duration::from_secs(20),
+                ) {
+                    crate::supervisor::ProbeOutcome::DataPlaneOk { .. } => {
+                        self.state = TransportState::Connected;
+                        self.connected_at = Some(Instant::now());
+                        self.message = Some(format!(
+                            "Foxy connected: {} via {} ({} edge IPs), pass expires {:?}",
+                            country.code,
+                            edge_host,
+                            edge_ips.len(),
+                            pass.expires_at
+                        ));
+                        Ok(())
+                    }
+                    other => {
+                        let _ = self.stop();
+                        Err(TransportError::Failed(format!(
+                            "Foxy data-plane probe failed: {other:?}; no tunnel claimed"
+                        )))
+                    }
+                }
             }
         }
     }
@@ -283,6 +449,10 @@ impl Transport for FoxyTransport {
     fn stop(&mut self) -> TransportResult<()> {
         if let Some(stop) = self.front_stop.take() {
             stop.store(true, Ordering::Relaxed);
+        }
+        self.session = None;
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_secs(2));
         }
         self.state = TransportState::Disconnected;
         self.connected_at = None;

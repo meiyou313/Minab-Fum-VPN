@@ -210,6 +210,35 @@ impl ServiceState {
                     crate::identity::handle_identity_action(action)
                 }
             }
+            Request::FoxyStoreTokens {
+                access_token,
+                refresh_token,
+                expires_in_secs,
+            } => {
+                let foxy = crate::foxy_transport::FoxyTransport::new(
+                    crate::foxy_transport::FoxyPaths::resolve(),
+                );
+                match foxy.store_tokens(
+                    &access_token,
+                    refresh_token.as_deref(),
+                    expires_in_secs,
+                ) {
+                    Ok(()) => {
+                        self.log("info", "Foxy sign-in stored".to_string());
+                        Response::Ack
+                    }
+                    Err(e) => Response::error(ErrorCode::Internal, e),
+                }
+            }
+            Request::FoxySignOut => {
+                let foxy = crate::foxy_transport::FoxyTransport::new(
+                    crate::foxy_transport::FoxyPaths::resolve(),
+                );
+                match foxy.sign_out() {
+                    Ok(()) => Response::Ack,
+                    Err(e) => Response::error(ErrorCode::Internal, e),
+                }
+            }
         }
     }
 

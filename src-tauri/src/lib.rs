@@ -1031,6 +1031,347 @@ fn list_installed_apps() -> Vec<InstalledApp> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+// ---------------------------------------------------------------------
+// Foxy FxA sign-in window (WebView2 + WebChannel hook). The remote
+// FxA origin gets NO Tauri IPC capability: the injected hook forwards
+// envelopes via a cancelled `minab-foxy://` iframe navigation, and
+// replies are evaluated as script. Captured session token ->
+// verified poll -> PKCE code -> OAuth tokens -> service DPAPI store.
+// ---------------------------------------------------------------------
+
+fn foxy_random_bytes(len: usize) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        let mut buf = vec![0u8; len];
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                len as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            return buf;
+        }
+    }
+    // Non-Windows/dev fallback only (never a Windows release path).
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        ^ (std::process::id() as u128) << 64;
+    (0..len)
+        .map(|i| ((seed >> ((i % 16) * 8)) & 0xff) as u8 ^ (i as u8).wrapping_mul(31))
+        .collect()
+}
+
+fn foxy_curl(
+    method: &str,
+    url: &str,
+    headers: &[String],
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new("curl.exe");
+    cmd.args([
+        "-sS",
+        "-i",
+        "--max-time",
+        "30",
+        "--connect-timeout",
+        "12",
+        "-X",
+        method,
+        "-H",
+        "Accept: application/json",
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        "User-Agent: MozillaVPN/2.24.0 (sys:windows)",
+    ]);
+    for h in headers {
+        cmd.args(["-H", h.as_str()]);
+    }
+    if body.is_some() {
+        cmd.args(["--data-binary", "@-"]);
+    }
+    cmd.arg(url)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("curl: {e}"))?;
+    if let (Some(stdin), Some(body)) = (child.stdin.as_mut(), body) {
+        let _ = stdin.write_all(body.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl wait: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .ok_or_else(|| "curl: no HTTP response".to_string())?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| "curl: bad status line".to_string())?;
+    Ok((status, resp_body.to_string()))
+}
+
+fn foxy_hawk(
+    session_token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<String, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let nonce = minab_fum_core::foxy::base64url_nopad(&foxy_random_bytes(6));
+    minab_fum_core::foxy::hawk_header(
+        session_token,
+        method,
+        "api.accounts.firefox.com",
+        443,
+        path,
+        body,
+        ts,
+        &nonce,
+    )
+    .ok_or_else(|| "hawk signing failed".to_string())
+}
+
+/// Session token -> OAuth tokens -> service DPAPI store. Blocking;
+/// run on a worker thread. Polls verified status like Android.
+fn foxy_complete_login(session_token: &str) -> Result<(), String> {
+    use minab_fum_core::foxy::*;
+    let mut verified = false;
+    for _ in 0..100 {
+        let hawk = foxy_hawk(session_token, "GET", "/v1/recovery_email/status", None)?;
+        let (status, body) = foxy_curl(
+            "GET",
+            &format!("{FXA_API_BASE}/recovery_email/status"),
+            &[format!("Authorization: {hawk}")],
+            None,
+        )?;
+        if status == 200 && parse_verified_status(&body) {
+            verified = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+    if !verified {
+        return Err("Firefox account not verified yet; finish verification and retry".into());
+    }
+    let verifier = base64url_nopad(&foxy_random_bytes(32));
+    let challenge = pkce_challenge(&verifier);
+    let state = base64url_nopad(&foxy_random_bytes(16));
+    let auth_body = oauth_authorization_body(&state, &challenge);
+    let hawk = foxy_hawk(
+        session_token,
+        "POST",
+        "/v1/oauth/authorization",
+        Some(&auth_body),
+    )?;
+    let (status, body) = foxy_curl(
+        "POST",
+        &format!("{FXA_API_BASE}/oauth/authorization"),
+        &[format!("Authorization: {hawk}")],
+        Some(&auth_body),
+    )?;
+    if status != 200 {
+        return Err(format!("FxA authorization failed (HTTP {status})"));
+    }
+    let code = parse_authorization_code(&body, &state)?;
+    let token_body = oauth_token_body(&code, &verifier);
+    let mut last_err = String::new();
+    for url in [FXA_OAUTH_TOKEN_URL, FXA_OAUTH_TOKEN_FALLBACK] {
+        match foxy_curl("POST", url, &[], Some(&token_body)) {
+            Ok((200, body)) => {
+                let tokens = parse_oauth_tokens(&body)?;
+                let response = minab_fum_ipc::client::request(
+                    minab_fum_ipc::Request::FoxyStoreTokens {
+                        access_token: tokens.access_token,
+                        refresh_token: tokens.refresh_token,
+                        expires_in_secs: tokens.expires_in_secs,
+                    },
+                )
+                .map_err(|e| format!("store Foxy tokens via service: {e}"))?;
+                return match response {
+                    minab_fum_ipc::Response::Ack => Ok(()),
+                    minab_fum_ipc::Response::Error { message, .. } => Err(message),
+                    _ => Err("unexpected service response storing Foxy tokens".into()),
+                };
+            }
+            Ok((status, _)) => last_err = format!("FxA token exchange HTTP {status}"),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn foxy_b64url_decode(input: &str) -> Option<Vec<u8>> {
+    let mut s = input.replace('-', "+").replace('_', "/");
+    while s.len() % 4 != 0 {
+        s.push('=');
+    }
+    // Small strict decoder (payloads are our own hook's output).
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            b'=' => Some(0),
+            _ => None,
+        }
+    };
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 4 {
+            return None;
+        }
+        let n = (val(chunk[0])? << 18)
+            | (val(chunk[1])? << 12)
+            | (val(chunk[2])? << 6)
+            | val(chunk[3])?;
+        out.push((n >> 16) as u8);
+        if chunk[2] != b'=' {
+            out.push((n >> 8) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+#[tauri::command]
+fn foxy_sign_in(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    use minab_fum_core::foxy::*;
+    if app.get_webview_window("foxy-login").is_some() {
+        return Ok("already-open".to_string());
+    }
+    let replies: std::sync::Arc<Mutex<Vec<String>>> =
+        std::sync::Arc::new(Mutex::new(Vec::new()));
+    let replies_nav = replies.clone();
+    let app_nav = app.clone();
+    let url: tauri::Url = FXA_LOGIN_URL
+        .parse()
+        .map_err(|e| format!("login url: {e}"))?;
+    let window = tauri::WebviewWindowBuilder::new(
+        &app,
+        "foxy-login",
+        tauri::WebviewUrl::External(url),
+    )
+    .title("Sign in to Firefox")
+    .inner_size(480.0, 760.0)
+    .user_agent(FXA_LOGIN_USER_AGENT)
+    .initialization_script(FXA_WEBCHANNEL_HOOK_JS)
+    .on_navigation(move |nav_url| {
+        let text = nav_url.as_str();
+        if let Some(payload) = text.strip_prefix("minab-foxy://webchannel/") {
+            if let Some(bytes) = foxy_b64url_decode(payload) {
+                if let Ok(json) = String::from_utf8(bytes) {
+                    if let Some(msg) = parse_webchannel(&json) {
+                        match &msg.action {
+                            WebChannelAction::Reply(data) => {
+                                if let Ok(mut q) = replies_nav.lock() {
+                                    q.push(webchannel_reply_js(&msg, data));
+                                }
+                            }
+                            WebChannelAction::SessionToken { token, verified } => {
+                                if let Ok(mut q) = replies_nav.lock() {
+                                    q.push(webchannel_reply_js(
+                                        &msg,
+                                        &serde_json::json!({ "ok": true }),
+                                    ));
+                                }
+                                if *verified {
+                                    let token = token.clone();
+                                    let app2 = app_nav.clone();
+                                    std::thread::spawn(move || {
+                                        let result = foxy_complete_login(&token);
+                                        if let Some(state) =
+                                            app2.try_state::<AppState>()
+                                        {
+                                            state.push_log(
+                                                if result.is_ok() { "info" } else { "error" },
+                                                "app",
+                                                &match &result {
+                                                    Ok(()) => {
+                                                        "Foxy sign-in complete".to_string()
+                                                    }
+                                                    Err(e) => {
+                                                        format!("Foxy sign-in failed: {e}")
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        if result.is_ok() {
+                                            if let Some(w) =
+                                                app2.get_webview_window("foxy-login")
+                                            {
+                                                let _ = w.close();
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return false; // cancel bridge navigation
+        }
+        // Navigation allowlist: FxA/Mozilla hosts only.
+        nav_url
+            .host_str()
+            .map(fxa_host_allowed)
+            .unwrap_or(false)
+    })
+    .build()
+    .map_err(|e| format!("open Foxy sign-in window: {e}"))?;
+    // Reply pump: evaluate queued WebChannel replies in the page.
+    std::thread::spawn(move || loop {
+        if window.is_visible().map(|v| !v).unwrap_or(true)
+            && app.get_webview_window("foxy-login").is_none()
+        {
+            break;
+        }
+        let queued: Vec<String> = replies
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for js in queued {
+            let _ = window.eval(&js);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    });
+    state.push_log("info", "app", "Foxy sign-in window opened");
+    Ok("opened".to_string())
+}
+
+#[tauri::command]
+fn foxy_sign_out() -> Result<(), String> {
+    match minab_fum_ipc::client::request(minab_fum_ipc::Request::FoxySignOut) {
+        Ok(minab_fum_ipc::Response::Ack) => Ok(()),
+        Ok(minab_fum_ipc::Response::Error { message, .. }) => Err(message),
+        Ok(_) => Err("unexpected service response".into()),
+        Err(e) => Err(format!("service unavailable: {e}")),
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1058,7 +1399,9 @@ pub fn run() {
             log_event,
             clear_gateway_cache,
             dns_probe,
-            list_installed_apps
+            list_installed_apps,
+            foxy_sign_in,
+            foxy_sign_out
         ])
         .setup(|app| {
             // Settings store: <app config dir>/settings.json.

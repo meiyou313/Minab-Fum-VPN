@@ -197,6 +197,15 @@ pub enum Request {
     GetLogs { since: u64 },
     SetKillSwitch { enabled: bool },
     Identity { action: IdentityAction },
+    /// Store Foxy OAuth tokens from the app's FxA sign-in window.
+    /// The service DPAPI-protects them; plaintext never rests on disk.
+    FoxyStoreTokens {
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_in_secs: u64,
+    },
+    /// Delete stored Foxy tokens (sign out).
+    FoxySignOut,
     Ping,
 }
 
