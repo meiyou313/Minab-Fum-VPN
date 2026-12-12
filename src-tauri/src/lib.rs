@@ -1,18 +1,197 @@
 //! Minab Fum VPN — Tauri application crate.
 //!
-//! Phase 1 scaffold: window + system-tray stub + a status command the UI
-//! polls. No tunnel is started yet; the UI must never claim a connection
-//! that the core has not verified (same rule as the Android app).
+//! Phase 2: window + system-tray stub + a status command the UI polls,
+//! a persisted settings store (`settings.json` in the app config dir,
+//! schema mirroring the Android parity checklist §8) and an in-memory
+//! app/core log buffer feeding the Logs screen. No tunnel is started
+//! yet; the UI must never claim a connection that the core has not
+//! verified (same rule as the Android app).
+//!
+//! Settings layout: one flat JSON object, like Android's
+//! SharedPreferences. Global keys (`active_profile`, `app_language`,
+//! `language_chosen`, `theme_mode`, `sections_open`, `log_wrap`) are
+//! stored unprefixed. Per-profile keys are namespaced `p{n}_<key>` for
+//! profiles B–D; profile A keeps the bare key (Android's Profiles.kt
+//! reads an unprefixed key as Profile A, so this also keeps
+//! `default_protocol` etc. readable at the top level).
 
 use serde::Serialize;
+use serde_json::{json, Map, Value};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    Manager,
+    Manager, State,
 };
 
+const MAX_LOG_ENTRIES: usize = 2000;
+
+/// One line in the log buffer shown on the Logs screen. `source` is
+/// "app" or "core" (the Android LogTab split); `level` is one of
+/// error/warn/info/debug/trace.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct LogEntry {
+    pub time: String,
+    pub level: String,
+    pub source: String,
+    pub message: String,
+}
+
+pub struct AppState {
+    settings_path: Mutex<Option<PathBuf>>,
+    config_dir: Mutex<Option<PathBuf>>,
+    logs: Mutex<VecDeque<LogEntry>>,
+}
+
+impl AppState {
+    fn new() -> Self {
+        let state = AppState {
+            settings_path: Mutex::new(None),
+            config_dir: Mutex::new(None),
+            logs: Mutex::new(VecDeque::new()),
+        };
+        state.push_log("info", "app", "Minab Fum VPN started");
+        state.push_log(
+            "info",
+            "app",
+            "Tunnel engine not started (not yet implemented in this build)",
+        );
+        state
+    }
+
+    fn push_log(&self, level: &str, source: &str, message: &str) {
+        if let Ok(mut logs) = self.logs.lock() {
+            if logs.len() >= MAX_LOG_ENTRIES {
+                logs.pop_front();
+            }
+            logs.push_back(LogEntry {
+                time: clock_now(),
+                level: level.to_string(),
+                source: source.to_string(),
+                message: message.to_string(),
+            });
+        }
+    }
+
+    fn settings_file(&self) -> Result<PathBuf, String> {
+        self.settings_path
+            .lock()
+            .map_err(|_| "settings state poisoned".to_string())?
+            .clone()
+            .ok_or_else(|| "settings store not ready".to_string())
+    }
+
+    /// Raw stored object (no defaults merged), {} when absent/corrupt.
+    fn read_stored(&self) -> Map<String, Value> {
+        let Ok(path) = self.settings_file() else {
+            return Map::new();
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Map::new();
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        }
+    }
+
+    fn write_stored(&self, map: &Map<String, Value>) -> Result<(), String> {
+        let path = self.settings_file()?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let text = serde_json::to_string_pretty(&Value::Object(map.clone()))
+            .map_err(|e| e.to_string())?;
+        // Write-then-rename so a crash mid-write cannot truncate settings.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// HH:MM:SS in UTC from the system clock (std only, no chrono).
+fn clock_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Defaults for global keys + profile A (bare) keys, mirroring parity
+/// checklist §8 and the Android enums. Uncertain defaults are marked.
+fn default_settings() -> Map<String, Value> {
+    let value = json!({
+        // Global (not profiled)
+        "active_profile": 0,
+        "app_language": "en",
+        "language_chosen": false,
+        "theme_mode": "dark",
+        "sections_open": { "profile": true },
+        "log_wrap": true,
+        // Per-profile (profile A shown bare; B–D stored as p{n}_<key>)
+        "default_protocol": "wireguard",
+        "tunnel_mode": "vpn",
+        "proxy_listen_port": 10808,
+        "lan_sharing": false,
+        "start_with_windows": false,
+        "kill_switch": false,
+        "auto_reconnect": true,
+        "local_network_access": false,
+        "iran_bypass": false,
+        "perf_profile": "auto",
+        "log_level": "info",
+        "tun_engine": "legacy",
+        "default_scan": "both",
+        "default_scan_mode": "balanced",
+        "endpoint_discovery": "cache",
+        "default_masque_transport": "h2",
+        "warp_scanner_mode": "ptech-ipv4",
+        "obfuscation_profile": "balanced",
+        "obfuscation_jc": 0,
+        "obfuscation_jmin": 0,
+        "obfuscation_jmax": 0,
+        "obfuscation_i1": "",
+        "obfuscation_i2": "",
+        "retry_obfuscation_profiles": true,
+        "manual_endpoint": "",
+        "manual_inner_endpoint": "",
+        "tls_curve_preset": "chrome",
+        "wireguard_data_check": true,
+        "h2_fragmentation": "on",
+        "mixed_case_sni": false,
+        "mtu_automatic_scan": true,
+        "dns_servers": "",
+        "chain_armed": false,
+        "chain_outer_mode": "auto",
+        "tor_chain_armed": true,
+        "chain_outer_mode_tor": "auto",
+        "mim_armed": false,
+        "psiphon_connection_mode": "auto",
+        "psiphon_cdn_edge_ips": "",
+        "psiphon_cdn_sni_hostnames": "",
+        "psiphon_egress_region": "auto",
+        "tor_connection_mode": "auto",
+        "tor_manual_bridges": "",
+        "tor_exit_region": "auto",
+        "shard_custom_cf_ip": "",
+        "smart_split_enabled": false,
+        "split_mode": "all"
+    });
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
 /// Connection state reported to the frontend. Mirrors the Android
-/// `TunnelStatus` states; phase 1 only ever reports `Disconnected`.
+/// `TunnelStatus` states; this phase only ever reports `Disconnected`.
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelStatus {
@@ -29,10 +208,25 @@ pub struct TunnelStatus {
 }
 
 #[tauri::command]
-fn tunnel_status() -> TunnelStatus {
+fn tunnel_status(state: State<'_, AppState>) -> TunnelStatus {
+    let stored = state.read_stored();
+    let profile = stored
+        .get("active_profile")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let key = if profile == 0 {
+        "default_protocol".to_string()
+    } else {
+        format!("p{profile}_default_protocol")
+    };
+    let protocol = stored
+        .get(&key)
+        .and_then(Value::as_str)
+        .unwrap_or("wireguard")
+        .to_string();
     TunnelStatus {
         state: "disconnected".into(),
-        protocol: "wireguard".into(),
+        protocol,
         exit_ip: None,
         exit_country: None,
         latency_ms: None,
@@ -44,14 +238,161 @@ fn tunnel_status() -> TunnelStatus {
     }
 }
 
+/// Full settings object: stored values merged over the defaults.
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Value {
+    let mut merged = default_settings();
+    for (key, value) in state.read_stored() {
+        merged.insert(key, value);
+    }
+    Value::Object(merged)
+}
+
+/// Persist one key immediately (the frontend calls this on every
+/// control change). Key namespacing is the frontend's job, matching
+/// Android's `profiled()` translation layer.
+#[tauri::command]
+fn set_setting(
+    key: String,
+    value: Value,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut stored = state.read_stored();
+    stored.insert(key.clone(), value);
+    state.write_stored(&stored)?;
+    // UI-chrome keys would flood the log; everything else is recorded.
+    if key != "sections_open" && key != "log_wrap" {
+        state.push_log("info", "app", &format!("Setting saved: {key}"));
+    }
+    Ok(())
+}
+
+/// Replace the whole stored object (backup restore).
+#[tauri::command]
+fn save_settings(settings: Value, state: State<'_, AppState>) -> Result<(), String> {
+    let map = match settings {
+        Value::Object(map) => map,
+        _ => return Err("settings must be a JSON object".to_string()),
+    };
+    state.write_stored(&map)?;
+    state.push_log("info", "app", "Settings restored from backup");
+    Ok(())
+}
+
+/// Clear every stored value; defaults apply from then on.
+#[tauri::command]
+fn reset_settings(state: State<'_, AppState>) -> Result<(), String> {
+    state.write_stored(&Map::new())?;
+    state.push_log("info", "app", "Settings reset to defaults");
+    Ok(())
+}
+
+#[tauri::command]
+fn get_logs(state: State<'_, AppState>) -> Vec<LogEntry> {
+    state
+        .logs
+        .lock()
+        .map(|logs| logs.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn clear_logs(state: State<'_, AppState>) {
+    if let Ok(mut logs) = state.logs.lock() {
+        logs.clear();
+    }
+}
+
+/// Let the frontend record real UI events (navigation, profile or
+/// language switches) into the same buffer the Logs screen reads.
+#[tauri::command]
+fn log_event(level: String, source: String, message: String, state: State<'_, AppState>) {
+    let level = match level.as_str() {
+        "error" | "warn" | "debug" | "trace" => level.as_str(),
+        _ => "info",
+    };
+    let source = if source == "core" { "core" } else { "app" };
+    state.push_log(level, source, &message);
+}
+
+/// Delete the saved gateway cache if one exists. Returns how many
+/// cache files were removed (0 until the scanner phase writes one) so
+/// the UI can report honestly instead of pretending.
+#[tauri::command]
+fn clear_gateway_cache(state: State<'_, AppState>) -> Result<u32, String> {
+    let dir = state
+        .config_dir
+        .lock()
+        .map_err(|_| "settings state poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "settings store not ready".to_string())?;
+    let mut removed = 0u32;
+    for name in ["gateway_cache.json", "gateways.json"] {
+        let path = dir.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            removed += 1;
+        }
+    }
+    state.push_log(
+        "info",
+        "app",
+        &format!("Gateway cache clear requested ({removed} file(s) removed)"),
+    );
+    Ok(removed)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![tunnel_status])
+        .manage(AppState::new())
+        .invoke_handler(tauri::generate_handler![
+            tunnel_status,
+            get_settings,
+            set_setting,
+            save_settings,
+            reset_settings,
+            get_logs,
+            clear_logs,
+            log_event,
+            clear_gateway_cache
+        ])
         .setup(|app| {
+            // Settings store: <app config dir>/settings.json.
+            let state = app.state::<AppState>();
+            match app.path().app_config_dir() {
+                Ok(dir) => {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let file = dir.join("settings.json");
+                    let existed = file.exists();
+                    if let Ok(mut slot) = state.settings_path.lock() {
+                        *slot = Some(file);
+                    }
+                    if let Ok(mut slot) = state.config_dir.lock() {
+                        *slot = Some(dir);
+                    }
+                    state.push_log(
+                        "info",
+                        "app",
+                        if existed {
+                            "Settings loaded from settings.json"
+                        } else {
+                            "No settings file yet; defaults apply until first change"
+                        },
+                    );
+                }
+                Err(e) => {
+                    state.push_log(
+                        "error",
+                        "app",
+                        &format!("Could not resolve app config dir: {e}"),
+                    );
+                }
+            }
+
             // System tray: the Windows equivalent of the Android Quick
-            // Settings tile. Phase 1 is a stub (Open / Quit); connect and
-            // disconnect actions land with the tunnel service.
+            // Settings tile. Stub (Open / Quit); connect and disconnect
+            // actions land with the tunnel service.
             let open = MenuItem::with_id(app, "open", "Open Minab Fum VPN", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
