@@ -1,9 +1,9 @@
 # Fonts (Vazirmatn / Noto Sans SC)
 
-Phase 2 research, worker C. **Status: license verified, font files NOT yet
-copied** — see "Blocker" below. Nothing in `src/` was changed by this task;
-`src/styles.css` already names `"Vazirmatn"` first in its font stack and
-falls back to Segoe UI/Tahoma until the files land.
+Phase 2 research, worker C. **Status: done** — Vazirmatn v33.003 is
+embedded as data-URI woff2 in `src/assets/fonts.css` with the OFL
+text in `src/assets/OFL.txt`; `src/styles.css` names `"Vazirmatn"`
+first in its font stack. The research notes below are historical.
 
 ## What upstream ships
 

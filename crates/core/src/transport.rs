@@ -159,8 +159,10 @@ impl Transport for StubTransport {
     }
 }
 
-/// Factory the service uses today: every method maps to its stub.
-/// Real engines replace entries here one method at a time.
+/// Legacy stub factory kept for tests/plumbing only. The service
+/// drives real per-method transports (supervisor, Tor, Psiphon,
+/// Foxy, SHARD, DNS tunnels, Lantern); nothing in production
+/// routes through this stub.
 pub fn transport_for(protocol: Protocol) -> Box<dyn Transport> {
     Box::new(StubTransport::new(protocol))
 }

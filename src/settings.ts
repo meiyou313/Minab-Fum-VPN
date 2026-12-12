@@ -105,6 +105,7 @@ export const DEFAULTS: SettingsMap = {
   foxy_selected_country: "auto",
   foxy_tls_split_mode: "OFF",
   foxy_multiplex_streams: 32,
+  foxy_upstream_proxy_enabled: false,
   dns_tunnel_method: "stormdns",
   dns_tunnel_domain: "",
   dns_tunnel_key: "",
@@ -192,17 +193,28 @@ export function getNumber(key: string): number {
   return Number(getSetting(key) ?? 0);
 }
 
-/** Set + persist immediately (Rust file in Tauri, localStorage in browser). */
-export function setSetting(key: string, value: SettingValue): void {
+/** Set + persist immediately (Rust file in Tauri, localStorage in browser).
+ * Resolves false when the backend rejected the write (e.g. the
+ * start-with-Windows Run key could not be updated) so callers can
+ * revert the control instead of showing a state that was not saved. */
+export function setSetting(key: string, value: SettingValue): Promise<boolean> {
   const physical = physicalKey(key);
+  const previous = store[physical];
   store[physical] = value;
-  if (inTauri) {
-    void invoke("set_setting", { key: physical, value }).catch(() => {
-      /* keep the in-memory value; next change retries the write */
-    });
-  } else {
+  if (!inTauri) {
     saveLocal();
+    return Promise.resolve(true);
   }
+  return invoke("set_setting", { key: physical, value }).then(
+    () => true,
+    () => {
+      if (store[physical] === value) {
+        if (previous === undefined) delete store[physical];
+        else store[physical] = previous;
+      }
+      return false;
+    },
+  );
 }
 
 /** Whole stored object (for backup export). */
@@ -249,7 +261,7 @@ const localLogs: LogEntry[] = [
     time: new Date().toTimeString().slice(0, 8),
     level: "info",
     source: "app",
-    message: "Tunnel engine not started (not yet implemented in this build)",
+    message: "Tunnel engine runs in the Windows service (unavailable in browser dev mode)",
   },
 ];
 
