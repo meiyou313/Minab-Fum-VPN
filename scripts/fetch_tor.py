@@ -65,12 +65,22 @@ def main() -> int:
     with tarfile.open(archive) as tar:
         for member in tar.getmembers():
             name = member.name.replace("\\", "/")
-            is_licence = "/docs/" in f"/{name}" and (
-                "licen" in name.lower() or "copying" in name.lower()
+            # The expert bundle ships per-component licence texts as
+            # docs/<component>.txt (tor.txt, lyrebird.txt, libevent.txt,
+            # openssl.txt, zlib.txt) — no "licence"/"copying" in the
+            # names. Conjure is dropped, so its licence goes too.
+            is_licence = (
+                name.startswith("docs/")
+                and name.endswith(".txt")
+                and pathlib.Path(name).name != "conjure.txt"
             )
             if not (name.endswith(KEEP_SUFFIXES) or is_licence):
                 continue
             target = out / pathlib.Path(name).name
+            if is_licence:
+                # Rename so stage_packaging.py's licence glob picks
+                # them up and the staged names say what they are.
+                target = out / f"{pathlib.Path(name).stem}-licence.txt"
             if name.endswith("lyrebird.exe"):
                 target = out / "pluggable_transports" / "lyrebird.exe"
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -88,6 +98,10 @@ def main() -> int:
     if licences == 0:
         print("no licence files found in bundle; refusing to ship", file=sys.stderr)
         return 5
+    for required in ("tor-licence.txt", "lyrebird-licence.txt"):
+        if not (out / required).is_file():
+            print(f"missing {required} in bundle docs/; refusing to ship", file=sys.stderr)
+            return 5
     return 0
 
 
