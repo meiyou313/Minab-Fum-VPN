@@ -206,10 +206,13 @@ impl PsiphonTransport {
         command
             .arg("-config")
             .arg(&config_path)
-            // Embedded entries flag: verify against the fork's
-            // ConsoleClient in CI before release (docs/tor-psiphon.md).
-            .arg("-embeddedServerEntries")
+            // Fork ConsoleClient flags (verified at pin 520f37c):
+            // -serverList is the embedded-entries file;
+            // -dataRootDirectory is the current spelling.
+            .arg("-serverList")
             .arg(&self.paths.entries_file)
+            .arg("-dataRootDirectory")
+            .arg(&self.paths.data_dir)
             .current_dir(&self.paths.data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

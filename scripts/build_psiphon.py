@@ -57,11 +57,37 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     exe = out / "psiphon-tunnel-core.exe"
     env = dict(os.environ, GOOS="windows", GOARCH="amd64", CGO_ENABLED="0")
-    run(
-        ["go", "build", "-o", str(exe), "./ConsoleClient"],
-        cwd=work,
-        env=env,
+    ldflags = (
+        "-s -w -checklinkname=0 "
+        "-X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildRepo="
+        "https://github.com/shirokhorshid/psiphon-tunnel-core.git "
+        f"-X github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo.buildRev={FORK_COMMIT[:10]}"
     )
+    try:
+        run(
+            ["go", "build", "-trimpath", "-ldflags", ldflags,
+             "-o", str(exe), "./ConsoleClient"],
+            cwd=work,
+            env=env,
+        )
+    except subprocess.CalledProcessError:
+        # Vendoring inconsistency seen in upstream AAR workflow.
+        print("retrying with GOFLAGS=-mod=mod", file=sys.stderr)
+        run(
+            ["go", "build", "-trimpath", "-ldflags", ldflags,
+             "-o", str(exe), "./ConsoleClient"],
+            cwd=work,
+            env=dict(env, GOFLAGS="-mod=mod"),
+        )
+    # GPL-3.0: ship licence text beside the binary.
+    for name in ("LICENSE", "LICENSE.md", "COPYING"):
+        src = work / name
+        if src.is_file():
+            (out / "psiphon-LICENSE.txt").write_bytes(src.read_bytes())
+            break
+    else:
+        print("no licence file in fork checkout; refusing to ship", file=sys.stderr)
+        return 4
     blob = exe.read_bytes()
     missing = [s.decode() for s in REQUIRED_STRINGS if s not in blob]
     if missing:

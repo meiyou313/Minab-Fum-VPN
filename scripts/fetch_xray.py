@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """Fetch the pinned Xray-core Windows sidecar for SHARD / Warp exit.
 
-Pin verified 2026-12-12: downloaded the official release asset and
-matched its SHA-256 against the publisher's own `.dgst` file.
+Pin verified 2026-12-12: downloaded the release asset and matched
+its SHA-256 against the publisher's own `.dgst` file.
 
-    version  v26.11.9 (XTLS/Xray-core)
-    URL      https://github.com/XTLS/Xray-core/releases/download/
-             v26.11.9/Xray-windows-64.zip
-    SHA-256  1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d
+    version  v26.12.8 (patterniha/Xray-core fork, commit 6de03d0)
+    URL      https://github.com/patterniha/Xray-core/releases/download/
+             v26.12.8/Xray-windows-64.zip
+    SHA-256  c0d2d605b91e4b1ce0c88416303e8725e7bc36caf7309ca23a5ab8ced4e5f639
 
-Honest limit (docs/foxy-shard.md): upstream Android uses an Xray
-*fork* (finalmask / fp=unsafe / ECH extensions). Stock Xray runs
-plain VLESS/Trojan/Shadowsocks/SOCKS/Hysteria2 nodes but will reject
-fork-only fields; the SHARD transport must surface that as a node
-failure, never a fake connect. Replacing this pin with the fork
-build is a pre-release decision.
+Why the fork: stock Xray already has finalmask/fp=unsafe/ECH, but
+rejects VLESS/Trojan security=none to public IPs at config load
+(~44% of the SHARD pool); the fork disables that validation, like
+upstream Android's pin. MPL-2.0; LICENSE ships from the zip.
+`echOutbound` exists in neither build (silent no-op, documented).
 
 Fail-closed: hash mismatch, missing xray.exe or missing LICENSE
 aborts packaging. The zip's bundled wintun.dll is NOT extracted
@@ -28,12 +27,12 @@ import sys
 import urllib.request
 import zipfile
 
-XRAY_VERSION = "v26.11.9"
+XRAY_VERSION = "v26.12.8"
 URL = (
-    "https://github.com/XTLS/Xray-core/releases/download/"
+    "https://github.com/patterniha/Xray-core/releases/download/"
     f"{XRAY_VERSION}/Xray-windows-64.zip"
 )
-PINNED_SHA256 = "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d"
+PINNED_SHA256 = "c0d2d605b91e4b1ce0c88416303e8725e7bc36caf7309ca23a5ab8ced4e5f639"
 WANTED = {"xray.exe", "geoip.dat", "geosite.dat", "LICENSE"}
 
 
@@ -70,7 +69,7 @@ def main() -> int:
     if missing:
         print(f"zip is missing required files: {sorted(missing)}", file=sys.stderr)
         return 2
-    print(f"xray {XRAY_VERSION} staged in {out} (stock build; see fork note)")
+    print(f"xray {XRAY_VERSION} staged in {out} (patterniha fork; docs/xray-fork-evaluation.md)")
     return 0
 
 

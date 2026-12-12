@@ -321,7 +321,7 @@ pub fn render_config(
     );
     // ConsoleClient spelling; the Android mobile wrapper uses
     // DataDirectory. Verify against the fork in CI (docs).
-    set("DataStoreDirectory", json!(params.data_dir));
+    set("DataRootDirectory", json!(params.data_dir));
     set("ClientVersion", json!("1"));
     set("TunnelProtocol", json!(""));
     set("RemoteServerListURL", json!(""));

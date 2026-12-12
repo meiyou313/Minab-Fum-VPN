@@ -117,3 +117,23 @@ control plane, IPv6 capture + TUN collision, packaging manifest
 for parent/browser: replace sidecar steps with that one call).
 Rust compile/tests still only proven in Windows CI; no Windows
 runtime claim. No release.
+
+## Continuation pass (2026-12-12, CI #41 green)
+
+**105 done / 65 partial / 19 missing.** Landed: Foxy FxA sign-in
+window (WebView2 + WebChannel hook, PKCE exchange, service DPAPI
+token store IPC) and h2 data plane (rustls ALPN h2, CONNECT
+streams, ClientHello fragmentation writer, SOCKS front forwarding,
+probe-gated Connected); DNS engine fetch/build scripts pinned and
+hash-verified (Master/Storm/Cotten/VayDNS fetched, DNSTT built
+from pinned source; Soar library-only, NoizDNS licence-gated);
+Psiphon ConsoleClient build completed (ldflags, licence shipping)
+and transport flag bugs fixed (`-serverList`, `DataRootDirectory`);
+Xray switched to patterniha fork v26.12.8 (hash-verified,
+docs/xray-fork-evaluation.md); Identity Relay (configured HTTP
+proxy) and SHARD (live carrier + HTTP→SOCKS bridge) strategies;
+i18n completeness check script (385 keys × 4 languages, green).
+Still partial/missing: live Windows verification of everything
+above, Fastly 406 solver (deliberately not ported), per-app split
+routing (callout driver), Soar client, NoizDNS licence, and the
+user decisions (Psiphon/SHARD/Foxy/Lantern/signing).
