@@ -15,7 +15,8 @@ the service resolves its sidecars:
       tor/tor.exe               Tor Expert Bundle (fetch_tor.py)
       tor/pluggable_transports/lyrebird.exe
       tor/geoip, tor/geoip6
-      xray/xray.exe             SHARD sidecar (not packaged yet)
+      xray/xray.exe             SHARD sidecar (fetch_xray.py, pinned)
+      engines/*.exe             DNS-tunnel clients + radiance (optional)
       THIRD-PARTY-NOTICES.md    licence notices (scripts/third-party-notices.md)
       PACKAGING-MANIFEST.txt    what was staged / what is missing
 
@@ -54,6 +55,14 @@ PAYLOADS = {
     "tor": ("tor/tor.exe", False),
     "lyrebird": ("tor/pluggable_transports/lyrebird.exe", False),
     "xray": ("xray/xray.exe", False),
+    "radiance": ("engines/radiance.exe", False),
+    "lantern-headless": ("engines/lantern-headless.exe", False),
+    "masterdns": ("engines/masterdns-client.exe", False),
+    "stormdns": ("engines/stormdns-client.exe", False),
+    "cottendns": ("engines/cottendns-client.exe", False),
+    "dnstt": ("engines/dnstt-client.exe", False),
+    "vaydns": ("engines/vaydns-client.exe", False),
+    "soar": ("engines/soar-client.exe", False),
 }
 
 
@@ -80,6 +89,10 @@ def main() -> int:
         help="directory from scripts/fetch_tor.py (tor.exe, pluggable_transports/, geoip*)",
     )
     parser.add_argument("--xray-exe", default="", help="xray.exe sidecar (SHARD)")
+    parser.add_argument("--xray-dir", default="",
+                        help="fetch_xray.py output dir (xray.exe + geoip/geosite/LICENSE)")
+    parser.add_argument("--engines-dir", default="",
+                        help="dir with engines/*.exe sidecars (DNS clients, radiance)")
     parser.add_argument(
         "--require",
         default="",
@@ -109,6 +122,12 @@ def main() -> int:
         "psiphon": args.psiphon_exe,
         "xray": args.xray_exe,
     }
+    if args.xray_dir and not sources["xray"]:
+        sources["xray"] = str(pathlib.Path(args.xray_dir) / "xray.exe")
+    if args.engines_dir:
+        for name, (relative, _) in PAYLOADS.items():
+            if relative.startswith("engines/"):
+                sources[name] = str(pathlib.Path(args.engines_dir) / pathlib.Path(relative).name)
     manifest: list[str] = []
     missing: list[str] = []
 
@@ -146,6 +165,21 @@ def main() -> int:
             if licence.is_file():
                 stage_file(licence, staging / "tor" / licence.name)
                 manifest.append(f"PRESENT tor/{licence.name} (licence)")
+
+    # Xray geo data + licence ride along (MPL-2.0).
+    if args.xray_dir:
+        xray_dir = pathlib.Path(args.xray_dir)
+        for extra in ("geoip.dat", "geosite.dat", "LICENSE"):
+            candidate = xray_dir / extra
+            if candidate.is_file():
+                stage_file(candidate, staging / "xray" / extra)
+                manifest.append(f"PRESENT xray/{extra}")
+    # Engine licence texts beside engines/*.exe.
+    if args.engines_dir:
+        for licence in sorted(pathlib.Path(args.engines_dir).glob("*licence*")):
+            if licence.is_file():
+                stage_file(licence, staging / "engines" / licence.name)
+                manifest.append(f"PRESENT engines/{licence.name} (licence)")
 
     if NOTICES_SOURCE.is_file():
         stage_file(NOTICES_SOURCE, staging / "THIRD-PARTY-NOTICES.md")

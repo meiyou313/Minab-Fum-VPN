@@ -32,17 +32,17 @@ runtime still unverified — no real Windows 10/11 test yet).
 | 2.4 Psiphon | 5 | 0 | 4 | 1 |
 | 2.5 Tor | 6 | 4 | 2 | 0 |
 | 2.6 Foxy | 4 | 0 | 2 | 2 |
-| 2.7 SHARD | 6 | 0 | 4 | 2 |
+| 2.7 SHARD | 6 | 1 | 3 | 2 |
 | 2.8 Lantern | 1 | 0 | 1 | 0 |
-| 2.9 Auto behaviours | 4 | 1 | 2 | 1 |
-| 3 DNS tunnels ×11 | 12 | 0 | 11 | 1 |
-| 4 Tunnel/routing core | 14 | 7 | 6 | 1 |
+| 2.9 Auto behaviours | 4 | 2 | 1 | 1 |
+| 3 DNS tunnels ×11 | 12 | 3 | 7 | 2 |
+| 4 Tunnel/routing core | 14 | 9 | 4 | 1 |
 | 5 Profiles/identity | 7 | 5 | 2 | 0 |
 | 6 Stats/logs/updater | 4 | 3 | 1 | 0 |
 | 7 Appearance/language | 8 | 6 | 2 | 0 |
 | 8 Settings schema | 19 | 17 | 2 | 0 |
 | 9 Unknowns/risks | 15 | 0 | 8 | 7 |
-| **Total** | **189** | **94** | **77** | **18** |
+| **Total** | **189** | **101** | **69** | **19** |
 
 ## Audit findings fixed in this pass
 
@@ -89,12 +89,31 @@ runtime still unverified — no real Windows 10/11 test yet).
 - Donate addresses (removed by decision; shell only), Telegram link.
 
 ### Known partials worth naming
-- Auto Scan ladder (WG→MASQUE→WoW→SHARD on first failure) missing.
-- Foxy sign-in/control/data plane, SHARD subscription fetchers +
-  SmartSplit measurement, DNS-tunnel engine supervision + SSH
-  chaining, Lantern engine, identity relay/SHARD strategies.
+- Foxy sign-in (WebView2/WebChannel) + h2 data plane; control
+  plane (server list, Guardian mint, DoH edge) and SOCKS front
+  skeleton now implemented.
+- SHARD subscription/SmartSplit fetchers, measurement and
+  real-delay tester implemented; Xray fork + node ownership open.
+- DNS-tunnel supervision + SSH chaining implemented (Master
+  lineage counted done; dnstt/Vay/Soar argv unverified against
+  real engines, NoizDNS licence-gated, engine binaries not yet
+  staged in CI). Lantern radiance supervisor + build script
+  implemented, pin/permission gated.
+- Auto Scan ladder implemented (core state machine + UI).
+- IPv6 captured into TUN (::/1 pair, ULA, bridge) and TUN subnet
+  collision check ported.
 - Per-app split *routing* needs a callout driver (WFP specs only).
-- IPv6 not captured by TUN (kill switch blocks it when enforced).
+- Identity relay/SHARD strategies still missing.
 
 **Release rule stands:** no public release until the blockers above
 are resolved and Windows testing passes.
+
+## Post-audit pass (2026-12-12, code-completable work)
+
+101 done / 69 partial / 19 missing (NoizDNS licence gate moved partial→missing). Commits: Auto Scan, SHARD
+fetchers/measurement/delay UI, DNS+Lantern supervision, Foxy
+control plane, IPv6 capture + TUN collision, packaging manifest
+(xray/psiphon/engines) + `scripts/ci_sidecars.py` (workflow step
+for parent/browser: replace sidecar steps with that one call).
+Rust compile/tests still only proven in Windows CI; no Windows
+runtime claim. No release.
