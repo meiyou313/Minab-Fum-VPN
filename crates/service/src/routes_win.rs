@@ -350,6 +350,16 @@ mod win {
         if status != ERROR_SUCCESS {
             return Err(os_err("SetInterfaceDnsSettings", status));
         }
+        // Flush the resolver cache so stale answers from the
+        // previous (physical) resolvers cannot leak into the
+        // tunnel session, and vice versa on restore.
+        #[link(name = "dnsapi")]
+        extern "system" {
+            fn DnsFlushResolverCache() -> i32;
+        }
+        unsafe {
+            DnsFlushResolverCache();
+        }
         Ok(())
     }
 

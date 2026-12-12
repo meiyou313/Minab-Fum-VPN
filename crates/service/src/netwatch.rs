@@ -193,8 +193,23 @@ impl NetWatcher {
                 let mut previous = baseline;
                 let mut last_wall = SystemTime::now();
                 let mut last_mono = Instant::now();
+                // NotifyRouteChange2 wakeup (Windows): route
+                // changes set `dirty` so the snapshot runs within
+                // ~250 ms instead of waiting out the poll. The
+                // 5 s poll remains the fallback (sleep detection
+                // and any missed notification).
+                let dirty = Arc::new(AtomicBool::new(false));
+                let notify_handle = register_route_notify(&dirty);
                 while !thread_stop.load(Ordering::SeqCst) {
-                    std::thread::sleep(POLL_INTERVAL);
+                    let mut waited = Duration::ZERO;
+                    while waited < POLL_INTERVAL
+                        && !thread_stop.load(Ordering::SeqCst)
+                        && !dirty.load(Ordering::SeqCst)
+                    {
+                        std::thread::sleep(Duration::from_millis(250));
+                        waited += Duration::from_millis(250);
+                    }
+                    dirty.store(false, Ordering::SeqCst);
                     if thread_stop.load(Ordering::SeqCst) {
                         break;
                     }
@@ -229,6 +244,7 @@ impl NetWatcher {
                         }
                     }
                 }
+                cancel_route_notify(notify_handle);
             })
             .ok();
         NetWatcher {
@@ -259,6 +275,77 @@ impl Drop for NetWatcher {
         }
     }
 }
+
+/// Register a `NotifyRouteChange2` callback that only sets
+/// `dirty`. Returns the notification handle (0 = unavailable;
+/// polling still covers detection). The callback context is a
+/// leaked `Arc` clone released in `cancel_route_notify` —
+/// actually kept alive for the thread lifetime via the handle
+/// value encoding the pointer; see below.
+#[cfg(windows)]
+fn register_route_notify(dirty: &Arc<AtomicBool>) -> usize {
+    use std::ffi::c_void;
+    type Callback = unsafe extern "system" fn(*mut c_void, *const c_void, i32);
+    extern "system" {
+        fn NotifyRouteChange2(
+            family: u16,
+            callback: Callback,
+            caller_context: *mut c_void,
+            initial_notification: i32,
+            notification_handle: *mut *mut c_void,
+        ) -> u32;
+    }
+    unsafe extern "system" fn on_route_change(
+        context: *mut c_void,
+        _row: *const c_void,
+        _notification_type: i32,
+    ) {
+        if !context.is_null() {
+            (*(context as *const AtomicBool)).store(true, Ordering::SeqCst);
+        }
+    }
+    // Leak one Arc clone as the callback context; reclaimed in
+    // cancel_route_notify after CancelMibChangeNotify2 returns
+    // (no further callbacks can fire then).
+    let context = Arc::into_raw(Arc::clone(dirty)) as *mut c_void;
+    let mut handle: *mut c_void = std::ptr::null_mut();
+    // AF_UNSPEC = 0: both IPv4 and IPv6 route changes.
+    let status = unsafe {
+        NotifyRouteChange2(0, on_route_change, context, 0, &mut handle)
+    };
+    if status != 0 || handle.is_null() {
+        unsafe {
+            drop(Arc::from_raw(context as *const AtomicBool));
+        }
+        return 0;
+    }
+    // Encode handle+context in one usize pair via a leaked box.
+    Box::into_raw(Box::new((handle as usize, context as usize))) as usize
+}
+
+#[cfg(not(windows))]
+fn register_route_notify(_dirty: &Arc<AtomicBool>) -> usize {
+    0
+}
+
+#[cfg(windows)]
+fn cancel_route_notify(encoded: usize) {
+    use std::ffi::c_void;
+    extern "system" {
+        fn CancelMibChangeNotify2(handle: *mut c_void) -> u32;
+    }
+    if encoded == 0 {
+        return;
+    }
+    let pair = unsafe { Box::from_raw(encoded as *mut (usize, usize)) };
+    unsafe {
+        CancelMibChangeNotify2(pair.0 as *mut c_void);
+        drop(Arc::from_raw(pair.1 as *const AtomicBool));
+    }
+}
+
+#[cfg(not(windows))]
+fn cancel_route_notify(_encoded: usize) {}
 
 fn queue(pending: &Arc<Mutex<Option<NetEvent>>>, event: NetEvent) {
     if let Ok(mut slot) = pending.lock() {

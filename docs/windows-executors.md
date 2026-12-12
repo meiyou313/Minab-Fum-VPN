@@ -31,10 +31,10 @@ installed.
    `state.rs::connect`. Until then the kill switch stays
    armed-pending in VPN mode (installing without the TUN permit
    would block the tunnel itself) and no device-wide traffic flows.
-2. **Wintun DLL Authenticode verification** before load is not
-   implemented; interim control is the admin-writable-only install
-   directory + app-dir-only search. Add `WinVerifyTrust` publisher
-   pinning in the installer phase.
+2. **Wintun DLL Authenticode verification** implemented
+   (`WinVerifyTrust`, generic verify v2, no UI, offline
+   revocation): unsigned/tampered DLLs fail closed before load.
+   Publisher-name pinning still open.
 3. **Bridge skeleton limits**: SOCKS dials block the pump (5 s
    connect timeout), ICMP is dropped, DNS has no special
    interception, destination IPs accumulate as interface addresses
@@ -44,7 +44,7 @@ installed.
    the per-flow attribution decision (docs/service-design.md).
 5. **IPv6 capture/block** decision still open; kill switch blocks
    v6 outside the TUN when enforced, which is the safe pairing.
-6. **Network-change watching** (`NotifyRouteChange2`) not yet.
+6. **Network-change watching**: `NotifyRouteChange2` wakeup wired (snapshot within ~250 ms of a route change; 5 s poll + sleep detection remain as fallback).
 7. CI still needs: `cargo test` for the workspace crates, Wintun
    DLL fetch+hash in packaging, sidecar builds. Workflow edits go
    through the browser editor (connector lacks workflows

@@ -468,6 +468,86 @@ mod win {
         Ok(dir.join("wintun.dll"))
     }
 
+    /// Authenticode-verify the DLL before loading it into the
+    /// privileged service (WinVerifyTrust, generic verify v2,
+    /// no UI, no revocation network fetch). The shipped
+    /// wintun.dll is signed by WireGuard LLC; an unsigned or
+    /// tampered copy fails closed and is never loaded.
+    fn verify_authenticode(path_wide: &[u16]) -> Result<(), WintunError> {
+        #[repr(C)]
+        struct WintrustFileInfo {
+            cb_struct: u32,
+            pcwsz_file_path: *const u16,
+            h_file: *mut c_void,
+            pg_known_subject: *mut c_void,
+        }
+        #[repr(C)]
+        struct WintrustData {
+            cb_struct: u32,
+            p_policy_callback_data: *mut c_void,
+            p_sip_client_data: *mut c_void,
+            dw_ui_choice: u32,
+            fdw_revocation_checks: u32,
+            dw_union_choice: u32,
+            p_file: *mut WintrustFileInfo,
+            dw_state_action: u32,
+            h_wvt_state_data: *mut c_void,
+            pwsz_url_reference: *mut u16,
+            dw_prov_flags: u32,
+            dw_ui_context: u32,
+            p_signature_settings: *mut c_void,
+        }
+        #[link(name = "wintrust")]
+        extern "system" {
+            fn WinVerifyTrust(
+                hwnd: *mut c_void,
+                action_id: *mut [u8; 16],
+                data: *mut WintrustData,
+            ) -> i32;
+        }
+        // WINTRUST_ACTION_GENERIC_VERIFY_V2
+        // {00AAC56B-CD44-11D0-8CC2-00C04FC295EE} in GUID layout.
+        let mut action: [u8; 16] = [
+            0x6B, 0xC5, 0xAA, 0x00, 0x44, 0xCD, 0xD0, 0x11, 0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2,
+            0x95, 0xEE,
+        ];
+        let mut file_info = WintrustFileInfo {
+            cb_struct: std::mem::size_of::<WintrustFileInfo>() as u32,
+            pcwsz_file_path: path_wide.as_ptr(),
+            h_file: std::ptr::null_mut(),
+            pg_known_subject: std::ptr::null_mut(),
+        };
+        let mut data = WintrustData {
+            cb_struct: std::mem::size_of::<WintrustData>() as u32,
+            p_policy_callback_data: std::ptr::null_mut(),
+            p_sip_client_data: std::ptr::null_mut(),
+            dw_ui_choice: 2,          // WTD_UI_NONE
+            fdw_revocation_checks: 0, // WTD_REVOKE_NONE (offline-safe)
+            dw_union_choice: 1,       // WTD_CHOICE_FILE
+            p_file: &mut file_info,
+            dw_state_action: 1, // WTD_STATEACTION_VERIFY
+            h_wvt_state_data: std::ptr::null_mut(),
+            pwsz_url_reference: std::ptr::null_mut(),
+            dw_prov_flags: 0x1000, // WTD_CACHE_ONLY_URL_RETRIEVAL
+            dw_ui_context: 0,
+            p_signature_settings: std::ptr::null_mut(),
+        };
+        let status = unsafe {
+            WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut data)
+        };
+        // Always release state data.
+        data.dw_state_action = 2; // WTD_STATEACTION_CLOSE
+        unsafe {
+            WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut data);
+        }
+        if status != 0 {
+            return Err(WintunError::Dll(format!(
+                "wintun.dll Authenticode verification failed (WinVerifyTrust status {status:#010x}); refusing to load an unsigned/tampered driver DLL into the service"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn load_dll() -> Result<WintunDll, WintunError> {
         let path = dll_path()?;
         if !path.is_file() {
@@ -477,6 +557,7 @@ mod win {
             )));
         }
         let path_wide = wide(&path.to_string_lossy());
+        verify_authenticode(&path_wide)?;
         let module = unsafe {
             LoadLibraryExW(
                 (path_wide.as_ptr()),
