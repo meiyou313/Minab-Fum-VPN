@@ -1,0 +1,63 @@
+name: Build Windows
+
+# Phase 1: build verification only. Artifacts are uploaded for testing;
+# there is intentionally NO release job yet. The first public release
+# happens only after full Android parity and a final audit (see PARITY.md).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Generate icons
+        run: python scripts/gen_icons.py
+
+      - name: Type-check and build frontend
+        run: npm run build
+
+      - name: Check Rust workspace
+        run: cargo check --workspace
+
+      - name: Build Tauri app (NSIS + MSI installers)
+        run: npm run tauri build
+
+      - name: Build service stub
+        run: cargo build --release -p minab-fum-service
+
+      - name: Upload installers and binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: minab-fum-vpn-windows
+          if-no-files-found: error
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/msi/*.msi
+            target/release/minab-fum-vpn.exe
+            target/release/minab-fum-service.exe
