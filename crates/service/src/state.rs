@@ -32,8 +32,9 @@ use crate::killswitch::{
 };
 use crate::netwatch::{decide, restart_action, NetWatcher, RecoveryAction};
 use crate::orchestration::{
-    bridge_socks_addr, connect_wait_timeout, dns_servers_for, manual_endpoint_ip,
-    wait_for_transport, BridgeHandle, RateTracker, TUN_IPV4,
+    bridge_socks_addr, connect_wait_timeout, dns_servers_for, local_ipv4_addrs,
+    manual_endpoint_ip, select_tun_ipv4, wait_for_transport, BridgeHandle,
+    RateTracker, TUN_IPV6,
 };
 use crate::psiphon_transport::{PsiphonPaths, PsiphonTransport};
 use crate::routes::{RoutePlan, RouteTransaction};
@@ -508,11 +509,16 @@ impl ServiceState {
         notes: &mut Vec<String>,
     ) -> Result<ActiveSession, String> {
         let mtu = config.mtu.get(config.protocol);
+        // TUN subnet collision check (Android selectPrivateAddress).
+        let tun_ipv4 = select_tun_ipv4(&local_ipv4_addrs());
+        notes.push(format!("TUN address plan: {}/{} + {}/{} (IPv6 captured)",
+            tun_ipv4.0, tun_ipv4.1, TUN_IPV6.0, TUN_IPV6.1));
         // 1. Adapter + session.
         let mut adapter = WintunAdapter::new(AdapterConfig {
             guid: Some(DEFAULT_ADAPTER_GUID.to_string()),
             mtu,
-            ipv4: Some(TUN_IPV4),
+            ipv4: Some(tun_ipv4),
+            ipv6: Some(TUN_IPV6),
             ..AdapterConfig::default()
         });
         adapter
@@ -546,10 +552,14 @@ impl ServiceState {
         let mut adapter_slot: Option<WintunAdapter> = Some(adapter);
         let result = (|| -> Result<ActiveSession, String> {
             // 2. Address + MTU.
-            set_adapter_address(luid, IpAddr::V4(TUN_IPV4.0), TUN_IPV4.1, true)
+            set_adapter_address(luid, IpAddr::V4(tun_ipv4.0), tun_ipv4.1, true)
                 .map_err(|e| format!("TUN address: {e}"))?;
+            set_adapter_address(luid, IpAddr::V6(TUN_IPV6.0), TUN_IPV6.1, true)
+                .map_err(|e| format!("TUN IPv6 address: {e}"))?;
             set_adapter_mtu(luid, false, mtu as u32)
                 .map_err(|e| format!("TUN MTU: {e}"))?;
+            set_adapter_mtu(luid, true, mtu as u32)
+                .map_err(|e| format!("TUN IPv6 MTU: {e}"))?;
 
             // 3. Route plan: persist, then apply (bypass,
             //    tunnel /1 pair, DNS last).
@@ -615,8 +625,8 @@ impl ServiceState {
                 engine: BridgeEngine::RustStack,
                 socks_addr: bridge_socks_addr(config),
                 mtu,
-                tun_ipv4: Some(TUN_IPV4),
-                tun_ipv6: None,
+                tun_ipv4: Some(tun_ipv4),
+                tun_ipv6: Some(TUN_IPV6),
             };
             let adapter = adapter_slot.take().unwrap();
             bridge = Some(
@@ -701,8 +711,14 @@ impl ServiceState {
                 if let Some(mut adapter) = adapter_slot.take() {
                     let _ = set_adapter_address(
                         luid,
-                        IpAddr::V4(TUN_IPV4.0),
-                        TUN_IPV4.1,
+                        IpAddr::V4(tun_ipv4.0),
+                        tun_ipv4.1,
+                        false,
+                    );
+                    let _ = set_adapter_address(
+                        luid,
+                        IpAddr::V6(TUN_IPV6.0),
+                        TUN_IPV6.1,
                         false,
                     );
                     adapter.close();

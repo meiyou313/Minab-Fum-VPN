@@ -87,11 +87,10 @@ pub struct RoutePlan {
 }
 
 impl RoutePlan {
-    /// Standard full-tunnel IPv4 plan: endpoint bypass via the
-    /// physical gateway, `/1` pair into the TUN, DNS onto the TUN
-    /// interface. IPv6 handling (capture or block) is decided with the
-    /// kill-switch work; until then the plan deliberately does not
-    /// claim IPv6 coverage.
+    /// Standard full-tunnel plan: endpoint bypass via the physical
+    /// gateway, IPv4 `/1` pair AND IPv6 `/1` pair into the TUN
+    /// (decision: capture IPv6, never leak it; kill switch blocks
+    /// both families when the tunnel is down), DNS onto the TUN.
     pub fn full_tunnel_v4(
         tun_interface_index: u32,
         endpoint: IpAddr,
@@ -153,6 +152,19 @@ impl RoutePlan {
             },
             RouteChange {
                 destination: IpNet::new("128.0.0.0".parse().unwrap(), 1)?,
+                gateway: None,
+                interface_index: tun_interface_index,
+                metric: 1,
+            },
+            // IPv6 capture pair (::/1 + 8000::/1), same rationale.
+            RouteChange {
+                destination: IpNet::new("::".parse().unwrap(), 1)?,
+                gateway: None,
+                interface_index: tun_interface_index,
+                metric: 1,
+            },
+            RouteChange {
+                destination: IpNet::new("8000::".parse().unwrap(), 1)?,
                 gateway: None,
                 interface_index: tun_interface_index,
                 metric: 1,
@@ -431,14 +443,14 @@ mod tests {
     fn plan_order_is_bypass_tunnel_dns() {
         let plan = sample_plan();
         let steps = plan.steps();
-        assert_eq!(steps.len(), 4);
+        assert_eq!(steps.len(), 6); // bypass + v4 pair + v6 pair + DNS
         match &steps[0] {
             Step::AddRoute(route) => {
                 assert_eq!(route.destination.to_string(), "162.159.192.1/32")
             }
             other => panic!("expected bypass route first, got {other:?}"),
         }
-        assert!(matches!(steps[3], Step::SetDns(_)));
+        assert!(matches!(steps[5], Step::SetDns(_)));
     }
 
     #[test]
@@ -449,7 +461,7 @@ mod tests {
             fail_at: None,
         };
         tx.execute(&mut exec).unwrap();
-        assert_eq!(tx.applied_count(), 4);
+        assert_eq!(tx.applied_count(), 6);
         tx.rollback(&mut exec).unwrap();
         assert_eq!(
             exec.calls,
@@ -457,8 +469,12 @@ mod tests {
                 "add 162.159.192.1/32",
                 "add 0.0.0.0/1",
                 "add 128.0.0.0/1",
+                "add ::/1",
+                "add 8000::/1",
                 "set_dns",
                 "restore_dns",
+                "remove 8000::/1",
+                "remove ::/1",
                 "remove 128.0.0.0/1",
                 "remove 0.0.0.0/1",
                 "remove 162.159.192.1/32",
@@ -530,7 +546,7 @@ mod tests {
         )
         .unwrap();
         assert!(plan.bypass.is_empty());
-        assert_eq!(plan.steps().len(), 3);
+        assert_eq!(plan.steps().len(), 5);
         assert!(RoutePlan::full_tunnel_v4_optional_bypass(0, None, vec![], vec![]).is_err());
     }
 }

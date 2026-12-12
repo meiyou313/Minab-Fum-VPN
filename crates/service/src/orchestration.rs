@@ -7,7 +7,7 @@
 //! they can be unit-tested without Windows. Full sequence and
 //! rollback order: docs/connect-orchestration.md.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,12 +20,62 @@ use minab_fum_core::{
 use crate::tun_bridge::{BridgeConfig, BridgeCounters, BridgeEngine, PacketIo, SharedCounters, TunBridge};
 use crate::wintun::WintunAdapter;
 
-/// TUN adapter IPv4 address/prefix, mirroring Android
-/// `Tun2SocksManager.selectPrivateAddress` first candidate
-/// (10.0.0.1/8, router 10.0.0.2). Android picks another range
-/// when 10/8 is in use locally; that collision check is not
-/// ported yet (documented gap).
+/// TUN adapter IPv4 first candidate (Android
+/// `Tun2SocksManager.selectPrivateAddress`).
 pub const TUN_IPV4: (Ipv4Addr, u8) = (Ipv4Addr::new(10, 0, 0, 1), 8);
+
+/// TUN IPv6 (ULA): IPv6 is captured into the tunnel, not leaked
+/// and not merely blocked (routes.rs /1 pair + bridge tun_ipv6).
+pub const TUN_IPV6: (Ipv6Addr, u8) =
+    (Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1), 64);
+
+/// Android candidate ranges in order; a range is dropped when a
+/// local interface already uses it (collision check).
+pub const TUN_CANDIDATES: [(Ipv4Addr, u8); 4] = [
+    (Ipv4Addr::new(10, 0, 0, 1), 8),
+    (Ipv4Addr::new(172, 16, 0, 1), 12),
+    (Ipv4Addr::new(192, 168, 0, 1), 16),
+    (Ipv4Addr::new(169, 254, 1, 1), 24),
+];
+
+pub fn select_tun_ipv4(local: &[Ipv4Addr]) -> (Ipv4Addr, u8) {
+    let used = |first: u8, second: Option<(u8, u8)>| {
+        local.iter().any(|ip| {
+            let o = ip.octets();
+            o[0] == first && second.map(|(lo, hi)| o[1] >= lo && o[1] <= hi).unwrap_or(true)
+        })
+    };
+    let taken = [
+        used(10, None),
+        used(172, Some((16, 31))),
+        used(192, Some((168, 168))),
+        false,
+    ];
+    for (i, cand) in TUN_CANDIDATES.iter().enumerate() {
+        if !taken[i] {
+            return *cand;
+        }
+    }
+    TUN_IPV4
+}
+
+/// Local IPv4 addresses via `ipconfig` on Windows (std has no
+/// interface enumeration); empty elsewhere/failure = first
+/// candidate, same as Android when enumeration throws.
+pub fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
+    #[cfg(windows)]
+    {
+        if let Ok(out) = std::process::Command::new("ipconfig").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return text
+                .split_whitespace()
+                .filter_map(|w| w.trim_end_matches(':').parse::<Ipv4Addr>().ok())
+                .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+                .collect();
+        }
+    }
+    Vec::new()
+}
 
 /// Default resolvers when the user configured none (or only
 /// encrypted-DNS entries the OS interface cannot take): the
@@ -456,5 +506,32 @@ mod tests {
         assert_eq!(tracker.update(800, 0, Duration::from_secs(1)), (6_400, 0));
         // Zero elapsed keeps last rates.
         assert_eq!(tracker.update(800, 0, Duration::ZERO), (6_400, 0));
+    }
+}
+
+#[cfg(test)]
+mod tun_select_tests {
+    use super::*;
+
+    #[test]
+    fn collision_check_matches_android() {
+        assert_eq!(select_tun_ipv4(&[]), TUN_CANDIDATES[0]);
+        assert_eq!(
+            select_tun_ipv4(&[Ipv4Addr::new(10, 5, 0, 2)]),
+            TUN_CANDIDATES[1]
+        );
+        assert_eq!(
+            select_tun_ipv4(&[
+                Ipv4Addr::new(10, 0, 0, 2),
+                Ipv4Addr::new(172, 20, 0, 2),
+                Ipv4Addr::new(192, 168, 1, 2),
+            ]),
+            TUN_CANDIDATES[3]
+        );
+        // 172.32 is outside 172.16/12: no collision.
+        assert_eq!(
+            select_tun_ipv4(&[Ipv4Addr::new(172, 32, 0, 2)]),
+            TUN_CANDIDATES[0]
+        );
     }
 }
