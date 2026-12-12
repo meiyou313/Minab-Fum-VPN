@@ -22,6 +22,7 @@ export const GLOBAL_KEYS = new Set([
   "traffic_month_bytes",
   "traffic_month_key",
   "identity_stored",
+  "auto_scan_done",
 ]);
 
 /** Defaults for profile keys (checklist §8 / Android enums) + globals. */
@@ -35,6 +36,7 @@ export const DEFAULTS: SettingsMap = {
   traffic_month_bytes: 0,
   traffic_month_key: "",
   identity_stored: {},
+  auto_scan_done: false,
 
   default_protocol: "wireguard",
   tunnel_mode: "vpn",

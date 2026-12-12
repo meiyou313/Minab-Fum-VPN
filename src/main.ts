@@ -1825,11 +1825,55 @@ async function init(): Promise<void> {
 }
 
 
+// One-time Auto Scan ladder (Android AUTO_SCAN_LADDER): first VPN
+// connect walks WireGuard -> MASQUE -> WoW -> SHARD from the user's
+// selection, keeps the first verified Connected, latches
+// auto_scan_done either way, restores selection if all fail.
+const AUTO_SCAN_LADDER: ProtocolId[] = ["wireguard", "masque", "wow", "shard"];
+const AUTO_SCAN_BUDGET_MS: Record<string, number> = { wireguard: 32000, masque: 300000, wow: 55000, shard: 240000 };
+let autoScanAbort = false;
+
+async function runAutoScan(invoke: (c: string) => Promise<unknown>): Promise<void> {
+  const before = protocol();
+  const start = AUTO_SCAN_LADDER.indexOf(before);
+  autoScanAbort = false;
+  for (let i = start; i < AUTO_SCAN_LADDER.length; i++) {
+    const rung = AUTO_SCAN_LADDER[i];
+    setSetting("default_protocol", toCoreProtocol(rung));
+    toast(t("autoScanTrying").replace("{p}", PROTOCOLS.find((p) => p.id === rung)?.label ?? rung));
+    render();
+    try { await invoke("connect_tunnel"); } catch { /* failure surfaces via status */ }
+    const deadline = Date.now() + AUTO_SCAN_BUDGET_MS[rung];
+    let won = false;
+    while (Date.now() < deadline && !autoScanAbort) {
+      await new Promise((r) => setTimeout(r, 2000));
+      await pollStatus();
+      if (["connected", "degraded"].includes(state.status.state)) { won = true; break; }
+      if (state.status.state === "failed") break;
+    }
+    if (autoScanAbort) { setSetting("default_protocol", toCoreProtocol(before)); return; }
+    if (won) { setSetting("auto_scan_done", true); return; }
+    try { await invoke("disconnect_tunnel"); } catch { /* already down */ }
+    await new Promise((r) => setTimeout(r, 1500)); // handover gap
+  }
+  setSetting("auto_scan_done", true);
+  setSetting("default_protocol", toCoreProtocol(before));
+  toast(t("autoScanNone"));
+  await pollStatus();
+}
+
 async function toggleTunnel(): Promise<void> {
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     const active = ["connected", "connecting", "degraded"].includes(state.status.state);
-    await invoke(active ? "disconnect_tunnel" : "connect_tunnel");
+    if (active) {
+      autoScanAbort = true;
+      await invoke("disconnect_tunnel");
+    } else if (!getBool("auto_scan_done") && getString("tunnel_mode") !== "socks" && AUTO_SCAN_LADDER.includes(protocol())) {
+      await runAutoScan(invoke as (c: string) => Promise<unknown>);
+    } else {
+      await invoke("connect_tunnel");
+    }
     await pollStatus();
   } catch (e) {
     toast(String(e));

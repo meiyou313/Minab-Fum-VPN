@@ -8,6 +8,7 @@
 //! reports `Disconnected`. See `docs/core-integration.md` for the
 //! aether integration plan.
 
+pub mod auto_scan;
 pub mod config;
 pub mod dns_tunnel;
 pub mod lantern;
