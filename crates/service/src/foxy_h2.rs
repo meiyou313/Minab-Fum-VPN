@@ -219,9 +219,10 @@ impl H2Session {
                     return Ok::<(), String>(());
                 }
                 send_stream.reserve_capacity(n);
-                // Wait for capacity (backpressure).
+                // Wait for capacity (backpressure). h2 0.4:
+                // poll_capacity(cx) -> Poll<Option<Result<usize>>>.
                 loop {
-                    match send_stream.poll_capacity() {
+                    match std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await {
                         Some(Ok(cap)) if cap >= n => break,
                         Some(Ok(_)) => {
                             tokio::task::yield_now().await;
