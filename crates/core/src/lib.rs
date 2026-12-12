@@ -9,11 +9,14 @@
 //! aether integration plan.
 
 pub mod config;
+pub mod psiphon;
+pub mod tor;
 pub mod transport;
 
 pub use config::{
-    CoreConfig, IpVersion, MasqueTransport, MtuSettings, ObfuscationAdvanced,
+    ChainOuterMode, CoreConfig, IpVersion, MasqueTransport, MtuSettings, ObfuscationAdvanced,
     ObfuscationProfile, Protocol, ScanMode, TunnelMode, WarpScannerMode,
+    CHAIN_SOCKS_PORT, DEFAULT_PROXY_PORT, HTTP_PROXY_PORT, INTERNAL_SOCKS_PORT,
 };
 pub use transport::{
     transport_for, StatusEvent, StubTransport, Transport, TransportError, TransportResult,

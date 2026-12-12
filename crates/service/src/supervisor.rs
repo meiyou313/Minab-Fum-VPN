@@ -165,7 +165,7 @@ pub fn build_child_env(
 
 /// Windows system variables the engine/BoringSSL may need. Everything
 /// else is scrubbed via `env_clear`.
-const SYSTEM_ENV_ALLOWLIST: [&str; 6] = [
+pub(crate) const SYSTEM_ENV_ALLOWLIST: [&str; 6] = [
     "SystemRoot",
     "SystemDrive",
     "windir",
@@ -308,9 +308,9 @@ pub fn classify_log_line(line: &str) -> &'static str {
     }
 }
 
-type LogQueue = Arc<Mutex<VecDeque<(String, String)>>>;
+pub(crate) type LogQueue = Arc<Mutex<VecDeque<(String, String)>>>;
 
-fn spawn_log_reader<R: Read + Send + 'static>(reader: R, queue: LogQueue, source: &'static str) {
+pub(crate) fn spawn_log_reader<R: Read + Send + 'static>(reader: R, queue: LogQueue, source: &'static str) {
     std::thread::spawn(move || {
         let mut lines = BufReader::new(reader).lines();
         while let Some(Ok(line)) = lines.next() {
@@ -335,6 +335,9 @@ fn spawn_log_reader<R: Read + Send + 'static>(reader: R, queue: LogQueue, source
 pub struct SidecarTransport {
     protocol: Protocol,
     paths: SidecarPaths,
+    /// Chain outer legs listen on CHAIN_SOCKS_PORT instead of the
+    /// config's own SOCKS address.
+    socks_override: Option<u16>,
     policy: RestartPolicy,
     child: Option<Child>,
     config: Option<CoreConfig>,
@@ -358,6 +361,7 @@ impl SidecarTransport {
         SidecarTransport {
             protocol,
             paths,
+            socks_override: None,
             policy: RestartPolicy::default(),
             child: None,
             config: None,
@@ -377,7 +381,16 @@ impl SidecarTransport {
         }
     }
 
+    /// Listen on a specific loopback SOCKS port (chain outer leg).
+    pub fn with_socks_port(mut self, port: u16) -> SidecarTransport {
+        self.socks_override = Some(port);
+        self
+    }
+
     fn socks_addr(&self) -> Option<SocketAddr> {
+        if let Some(port) = self.socks_override {
+            return Some(SocketAddr::from(([127, 0, 0, 1], port)));
+        }
         self.config
             .as_ref()
             .and_then(|c| c.socks_listen_addr().parse::<SocketAddr>().ok())
@@ -390,7 +403,14 @@ impl SidecarTransport {
             .ok_or_else(|| TransportError::Failed("no config recorded".to_string()))?;
         crate::identity::ensure_identity_dir(&self.paths.data_dir)
             .map_err(TransportError::Failed)?;
-        let env = build_child_env(&config, &self.paths.identity_path());
+        let mut env = build_child_env(&config, &self.paths.identity_path());
+        if let Some(port) = self.socks_override {
+            for slot in env.iter_mut() {
+                if slot.0 == "AETHER_SOCKS" {
+                    slot.1 = format!("127.0.0.1:{port}");
+                }
+            }
+        }
         let mut command = Command::new(&self.paths.exe);
         command
             .current_dir(&self.paths.data_dir)

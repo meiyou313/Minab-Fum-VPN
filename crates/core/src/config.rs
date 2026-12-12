@@ -12,6 +12,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::psiphon::PsiphonSettings;
+use crate::tor::TorSettings;
+
 /// Internal SOCKS5 port the core publishes in VPN mode
 /// (Android `CoreConfig.SOCKS_PORT`). The TUN bridge dials this port;
 /// it is never user-facing.
@@ -309,6 +312,34 @@ pub enum WarpScannerMode {
     PtechIpv6,
 }
 
+/// Outer WARP transport for a chained session (Android
+/// `chain_outer_mode` / `chain_outer_mode_tor`). Auto remembers the
+/// last outer that worked (WG -> MASQUE -> WoW order upstream).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainOuterMode {
+    #[default]
+    Auto,
+    Masque,
+    WireGuard,
+    Wow,
+}
+
+impl ChainOuterMode {
+    /// Concrete outer protocol; Auto resolves to the remembered
+    /// winner when known, else WireGuard (first in upstream order).
+    pub fn resolve(self, remembered: Option<Protocol>) -> Protocol {
+        match self {
+            ChainOuterMode::Masque => Protocol::Masque,
+            ChainOuterMode::WireGuard => Protocol::WireGuard,
+            ChainOuterMode::Wow => Protocol::Wow,
+            ChainOuterMode::Auto => remembered
+                .filter(|p| p.is_warp_family())
+                .unwrap_or(Protocol::WireGuard),
+        }
+    }
+}
+
 /// Full connection configuration sent from the UI to the service in an
 /// IPC `Connect` request. Every field has an Android-matching default
 /// so a minimal `{}`-ish config from an older UI still deserialises.
@@ -339,6 +370,14 @@ pub struct CoreConfig {
     pub chain_psiphon_over_warp: bool,
     /// Chain Tor inside a WARP outer leg.
     pub chain_tor_over_warp: bool,
+    /// Outer transport for Psiphon-over-WARP.
+    pub chain_outer_mode: ChainOuterMode,
+    /// Outer transport for Tor-over-WARP.
+    pub chain_outer_mode_tor: ChainOuterMode,
+    /// Tor settings (mode, manual bridges, exit region).
+    pub tor: TorSettings,
+    /// Psiphon settings (mode, CDN edges/SNIs, egress region).
+    pub psiphon: PsiphonSettings,
     /// Smart split: route only blocked destinations through the tunnel
     /// (Android smart-split / route-direct lists).
     pub smart_split: bool,
@@ -384,6 +423,10 @@ impl Default for CoreConfig {
             mim: false,
             chain_psiphon_over_warp: false,
             chain_tor_over_warp: false,
+            chain_outer_mode: ChainOuterMode::Auto,
+            chain_outer_mode_tor: ChainOuterMode::Auto,
+            tor: TorSettings::default(),
+            psiphon: PsiphonSettings::default(),
             smart_split: false,
             route_direct: Vec::new(),
             route_block: Vec::new(),
@@ -461,6 +504,24 @@ impl CoreConfig {
         for resolver in &self.dns_resolvers {
             if resolver.trim().is_empty() {
                 return Err("DNS resolver entries must not be empty".to_string());
+            }
+        }
+        if self.protocol == Protocol::Tor {
+            self.tor.validate()?;
+            if self.tunnel_mode == TunnelMode::Socks {
+                // Android guard: Tor cannot run in SOCKS-proxy tunnel
+                // type (its front owns the SOCKS surface).
+                return Err(
+                    "Tor cannot run in SOCKS proxy tunnel mode; use VPN mode".to_string(),
+                );
+            }
+            if self.chain_tor_over_warp
+                && self.tor.mode == crate::tor::TorMode::Manual
+            {
+                let bridges = crate::tor::parse_manual_bridges(&self.tor.manual_bridges)?;
+                if let Some(blocker) = crate::tor::manual_chain_blocker(&bridges) {
+                    return Err(blocker.to_string());
+                }
             }
         }
         if self.mim && self.protocol != Protocol::Masque {

@@ -15,9 +15,12 @@
 //! route/DNS/WFP OS executors, Windows service install/uninstall, and
 //! every tunnel engine (Connect returns `NotImplemented`).
 
+mod chain;
 mod identity;
 mod ipc_server;
+mod psiphon_transport;
 mod supervisor;
+mod tor_transport;
 #[allow(dead_code)]
 mod tun_bridge;
 // Phase 2: these modules are implemented logic awaiting their OS

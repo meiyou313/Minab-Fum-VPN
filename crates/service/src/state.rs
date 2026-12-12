@@ -16,7 +16,11 @@ use minab_fum_core::{
     transport_for, CoreConfig, StatusEvent, Transport, TransportError,
 };
 
+use crate::chain::ChainTransport;
+use crate::psiphon_transport::{PsiphonPaths, PsiphonTransport};
 use crate::supervisor::{SidecarPaths, SidecarTransport};
+use crate::tor_transport::{TorPaths, TorTransport};
+use minab_fum_core::Protocol;
 use minab_fum_ipc::{
     ErrorCode, LogEntry, Request, Response, TunnelState, TunnelStatus, PROTOCOL_VERSION,
 };
@@ -136,13 +140,22 @@ impl ServiceState {
         // sidecar (docs/core-integration.md); it honestly returns
         // NotImplemented when aether.exe is absent. Other methods keep
         // their stubs until their engines land.
-        let mut transport: Box<dyn Transport> = if config.protocol.is_warp_family() {
-            Box::new(SidecarTransport::new(
-                config.protocol,
+        let mut transport: Box<dyn Transport> = match config.protocol {
+            protocol if protocol.is_warp_family() => Box::new(SidecarTransport::new(
+                protocol,
                 SidecarPaths::resolve(),
-            ))
-        } else {
-            transport_for(config.protocol)
+            )),
+            Protocol::Tor if config.chain_tor_over_warp => {
+                Box::new(ChainTransport::new(Protocol::Tor))
+            }
+            Protocol::Tor => Box::new(TorTransport::new(TorPaths::resolve(), None)),
+            Protocol::Psiphon if config.chain_psiphon_over_warp => {
+                Box::new(ChainTransport::new(Protocol::Psiphon))
+            }
+            Protocol::Psiphon => {
+                Box::new(PsiphonTransport::new(PsiphonPaths::resolve(), None))
+            }
+            protocol => transport_for(protocol),
         };
         let result = transport.start(&config);
         self.last_config = Some(config);

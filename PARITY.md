@@ -25,7 +25,7 @@ final full audit passes. CI artifacts are development builds only.
 | Split tunneling, Donate | §1.13–1.14 | 🟡 Phase 3a: mode + app picker (Start Menu/Program Files scan, .exe browse dialog, path entry, search, persisted); Donate: upstream addresses **removed by product decision 2026-12-12** — screen shell only, neutral 'support options will be added later' in 4 languages, no crypto addresses in repo |
 | Tray / notifications / navigation | §1.15 | 🟡 tray stub (Open/Quit) |
 | WireGuard / MASQUE / WoW (Rust core) | §2.1–2.3 | 🟡 Phase 3b: engine vendored under third_party/ (aether+quiche @ bfb48bd, no patches), service supervisor spawns it with full AETHER_* env, SOCKS+data-plane readiness probe, log capture, crash restart, identity ACL; sidecar Windows build + runtime still unverified (CI job pending) |
-| Psiphon / Tor | §2.4–2.5 | ⚪ not started |
+| Psiphon / Tor | §2.4–2.5 | 🟡 Phase 4a: Tor transport (Expert Bundle sidecars, AUTO ladder, manual bridges, exit country, chain) + Psiphon transport (fork ConsoleClient, ladder/CDN/region/chain config) implemented in service; binaries fetched/built in CI (pins fail-closed), Psiphon network material NOT bundled (licensing gate, docs/tor-psiphon.md); Windows runtime unverified |
 | Foxy / SHARD | §2.6–2.7 | ⚪ not started |
 | Lantern (README only upstream) | §2.8 | ⚪ engine decision needed |
 | DNS tunnels ×11 (README only upstream) | §3 | ⚪ engines to source/build |
@@ -56,6 +56,6 @@ final full audit passes. CI artifacts are development builds only.
 2. Service/IPC/core skeleton + Mode/Scanner/Settings/Tunnel-controls/Logs screens ✅
 3a. Remaining UI screens (Traffic/DNS/MTU/Warp/Foxy/Split/Donate, splash, language picker, update check) ✅
 3b. **Engine vendored + sidecar supervision + tun-bridge skeleton + Wintun licence verified** ← current; next: sidecar Windows CI build spike, Wintun/routes/DNS/kill-switch executors, WireGuard/MASQUE/WoW live
-4. Psiphon, Tor, Foxy, SHARD; chains; scanner/MTU/identity/profiles
+4. **Psiphon + Tor + chains (phase 4a)** ← current; next: Foxy, SHARD; scanner/MTU/identity/profiles
 5. Lantern + DNS tunnels; remaining screens; full 4-language string table
 6. Full parity audit, Windows 10/11 testing, installers, first public release
