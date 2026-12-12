@@ -1,0 +1,16 @@
+[package]
+name = "minab-fum-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Named-pipe IPC protocol types shared by the Minab Fum VPN app and privileged service"
+
+[lib]
+name = "minab_fum_ipc"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+minab-fum-core = { path = "../core" }

@@ -1,0 +1,14 @@
+[package]
+name = "minab-fum-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Transport configuration and trait surface for Minab Fum VPN (mirrors the Android CoreConfig/settings inventory)"
+
+[lib]
+name = "minab_fum_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }

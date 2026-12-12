@@ -1,0 +1,357 @@
+//! Named-pipe IPC protocol shared by the Minab Fum VPN Tauri app and
+//! the privileged Windows service.
+//!
+//! Transport: a local Windows named pipe ([`PIPE_NAME`]). Framing is
+//! newline-delimited JSON — one complete JSON object per line, UTF-8,
+//! terminated by `\n`. `serde_json` never emits a raw newline inside a
+//! value (control characters are escaped), so a line is always exactly
+//! one frame. The same framing is used over stdin/stdout by the
+//! service's `--console` mode, which is how the protocol is exercised
+//! in tests and on non-Windows machines.
+//!
+//! Security (enforced by the pipe server, designed in
+//! `docs/service-design.md`): the pipe ACL must allow only the
+//! interactive user who owns the app session plus Administrators /
+//! SYSTEM. The protocol itself carries no credentials and no secrets;
+//! identity material never crosses IPC.
+
+use std::io::{self, BufRead};
+
+use minab_fum_core::CoreConfig;
+use serde::{Deserialize, Serialize};
+
+/// Windows named-pipe path the service listens on and the app dials.
+pub const PIPE_NAME: &str = r"\\.\pipe\minab-fum-vpn-service";
+
+/// IPC protocol version, returned in `Pong` so app/service skew after
+/// an update is diagnosable instead of mysterious.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Hard cap on one frame. A `Connect` config is a few KB; 1 MiB leaves
+/// generous headroom while bounding memory a broken/hostile client can
+/// make the service allocate per line.
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Tunnel lifecycle state, mirroring Android `TunnelStatus` semantics
+/// and the phase-1 Tauri `TunnelStatus` struct. `Connected` may only
+/// be reported after real traffic moved through the tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Degraded,
+    Failed,
+}
+
+/// Status snapshot the UI polls/renders. Field names match the
+/// phase-1 Tauri command's camelCase JSON when serialised with the
+/// rename below, so the frontend shape does not change when it starts
+/// reading this struct via the service.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TunnelStatus {
+    pub state: TunnelState,
+    /// Wire name of the selected/last protocol (e.g. `"wireguard"`).
+    pub protocol: String,
+    pub exit_ip: Option<String>,
+    pub exit_country: Option<String>,
+    pub latency_ms: Option<u32>,
+    pub session_secs: u64,
+    pub down_bps: u64,
+    pub up_bps: u64,
+    pub session_down_bytes: u64,
+    pub session_up_bytes: u64,
+    /// Kill switch the user asked for.
+    pub kill_switch_desired: bool,
+    /// Kill switch actually enforced by WFP right now. Kept separate
+    /// from `kill_switch_desired` so the UI can never claim protection
+    /// that is not in place.
+    pub kill_switch_enforced: bool,
+    /// Human-readable detail (failure reason, degraded note).
+    pub message: Option<String>,
+}
+
+impl Default for TunnelStatus {
+    fn default() -> Self {
+        TunnelStatus {
+            state: TunnelState::Disconnected,
+            protocol: "wireguard".to_string(),
+            exit_ip: None,
+            exit_country: None,
+            latency_ms: None,
+            session_secs: 0,
+            down_bps: 0,
+            up_bps: 0,
+            session_down_bytes: 0,
+            session_up_bytes: 0,
+            kill_switch_desired: false,
+            kill_switch_enforced: false,
+            message: None,
+        }
+    }
+}
+
+/// One service log line. `seq` is monotonic per service run; clients
+/// pass the last seen `seq` as `since` to `GetLogs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub seq: u64,
+    /// Milliseconds since the Unix epoch (service clock).
+    pub unix_ms: u64,
+    /// `"info"`, `"warn"`, `"error"`, ... (free-form, lowercase).
+    pub level: String,
+    pub message: String,
+}
+
+/// Requests the app sends to the service.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    GetStatus,
+    Connect { config: CoreConfig },
+    Disconnect,
+    /// Log entries with `seq > since` (0 = everything retained).
+    GetLogs { since: u64 },
+    SetKillSwitch { enabled: bool },
+    Ping,
+}
+
+/// Machine-readable error category; `message` in the response is for
+/// humans/logs and may change wording between versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// Feature exists in the protocol but is not implemented in this
+    /// build (e.g. connect before the core lands). Never a fake Ok.
+    NotImplemented,
+    InvalidConfig,
+    /// Another operation is in progress.
+    Busy,
+    UnsupportedPlatform,
+    Internal,
+}
+
+/// Responses the service sends back, one per request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Status { status: TunnelStatus },
+    Logs { entries: Vec<LogEntry>, next_seq: u64 },
+    Pong { protocol_version: u32, service_version: String },
+    Ack,
+    Error { code: ErrorCode, message: String },
+}
+
+impl Response {
+    pub fn error(code: ErrorCode, message: impl Into<String>) -> Response {
+        Response::Error {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Response::Error { .. })
+    }
+}
+
+/// Request plus a client-chosen correlation id, echoed in the reply.
+/// Ids let the app pipeline requests on one pipe connection later;
+/// today the service answers strictly in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestEnvelope {
+    pub id: u64,
+    pub request: Request,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseEnvelope {
+    pub id: u64,
+    pub response: Response,
+}
+
+/// Why a frame could not be encoded/decoded.
+#[derive(Debug)]
+pub enum FrameError {
+    Empty,
+    TooLarge(usize),
+    /// Embedded newline: more than one frame (or a raw control
+    /// character) in a single line.
+    EmbeddedNewline,
+    Json(serde_json::Error),
+}
+
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FrameError::Empty => write!(f, "empty frame"),
+            FrameError::TooLarge(n) => {
+                write!(f, "frame of {n} bytes exceeds limit {MAX_FRAME_BYTES}")
+            }
+            FrameError::EmbeddedNewline => write!(f, "frame contains an embedded newline"),
+            FrameError::Json(e) => write!(f, "invalid JSON frame: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+/// Encode one value as a newline-terminated JSON frame.
+pub fn encode_frame<T: Serialize>(value: &T) -> Result<String, FrameError> {
+    let mut line = serde_json::to_string(value).map_err(FrameError::Json)?;
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(FrameError::TooLarge(line.len()));
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+/// Decode one frame. Accepts the line with or without its trailing
+/// `\n`/`\r\n`; rejects empty, oversized, multi-frame and non-JSON
+/// input.
+pub fn decode_frame<T: serde::de::DeserializeOwned>(line: &str) -> Result<T, FrameError> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        return Err(FrameError::Empty);
+    }
+    if trimmed.len() > MAX_FRAME_BYTES {
+        return Err(FrameError::TooLarge(trimmed.len()));
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(FrameError::EmbeddedNewline);
+    }
+    serde_json::from_str(trimmed).map_err(FrameError::Json)
+}
+
+pub fn encode_request(envelope: &RequestEnvelope) -> Result<String, FrameError> {
+    encode_frame(envelope)
+}
+
+pub fn decode_request(line: &str) -> Result<RequestEnvelope, FrameError> {
+    decode_frame(line)
+}
+
+pub fn encode_response(envelope: &ResponseEnvelope) -> Result<String, FrameError> {
+    encode_frame(envelope)
+}
+
+pub fn decode_response(line: &str) -> Result<ResponseEnvelope, FrameError> {
+    decode_frame(line)
+}
+
+/// Read one raw frame line from a buffered reader. Returns `Ok(None)`
+/// on clean EOF at a frame boundary. The returned string includes the
+/// trailing newline if present; pass it to [`decode_frame`].
+///
+/// Note: `read_line` will happily buffer an unbounded line from a
+/// hostile client before we can check its length. The pipe ACL (same
+/// user only) bounds who can connect; a length-capped reader is still
+/// planned with the real named-pipe server — see
+/// `docs/service-design.md`.
+pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    let read = reader.read_line(&mut line)?;
+    if read == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(line))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use minab_fum_core::Protocol;
+
+    #[test]
+    fn request_framing_round_trip() {
+        let requests = vec![
+            Request::GetStatus,
+            Request::Disconnect,
+            Request::GetLogs { since: 42 },
+            Request::SetKillSwitch { enabled: true },
+            Request::Ping,
+            Request::Connect {
+                config: CoreConfig {
+                    protocol: Protocol::Masque,
+                    mim: true,
+                    dns_resolvers: vec!["1.1.1.1".to_string()],
+                    ..CoreConfig::default()
+                },
+            },
+        ];
+        for (i, request) in requests.into_iter().enumerate() {
+            let envelope = RequestEnvelope {
+                id: i as u64 + 1,
+                request,
+            };
+            let frame = encode_request(&envelope).unwrap();
+            assert!(frame.ends_with('\n'));
+            assert_eq!(frame.matches('\n').count(), 1);
+            let decoded = decode_request(&frame).unwrap();
+            assert_eq!(decoded, envelope);
+        }
+    }
+
+    #[test]
+    fn response_framing_round_trip() {
+        let envelope = ResponseEnvelope {
+            id: 7,
+            response: Response::Status {
+                status: TunnelStatus::default(),
+            },
+        };
+        let frame = encode_response(&envelope).unwrap();
+        assert_eq!(decode_response(&frame).unwrap(), envelope);
+
+        let envelope = ResponseEnvelope {
+            id: 8,
+            response: Response::error(ErrorCode::NotImplemented, "no engine yet"),
+        };
+        let frame = encode_response(&envelope).unwrap();
+        let decoded = decode_response(&frame).unwrap();
+        assert_eq!(decoded, envelope);
+        assert!(decoded.response.is_error());
+    }
+
+    #[test]
+    fn status_defaults_to_disconnected() {
+        let status = TunnelStatus::default();
+        assert_eq!(status.state, TunnelState::Disconnected);
+        assert!(!status.kill_switch_enforced);
+        assert_eq!(status.exit_ip, None);
+    }
+
+    #[test]
+    fn decode_rejects_garbage() {
+        assert!(matches!(
+            decode_request(""),
+            Err(FrameError::Empty)
+        ));
+        assert!(matches!(
+            decode_request("not json\n"),
+            Err(FrameError::Json(_))
+        ));
+        assert!(matches!(
+            decode_request("{\"id\":1}\n{\"id\":2}\n"),
+            Err(FrameError::EmbeddedNewline)
+        ));
+        let huge = "x".repeat(MAX_FRAME_BYTES + 1);
+        assert!(matches!(
+            decode_request(&huge),
+            Err(FrameError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn read_frame_eof_and_lines() {
+        let data = b"{\"a\":1}\n{\"b\":2}\n".to_vec();
+        let mut reader = io::BufReader::new(&data[..]);
+        assert_eq!(read_frame(&mut reader).unwrap().unwrap(), "{\"a\":1}\n");
+        assert_eq!(read_frame(&mut reader).unwrap().unwrap(), "{\"b\":2}\n");
+        assert!(read_frame(&mut reader).unwrap().is_none());
+    }
+}

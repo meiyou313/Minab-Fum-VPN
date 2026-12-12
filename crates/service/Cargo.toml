@@ -11,3 +11,5 @@ name = "minab-fum-service"
 path = "src/main.rs"
 
 [dependencies]
+minab-fum-ipc = { path = "../ipc" }
+minab-fum-core = { path = "../core" }
