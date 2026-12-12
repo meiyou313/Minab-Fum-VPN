@@ -296,6 +296,85 @@ fn tunnel_status(state: State<'_, AppState>) -> TunnelStatus {
     }
 }
 
+
+/// Merged settings (defaults + stored) as the projection input.
+fn merged_settings(state: &AppState) -> Map<String, Value> {
+    let mut merged = default_settings();
+    for (key, value) in state.read_stored() {
+        merged.insert(key, value);
+    }
+    merged
+}
+
+/// Connect using the active profile's persisted settings. The
+/// service proves the data plane before reporting Connected; an
+/// absent service or engine is an honest error, never a fake state.
+fn connect_from_settings(state: &AppState) -> Result<(), String> {
+    let config = minab_fum_ipc::config_from_settings(&merged_settings(state));
+    match minab_fum_ipc::client::request(minab_fum_ipc::Request::Connect { config }) {
+        Ok(minab_fum_ipc::Response::Ack) => {
+            state.push_log("info", "app", "Connect requested");
+            Ok(())
+        }
+        Ok(minab_fum_ipc::Response::Error { message, .. }) => Err(message),
+        Ok(other) => Err(format!("unexpected service reply: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn disconnect_tunnel_inner(state: &AppState) -> Result<(), String> {
+    match minab_fum_ipc::client::request(minab_fum_ipc::Request::Disconnect) {
+        Ok(minab_fum_ipc::Response::Ack) => {
+            state.push_log("info", "app", "Disconnect requested");
+            Ok(())
+        }
+        Ok(minab_fum_ipc::Response::Error { message, .. }) => Err(message),
+        Ok(other) => Err(format!("unexpected service reply: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn connect_tunnel(state: State<'_, AppState>) -> Result<(), String> {
+    connect_from_settings(&state)
+}
+
+#[tauri::command]
+fn disconnect_tunnel(state: State<'_, AppState>) -> Result<(), String> {
+    disconnect_tunnel_inner(&state)
+}
+
+/// Start-with-Windows via the per-user Run key (no elevation, no
+/// extra dependency). Returns an honest error off Windows.
+fn apply_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let status = if enabled {
+            std::process::Command::new("reg")
+                .args(["add", key, "/v", "MinabFumVPN", "/t", "REG_SZ", "/d",
+                       &format!("\"{}\"", exe.display()), "/f"])
+                .status()
+        } else {
+            std::process::Command::new("reg")
+                .args(["delete", key, "/v", "MinabFumVPN", "/f"])
+                .status()
+        }
+        .map_err(|e| e.to_string())?;
+        if status.success() || !enabled {
+            Ok(())
+        } else {
+            Err("could not update the Windows Run key".into())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("start with Windows is Windows-only".into())
+    }
+}
+
 /// Service presence/version for the repair flow: `Ping` over IPC.
 /// Returns the service version, or an honest error when absent.
 #[tauri::command]
@@ -595,6 +674,11 @@ fn set_setting(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let mut stored = state.read_stored();
+    if key.ends_with("start_with_windows") {
+        if let Some(enabled) = value.as_bool() {
+            apply_autostart(enabled)?;
+        }
+    }
     stored.insert(key.clone(), value);
     state.write_stored(&stored)?;
     // UI-chrome keys would flood the log; everything else is recorded.
@@ -882,6 +966,8 @@ pub fn run() {
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             tunnel_status,
+            connect_tunnel,
+            disconnect_tunnel,
             service_version,
             install_service_elevated,
             uninstall_service_elevated,
@@ -938,8 +1024,11 @@ pub fn run() {
             // Settings tile. Stub (Open / Quit); connect and disconnect
             // actions land with the tunnel service.
             let open = MenuItem::with_id(app, "open", "Open Minab Fum VPN", true, None::<&str>)?;
+            let connect = MenuItem::with_id(app, "connect", "Connect", true, None::<&str>)?;
+            let disconnect =
+                MenuItem::with_id(app, "disconnect", "Disconnect", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let menu = Menu::with_items(app, &[&open, &connect, &disconnect, &quit])?;
 
             let mut tray = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
@@ -950,6 +1039,14 @@ pub fn run() {
                             let _ = window.show();
                             let _ = window.set_focus();
                         }
+                    }
+                    "connect" => {
+                        let state = app.state::<AppState>();
+                        let _ = connect_from_settings(&state);
+                    }
+                    "disconnect" => {
+                        let state = app.state::<AppState>();
+                        let _ = disconnect_tunnel_inner(&state);
                     }
                     "quit" => app.exit(0),
                     _ => {}

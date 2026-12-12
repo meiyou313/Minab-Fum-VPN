@@ -359,7 +359,7 @@ function bindHome(): void {
   document.getElementById("slot-card")?.addEventListener("click", () => {
     if (!slotInfo().key) nav("mode");
   });
-  document.getElementById("dial")?.addEventListener("click", () => toast(t("engineLater")));
+  document.getElementById("dial")?.addEventListener("click", () => { void toggleTunnel(); });
   document.getElementById("exit-card")?.addEventListener("click", () => toast(t("ipLater")));
 }
 
@@ -1803,6 +1803,20 @@ async function init(): Promise<void> {
     }, 320);
   }, 1250);
   void pollStatus();
+  window.setInterval(() => { void pollStatus(); }, 2000);
+}
+
+
+async function toggleTunnel(): Promise<void> {
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const active = ["connected", "connecting", "degraded"].includes(state.status.state);
+    await invoke(active ? "disconnect_tunnel" : "connect_tunnel");
+    await pollStatus();
+  } catch (e) {
+    toast(String(e));
+    await pollStatus();
+  }
 }
 
 async function pollStatus(): Promise<void> {

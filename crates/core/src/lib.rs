@@ -15,6 +15,7 @@ pub mod foxy;
 pub mod identity;
 pub mod shard;
 pub mod psiphon;
+pub mod settings_projection;
 pub mod tor;
 pub mod transport;
 
@@ -28,6 +29,7 @@ pub use identity::{
     export_bundle, generate_wg_keypair, import_bundle, IdentityMethod, IdentityStrategy,
     WarpIdentity, ALL_IDENTITY_FILES,
 };
+pub use settings_projection::config_from_settings;
 pub use transport::{
     transport_for, StatusEvent, StubTransport, Transport, TransportError, TransportResult,
     TransportState, TransportStatus,

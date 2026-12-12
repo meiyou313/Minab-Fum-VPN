@@ -21,7 +21,7 @@ pub mod client;
 
 use std::io::{self, BufRead};
 
-use minab_fum_core::CoreConfig;
+pub use minab_fum_core::{config_from_settings, CoreConfig};
 pub use minab_fum_core::identity::{IdentityMethod, IdentityStrategy};
 use serde::{Deserialize, Serialize};
 
