@@ -17,6 +17,8 @@ use minab_fum_core::{
 };
 
 use crate::chain::ChainTransport;
+use crate::foxy_transport::{FoxyPaths, FoxyTransport};
+use crate::shard_transport::{ShardPaths, ShardTransport};
 use crate::psiphon_transport::{PsiphonPaths, PsiphonTransport};
 use crate::supervisor::{SidecarPaths, SidecarTransport};
 use crate::tor_transport::{TorPaths, TorTransport};
@@ -155,6 +157,8 @@ impl ServiceState {
             Protocol::Psiphon => {
                 Box::new(PsiphonTransport::new(PsiphonPaths::resolve(), None))
             }
+            Protocol::Foxy => Box::new(FoxyTransport::new(FoxyPaths::resolve())),
+            Protocol::Shard => Box::new(ShardTransport::new(ShardPaths::resolve())),
             protocol => transport_for(protocol),
         };
         let result = transport.start(&config);

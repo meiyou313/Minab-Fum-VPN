@@ -12,7 +12,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::foxy::FoxySettings;
 use crate::psiphon::PsiphonSettings;
+use crate::shard::ShardSettings;
 use crate::tor::TorSettings;
 
 /// Internal SOCKS5 port the core publishes in VPN mode
@@ -378,6 +380,10 @@ pub struct CoreConfig {
     pub tor: TorSettings,
     /// Psiphon settings (mode, CDN edges/SNIs, egress region).
     pub psiphon: PsiphonSettings,
+    /// Foxy settings (country, TLS split, multiplex).
+    pub foxy: FoxySettings,
+    /// SHARD settings (custom CF IP, SmartSplit).
+    pub shard: ShardSettings,
     /// Smart split: route only blocked destinations through the tunnel
     /// (Android smart-split / route-direct lists).
     pub smart_split: bool,
@@ -427,6 +433,8 @@ impl Default for CoreConfig {
             chain_outer_mode_tor: ChainOuterMode::Auto,
             tor: TorSettings::default(),
             psiphon: PsiphonSettings::default(),
+            foxy: FoxySettings::default(),
+            shard: ShardSettings::default(),
             smart_split: false,
             route_direct: Vec::new(),
             route_block: Vec::new(),
@@ -522,6 +530,15 @@ impl CoreConfig {
                 if let Some(blocker) = crate::tor::manual_chain_blocker(&bridges) {
                     return Err(blocker.to_string());
                 }
+            }
+        }
+        if self.protocol == Protocol::Shard {
+            self.shard.validate()?;
+            if self.tunnel_mode == TunnelMode::Socks {
+                // Android guard: SHARD is VPN-mode only.
+                return Err(
+                    "SHARD cannot run in SOCKS proxy tunnel mode; use VPN mode".to_string(),
+                );
             }
         }
         if self.mim && self.protocol != Protocol::Masque {
