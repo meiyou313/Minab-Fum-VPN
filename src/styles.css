@@ -1,0 +1,251 @@
+/* Minab Fum VPN — Home screen.
+   Colours are the Android "Orbit" dark palette (AppAppearance.kt):
+   canvas #04070B, surface #0B1116, primary #4FE3C1, connected #5CE68F,
+   violet #9B8CFF, amber #FFC46B, danger #FF6B7F, neon blue #00C8FF.
+   Light "Porcelain" palette lands with the Appearance settings port. */
+
+:root {
+  --canvas: #04070b;
+  --surface: #0b1116;
+  --surface-variant: #111a20;
+  --ink: #eaf6f3;
+  --muted: #9db0b5;
+  --divider: #1c2429;
+  --primary: #4fe3c1;
+  --connected: #5ce68f;
+  --violet: #9b8cff;
+  --amber: #ffc46b;
+  --danger: #ff6b7f;
+  --neon: #00c8ff;
+  --radius: 18px;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  height: 100%;
+  background: var(--canvas);
+  color: var(--ink);
+  /* Vazirmatn is bundled on Android; on Windows we use it when present
+     and fall back to system fonts until the font files are vendored. */
+  font-family: "Vazirmatn", "Segoe UI", Tahoma, "Noto Sans SC", sans-serif;
+  overflow: hidden;
+  user-select: none;
+}
+
+#app { height: 100%; }
+
+.console {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 18px 20px 0;
+  background:
+    radial-gradient(120% 60% at 50% 0%, rgba(79, 227, 193, 0.07), transparent 60%),
+    var(--canvas);
+}
+
+/* ---------- header ---------- */
+.header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 2px 14px;
+}
+.led {
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--muted);
+  box-shadow: 0 0 8px rgba(157, 179, 168, 0.6);
+}
+.led[data-state="connected"] { background: var(--connected); box-shadow: 0 0 10px var(--connected); }
+.led[data-state="connecting"] { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+.led[data-state="failed"] { background: var(--danger); box-shadow: 0 0 10px var(--danger); }
+.app-name { font-size: 20px; font-weight: 700; letter-spacing: 0.2px; flex: 1; }
+.icon-btn {
+  width: 40px; height: 40px; border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: linear-gradient(180deg, var(--surface-variant), var(--surface));
+  color: var(--ink);
+  display: grid; place-items: center;
+  cursor: pointer;
+}
+.icon-btn:hover { border-color: var(--primary); color: var(--primary); }
+.icon-btn svg { width: 20px; height: 20px; }
+
+/* ---------- sculpted glass card ---------- */
+.card {
+  position: relative;
+  border-radius: var(--radius);
+  border: 1px solid var(--divider);
+  background: linear-gradient(180deg, rgba(255,255,255,0.045), rgba(255,255,255,0) 40%), var(--surface);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.07), 0 10px 24px rgba(0,0,0,0.35);
+}
+
+/* ---------- exit node ---------- */
+.exit-card {
+  display: flex; align-items: center; gap: 12px;
+  padding: 14px 16px;
+  cursor: pointer;
+}
+.exit-flag { font-size: 26px; line-height: 1; }
+.exit-main { flex: 1; min-width: 0; }
+.exit-label { font-size: 11px; letter-spacing: 1.6px; color: var(--muted); font-weight: 600; }
+.exit-ip {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 17px; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.exit-sub { font-size: 12.5px; color: var(--muted); }
+.exit-spark { width: 74px; height: 30px; flex: none; }
+
+/* ---------- orbit dial ---------- */
+.dial-wrap {
+  flex: 1;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  gap: 10px;
+  min-height: 0;
+}
+.dial {
+  position: relative;
+  width: min(300px, 72vw, 42vh);
+  aspect-ratio: 1;
+  border: none; background: none; cursor: pointer;
+  transition: transform 180ms ease-out;
+  -webkit-tap-highlight-color: transparent;
+}
+.dial:active { transform: scale(0.97); transition-duration: 90ms; }
+.dial svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.dial .halo { fill: none; stroke: var(--primary); stroke-width: 1.4; opacity: 0.35; }
+.dial .dashed {
+  fill: none; stroke: var(--primary); stroke-width: 1.6;
+  stroke-dasharray: 3 7; opacity: 0.75;
+  transform-origin: center;
+  animation: spin 46s linear infinite;
+}
+.dial .track { fill: none; stroke: var(--divider); stroke-width: 5; }
+.dial .progress {
+  fill: none; stroke: var(--primary); stroke-width: 5; stroke-linecap: round;
+  transform: rotate(-90deg); transform-origin: center;
+  transition: stroke-dashoffset 400ms ease-out, stroke 300ms;
+}
+.dial[data-state="connected"] .progress { stroke: var(--connected); }
+.dial[data-state="failed"] .progress { stroke: var(--danger); }
+.dial .tick { stroke: var(--muted); stroke-width: 1.4; opacity: 0.5; }
+.dial .tick.major { stroke: var(--ink); opacity: 0.85; }
+.dial-core {
+  position: absolute; inset: 21%;
+  border-radius: 50%;
+  background:
+    radial-gradient(90% 90% at 32% 24%, rgba(255,255,255,0.16), transparent 55%),
+    linear-gradient(180deg, var(--surface-variant), var(--surface));
+  border: 1px solid var(--divider);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.12), inset 0 -14px 28px rgba(0,0,0,0.45), 0 18px 38px rgba(0,0,0,0.5);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  overflow: hidden;
+}
+.dial-core::after {
+  content: ""; position: absolute; inset: -40%;
+  background: linear-gradient(115deg, transparent 42%, rgba(255,255,255,0.09) 50%, transparent 58%);
+  animation: sheen 5s ease-in-out infinite;
+}
+@keyframes sheen { 0%, 55% { transform: translateX(-55%);} 85%, 100% { transform: translateX(55%);} }
+@keyframes spin { to { transform: rotate(360deg); } }
+.dial-shield { width: 44px; height: 44px; color: var(--primary); }
+.dial[data-state="connected"] .dial-shield { color: var(--connected); }
+.dial[data-state="failed"] .dial-shield { color: var(--danger); }
+.dial-action { font-size: 12.5px; font-weight: 700; letter-spacing: 1.8px; text-align: center; padding: 0 14px; }
+.dial-timer { font-family: "Cascadia Mono", Consolas, monospace; font-size: 15px; color: var(--muted); }
+
+.status-line { font-size: 19px; font-weight: 650; }
+.status-sub { font-size: 13px; color: var(--muted); min-height: 18px; }
+
+/* ---------- transport rail ---------- */
+.rail-label { font-size: 11px; letter-spacing: 1.8px; color: var(--muted); font-weight: 700; padding: 6px 2px 8px; }
+.rail {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+}
+.rail-cell {
+  border: 1px solid var(--divider);
+  background: linear-gradient(180deg, var(--surface-variant), var(--surface));
+  color: var(--muted);
+  border-radius: 13px;
+  padding: 10px 2px 8px;
+  display: flex; flex-direction: column; align-items: center; gap: 5px;
+  cursor: pointer; font: inherit;
+}
+.rail-cell svg { width: 19px; height: 19px; }
+.rail-cell span { font-size: 12.5px; font-weight: 650; letter-spacing: 0.2px; }
+.rail-cell[aria-selected="true"] {
+  color: var(--primary); border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary) inset, 0 6px 16px rgba(79,227,193,0.14);
+}
+.rail-cell:disabled { opacity: 0.45; cursor: default; }
+
+/* ---------- slot card ---------- */
+.slot-card {
+  margin-top: 10px; min-height: 56px;
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 16px;
+}
+.slot-title { flex: 1; font-size: 13px; font-weight: 700; letter-spacing: 1.1px; }
+.slot-sub { font-size: 12px; color: var(--muted); letter-spacing: 0; font-weight: 500; }
+.switch {
+  width: 48px; height: 28px; border-radius: 999px; flex: none;
+  border: 1px solid var(--divider); background: var(--surface-variant);
+  position: relative; cursor: pointer; transition: background 200ms;
+}
+.switch::after {
+  content: ""; position: absolute; top: 3px; inset-inline-start: 3px;
+  width: 20px; height: 20px; border-radius: 50%;
+  background: var(--muted); transition: transform 200ms, background 200ms;
+}
+.switch[aria-checked="true"] { background: rgba(79,227,193,0.25); border-color: var(--primary); }
+.switch[aria-checked="true"]::after { transform: translateX(20px); background: var(--primary); }
+[dir="rtl"] .switch[aria-checked="true"]::after { transform: translateX(-20px); }
+
+/* ---------- metrics ---------- */
+.metrics {
+  margin-top: 10px;
+  display: grid; grid-template-columns: repeat(4, 1fr);
+  padding: 13px 8px;
+  text-align: center;
+}
+.metric + .metric { border-inline-start: 1px solid var(--divider); }
+.metric-value { font-size: 15.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.metric-label { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+/* ---------- footer wave ---------- */
+.footer-wave { margin: 12px -20px 0; display: block; width: calc(100% + 40px); }
+
+/* Android spec refinements (OrbitDialView/OrbitCards/OrbitViews/Sculpt) */
+.exit-card { border-radius: 22px; border-color: rgba(0,200,255,0.55); padding: 11px 15px 11px 13px; }
+.exit-flag { width: 42px; height: 42px; border-radius: 14px; display: grid; place-items: center; font-size: 19px; background: var(--surface-variant); border: 1px solid var(--divider); flex: none; }
+.exit-label { font-size: 8.5px; letter-spacing: 0.14em; color: #5f7276; }
+.exit-ip { font-size: 15px; font-weight: 500; }
+.exit-sub { font-size: 10.5px; color: #5f7276; }
+.exit-spark { width: 52px; height: 24px; }
+.dial { width: min(304px, 76vw, 44vh); }
+.dial-shield { width: 30px; height: 34px; color: var(--muted); }
+.dial-action { font-size: 10.5px; font-weight: 500; letter-spacing: 0.19em; color: #5f7276; }
+.rail { border: 1px solid rgba(0,200,255,0.55); border-radius: 24px; padding: 5px; background: rgba(0,0,0,0.25); }
+.rail-cell { border-radius: 20px; border-color: transparent; background: transparent; padding: 9px 2px; }
+.rail-cell svg { display: none; }
+.rail-cell[aria-selected="true"] { color: var(--ink); background: color-mix(in srgb, var(--surface) 84%, var(--primary)); border-color: rgba(79,227,193,0.45); box-shadow: none; }
+.slot-card { border-radius: 18px; border-color: rgba(179,136,255,0.55); padding: 6px 14px 6px 13px; }
+.slot-title { font-size: 11px; font-weight: 500; letter-spacing: 0.10em; }
+.slot-sub { font-size: 9.5px; }
+.slot-badge { border: 1px solid var(--divider); background: var(--surface-variant); color: var(--muted); border-radius: 999px; padding: 4px 9px; font-size: 8.5px; letter-spacing: 0.12em; font-weight: 700; cursor: pointer; font-family: inherit; }
+.slot-badge[aria-pressed="true"] { color: var(--primary); border-color: var(--primary); }
+.metrics { grid-template-columns: repeat(3, 1fr); gap: 9px; padding: 0; text-align: start; }
+.metric { border-radius: 20px; padding: 11px 13px 13px; }
+.metric + .metric { border-inline-start: 1px solid var(--divider); }
+.metric.down { border-color: rgba(79,227,193,0.18); } .metric.down .metric-label { color: var(--primary); }
+.metric.up { border-color: rgba(155,140,255,0.18); } .metric.up .metric-label { color: var(--violet); }
+.metric.speed { border-color: rgba(255,196,107,0.18); } .metric.speed .metric-label { color: var(--amber); }
+.metric-label { font-size: 8.5px; letter-spacing: 0.13em; font-weight: 700; margin: 0 0 4px; }
+.metric-value { font-family: "Cascadia Mono", Consolas, monospace; font-size: 21px; font-weight: 500; }
+.metric-unit { font-size: 9px; color: var(--muted); }
+.action-bar { margin-top: 10px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }
+.action-cell { height: 56px; border-radius: 18px; color: var(--muted); font: inherit; font-size: 8.5px; letter-spacing: 0.11em; font-weight: 650; cursor: pointer; }
+.action-cell:disabled { opacity: 0.75; cursor: default; }

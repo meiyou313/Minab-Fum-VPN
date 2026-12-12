@@ -1,0 +1,24 @@
+[package]
+name = "minab-fum-vpn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Minab Fum VPN for Windows — a complete Windows port of MSN-GUARD (Tauri 2 + Rust)"
+default-run = "minab-fum-vpn"
+
+[lib]
+name = "minab_fum_vpn_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "minab-fum-vpn"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
