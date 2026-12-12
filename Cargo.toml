@@ -3,8 +3,13 @@ resolver = "2"
 members = ["src-tauri", "crates/service", "crates/ipc", "crates/core"]
 # The vendored engine is built as a separate cargo invocation
 # (scripts/build_aether.py); without this, cargo refuses to build it
-# because it believes it belongs to this workspace.
-exclude = ["third_party/aether"]
+# because it believes it belongs to this workspace. quiche must be
+# excluded too: it is a nested workspace whose members inherit
+# package fields (keywords, categories, ...) and dependencies from
+# third_party/quiche/Cargo.toml, and if the root workspace claims it,
+# cargo resolves that inheritance against this manifest instead and
+# fails ("workspace.package.keywords was not defined").
+exclude = ["third_party/aether", "third_party/quiche"]
 
 [workspace.package]
 version = "0.1.0"
