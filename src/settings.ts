@@ -19,8 +19,7 @@ export const GLOBAL_KEYS = new Set([
   "theme_mode",
   "sections_open",
   "log_wrap",
-  "traffic_month_bytes",
-  "traffic_month_key",
+  "close_to_tray",
   "identity_stored",
   "auto_scan_done",
 ]);
@@ -33,8 +32,7 @@ export const DEFAULTS: SettingsMap = {
   theme_mode: "dark",
   sections_open: { profile: true },
   log_wrap: true,
-  traffic_month_bytes: 0,
-  traffic_month_key: "",
+  close_to_tray: true,
   identity_stored: {},
   auto_scan_done: false,
 
@@ -217,26 +215,84 @@ export function setSetting(key: string, value: SettingValue): Promise<boolean> {
   );
 }
 
-/** Whole stored object (for backup export). */
-export function exportSettings(): SettingsMap {
-  return { ...store };
+/** Base key with any profile prefix (`p1_`…`p3_`) removed. */
+function baseKey(key: string): string {
+  return /^p[1-3]_/.test(key) ? key.slice(3) : key;
 }
 
-/** Replace everything (backup restore). Caller validates the shape. */
+/** Secrets + transient/learned state never enter a backup (Android
+ * §5: no passwords, transient keys excluded): the DNS-tunnel key,
+ * custom-exit configs (embed credentials), manual bridges (can carry
+ * passwords), and the monthly traffic total (owned by the service). */
+export function isBackupExcludedKey(key: string): boolean {
+  const base = baseKey(key);
+  return (
+    ["identity_stored", "sections_open", "auto_scan_done",
+     "traffic_month_bytes", "traffic_month_key",
+     "dns_tunnel_key", "tor_manual_bridges"].includes(base) ||
+    base.startsWith("warp_exit_custom_") ||
+    /(password|secret|token|credential|private_key)/.test(base)
+  );
+}
+
+/** Stored object for backup export, secrets/transient stripped. */
+export function exportSettings(): SettingsMap {
+  const out: SettingsMap = {};
+  for (const [k, v] of Object.entries(store)) {
+    if (!isBackupExcludedKey(k)) out[k] = v;
+  }
+  return out;
+}
+
+/** Validate an untrusted backup object. Returns the clean settings
+ * (secrets/transient dropped, never imported) or null when it is not
+ * a settings backup: unknown keys, wrong value types, bad profile. */
+export function validateBackupSettings(raw: unknown): SettingsMap | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const clean: SettingsMap = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (isBackupExcludedKey(k)) continue;
+    const base = baseKey(k);
+    if (!(base in DEFAULTS)) return null;
+    if (k !== base && GLOBAL_KEYS.has(base)) return null;
+    const expected = typeof DEFAULTS[base];
+    if (expected === "object") {
+      if (!v || typeof v !== "object" || Array.isArray(v) ||
+          !Object.values(v as object).every((x) => typeof x === "boolean")) return null;
+    } else if (typeof v !== expected) return null;
+    else if (expected === "number" && !Number.isFinite(v as number)) return null;
+    else if (expected === "string" && (v as string).length > 65536) return null;
+    if (k === "active_profile" &&
+        !(Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 3)) return null;
+    clean[k] = v as SettingValue;
+  }
+  return Object.keys(clean).length > 0 ? clean : null;
+}
+
+/** Replace everything (backup restore). Validates again here; the
+ * user's existing secrets survive (backups never carry them). */
 export async function replaceSettings(next: SettingsMap): Promise<void> {
-  store = { ...DEFAULTS, ...next };
+  const clean = validateBackupSettings(next);
+  if (!clean) throw new Error("not a settings backup");
+  const keptSecrets: SettingsMap = {};
+  for (const [k, v] of Object.entries(store)) {
+    const base = baseKey(k);
+    if (["dns_tunnel_key", "tor_manual_bridges"].includes(base) ||
+        base.startsWith("warp_exit_custom_")) keptSecrets[k] = v;
+  }
+  store = { ...DEFAULTS, ...clean, ...keptSecrets };
   if (inTauri) {
-    await invoke("save_settings", { settings: store });
+    // Rust re-validates + strips incoming secrets and preserves the
+    // secrets already stored on this machine.
+    await invoke("save_settings", { settings: { ...clean } });
   } else {
     saveLocal();
   }
 }
 
 export async function resetSettings(): Promise<void> {
-  // Android reset keeps the monthly traffic total (checklist §5).
-  const monthBytes = store.traffic_month_bytes;
-  const monthKey = store.traffic_month_key;
-  store = { ...DEFAULTS, traffic_month_bytes: monthBytes ?? 0, traffic_month_key: monthKey ?? "" };
+  // Monthly traffic lives in the service, so reset cannot lose it.
+  store = { ...DEFAULTS };
   if (inTauri) {
     await invoke("reset_settings");
   } else {

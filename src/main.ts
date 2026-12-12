@@ -3,7 +3,7 @@ import "./styles.css";
 import { t, setLang, getLang, LANGS, type Lang, type StringKey } from "./i18n";
 import {
   loadSettings, getString, getBool, getNumber, getSetting, setSetting,
-  activeProfile, exportSettings, replaceSettings, resetSettings,
+  activeProfile, exportSettings, replaceSettings, resetSettings, validateBackupSettings,
   fetchLogs, clearLogs, logEvent, clearGatewayCache, type LogEntry,
   fetchIdentityStatus, provisionIdentity, exportIdentity, importIdentity,
   resetIdentity, type IdentityStatus,
@@ -96,6 +96,7 @@ interface Status {
   latencyMs?: number | null; sessionSecs?: number;
   downBps?: number; upBps?: number;
   sessionDownBytes?: number; sessionUpBytes?: number;
+  trafficMonthBytes?: number; trafficMonthKey?: string;
   killSwitchDesired?: boolean; killSwitchEnforced?: boolean;
   serviceAvailable?: boolean; message?: string | null;
 }
@@ -757,10 +758,16 @@ function redactLog(text: string): string {
     .replace(/(password|token|secret|key)\s*[:=]\s*\S+/gi, "$1=•••");
 }
 
+function inLogTab(e: LogEntry): boolean {
+  // Core tab = engine + service lines from the merged service ring.
+  return state.logs.tab === "all" || e.source === state.logs.tab ||
+    (state.logs.tab === "core" && e.source === "service");
+}
+
 function visibleLogText(): string {
   const q = state.logQuery.trim().toLowerCase();
   return state.logs.entries
-    .filter((e) => (state.logs.tab === "all" || e.source === state.logs.tab)
+    .filter((e) => inLogTab(e)
       && (!q || `${e.time} ${e.level} ${e.source} ${e.message}`.toLowerCase().includes(q)))
     .map((e) => `${e.time} [${e.source}] ${e.level.toUpperCase()} ${redactLog(e.message)}`)
     .join("\n");
@@ -769,13 +776,78 @@ function visibleLogText(): string {
 function logLinesHtml(): string {
   const q = state.logQuery.trim().toLowerCase();
   const entries = state.logs.entries.filter(
-    (e) => (state.logs.tab === "all" || e.source === state.logs.tab)
+    (e) => inLogTab(e)
       && (!q || `${e.time} ${e.level} ${e.source} ${e.message}`.toLowerCase().includes(q)),
   );
   if (entries.length === 0) return `<div class="logs-empty">${t("noEvents")}</div>`;
   return entries
     .map((e) => `<div class="log-line level-${esc(e.level)}"><span class="log-time">${esc(e.time)}</span> <span class="log-src">[${esc(e.source)}]</span> ${esc(e.message)}</div>`)
     .join("");
+}
+
+// Android LogCipher format: AES-256-GCM, key = SHA-256 of the fixed
+// material below (shipped in the app; protects a forwarded log from
+// casual readers, not reverse engineers). The Log Key file lets the
+// user decrypt their own export without the app.
+const LOG_KEY_MATERIAL = "MSN-GUARD-log-cipher-v2.2.0-7a3f9c1e";
+const b64 = (bytes: Uint8Array): string => {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+};
+
+async function logCipherKey(): Promise<{ key: CryptoKey; hex: string }> {
+  const digest = new Uint8Array(await crypto.subtle.digest(
+    "SHA-256", new TextEncoder().encode(LOG_KEY_MATERIAL)));
+  const key = await crypto.subtle.importKey(
+    "raw", digest, "AES-GCM", false, ["encrypt"]);
+  return { key, hex: [...digest].map((b) => b.toString(16).padStart(2, "0")).join("") };
+}
+
+async function encryptedLogExport(): Promise<string> {
+  const { key } = await logCipherKey();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv }, key,
+    new TextEncoder().encode(visibleLogText())));
+  return `MSN-GUARD-ENC-V1\n${b64(iv)}\n${b64(ct)}`;
+}
+
+async function logKeyFile(): Promise<string> {
+  const { hex } = await logCipherKey();
+  return [
+    "Minab Fum VPN · Log Key",
+    "=======================",
+    "",
+    `This file decrypts connection logs exported by Minab Fum VPN v${APP_VERSION}.`,
+    "",
+    "KEY MATERIAL (hex):",
+    hex,
+    "",
+    "Algorithm:    AES-256-GCM (12-byte IV, 128-bit tag)",
+    "Key derived:  SHA-256 of the literal string below",
+    `Key string:   ${LOG_KEY_MATERIAL}`,
+    "",
+    "An encrypted log is three lines: MSN-GUARD-ENC-V1, base64 IV,",
+    "base64 ciphertext with the 16-byte GCM tag appended. In Python",
+    "(pip install pycryptodome):",
+    "",
+    "  from Crypto.Cipher import AES",
+    "  import base64, hashlib",
+    `  key = hashlib.sha256("${LOG_KEY_MATERIAL}".encode()).digest()`,
+    '  lines = open("minab-fum-vpn.log").read().split("\n")',
+    "  blob = base64.b64decode(lines[2])",
+    "  plain = AES.new(key, AES.MODE_GCM,",
+    "      nonce=base64.b64decode(lines[1])).decrypt_and_verify(blob[:-16], blob[-16:])",
+    '  print(plain.decode("utf-8"))',
+    "",
+    "The key ships inside the app, so this protects a forwarded log",
+    "from casual readers, not from reverse engineers. Decryption",
+    "either succeeds completely or fails (authentication tag).",
+    "",
+  ].join("\n");
 }
 
 function logsHtml(): string {
@@ -790,6 +862,7 @@ function logsHtml(): string {
       <button class="btn-ghost" data-log-clear>${t("clear")}</button>
       <button class="btn-ghost" data-log-copy>${t("copy")}</button>
       <button class="btn-ghost" data-log-export>${t("exportLog")}</button>
+      <button class="btn-ghost" data-log-key>Log Key</button>
     </div>
     <input class="field log-search" id="log-search" value="${esc(state.logQuery)}"
       placeholder="${esc(t("logSearch"))}" autocomplete="off"/>
@@ -827,13 +900,11 @@ function fmtBytes(n: number): string {
 }
 
 function monthBytes(): number {
+  // Single source: the service accumulator, reported in status.
+  // A stale bucket (service idle across a month boundary) reads 0.
   const key = new Date().toISOString().slice(0, 7);
-  if (getString("traffic_month_key") !== key) {
-    setSetting("traffic_month_key", key);
-    setSetting("traffic_month_bytes", 0);
-    return 0;
-  }
-  return getNumber("traffic_month_bytes");
+  return state.status.trafficMonthKey === key
+    ? (state.status.trafficMonthBytes ?? 0) : 0;
 }
 
 function trafficHtml(): string {
@@ -1895,9 +1966,8 @@ async function handleAction(action: string): Promise<void> {
     case "telegram": toast(t("telegramNotSet")); return;
     case "github": window.open(GITHUB_URL, "_blank"); return;
     case "backup": {
-      const all = exportSettings();
-      for (const k of ["identity_stored", "sections_open", "auto_scan_done", "traffic_month_bytes", "traffic_month_key"]) delete all[k];
-      const json = JSON.stringify({ format: "minab-fum-vpn-settings", version: 1, settings: all }, null, 2);
+      // exportSettings strips secrets + transient keys.
+      const json = JSON.stringify({ format: "minab-fum-vpn-settings", version: 1, settings: exportSettings() }, null, 2);
       downloadText("minab-fum-vpn-settings-backup.json", json);
       const ok = await copyText(json);
       toast(ok ? t("backupCopied") : t("backupDownloaded"));
@@ -1920,8 +1990,8 @@ async function handleAction(action: string): Promise<void> {
       try {
         const removed = await clearGatewayCache();
         toast(removed > 0 ? t("gatewaysCleared") : t("noGateways"));
-      } catch {
-        toast(t("noGateways"));
+      } catch (e) {
+        toast(String(e));
       }
       return;
     }
@@ -1937,17 +2007,12 @@ async function handleDialogConfirm(): Promise<void> {
       const parsed = JSON.parse(text) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("shape");
       const obj = parsed as Record<string, unknown>;
-      const wrapped = obj.format === "minab-fum-vpn-settings" && typeof obj.settings === "object" && obj.settings !== null;
-      const raw = (wrapped ? obj.settings : obj) as Record<string, unknown>;
-      const clean: Record<string, string | number | boolean | Record<string, boolean>> = {};
-      for (const [k, v] of Object.entries(raw)) {
-        if (!/^(p[1-3]_)?[a-z][a-z0-9_]*$/.test(k)) continue;
-        if (["identity_stored"].includes(k)) continue;
-        if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") clean[k] = v;
-        else if (v && typeof v === "object" && !Array.isArray(v)
-          && Object.values(v as object).every((x) => typeof x === "boolean")) clean[k] = v as Record<string, boolean>;
+      const wrapped = "format" in obj || "settings" in obj;
+      if (wrapped && (obj.format !== "minab-fum-vpn-settings" || obj.version !== 1)) {
+        throw new Error("format/version");
       }
-      if (Object.keys(clean).length === 0) throw new Error("empty");
+      const clean = validateBackupSettings(wrapped ? obj.settings : obj);
+      if (!clean) throw new Error("invalid backup");
       await replaceSettings(clean);
       if (wrapped) toast(t("backupVersion").replace("{v}", String(obj.version ?? 1)));
       state.dialog = null;
@@ -2101,8 +2166,14 @@ function bindCommon(): void {
     if (view) view.innerHTML = logLinesHtml();
   });
   document.querySelector<HTMLElement>("[data-log-export]")?.addEventListener("click", () => {
-    downloadText("minab-fum-vpn.log", visibleLogText());
-    toast(t("logRedactedNote"));
+    void encryptedLogExport()
+      .then((text) => { downloadText("minab-fum-vpn.log", text); toast(t("logRedactedNote")); })
+      .catch((e) => toast(String(e)));
+  });
+  document.querySelector<HTMLElement>("[data-log-key]")?.addEventListener("click", () => {
+    void logKeyFile()
+      .then((text) => downloadText("Log Key.txt", text))
+      .catch((e) => toast(String(e)));
   });
   document.querySelectorAll<HTMLInputElement>('input.field[id^="ed-"]').forEach((el) =>
     el.addEventListener("keydown", (e) => {
@@ -2202,26 +2273,6 @@ async function toggleTunnel(): Promise<void> {
   }
 }
 
-// Month-traffic accumulation: session counters only grow within a
-// session, so add positive deltas; persist at most every 30 s (and
-// on disconnect) so the settings file/log are not flooded.
-let lastSessionTotal: number | null = null;
-let pendingMonthBytes = 0;
-let lastMonthPersist = 0;
-function accountTraffic(prevState: string): void {
-  const total = (state.status.sessionDownBytes ?? 0) + (state.status.sessionUpBytes ?? 0);
-  if (lastSessionTotal !== null && total > lastSessionTotal) {
-    pendingMonthBytes += total - lastSessionTotal;
-  }
-  lastSessionTotal = total;
-  const disconnected = prevState !== "disconnected" && state.status.state === "disconnected";
-  if (pendingMonthBytes > 0 && (disconnected || Date.now() - lastMonthPersist > 30_000)) {
-    setSetting("traffic_month_bytes", monthBytes() + pendingMonthBytes);
-    pendingMonthBytes = 0;
-    lastMonthPersist = Date.now();
-  }
-}
-
 async function pollStatus(): Promise<void> {
   try {
     const { invoke } = await import("@tauri-apps/api/core");
@@ -2231,7 +2282,6 @@ async function pollStatus(): Promise<void> {
       state.latencyHistory.push(state.status.latencyMs);
       if (state.latencyHistory.length > 24) state.latencyHistory.shift();
     }
-    accountTraffic(prevState);
     if (prevState !== state.status.state
         && ["connected", "degraded", "disconnected"].includes(state.status.state)) {
       void refreshExitIp();

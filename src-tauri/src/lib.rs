@@ -44,6 +44,8 @@ const MAX_LOG_ENTRIES: usize = 2000;
 #[serde(rename_all = "camelCase")]
 pub struct LogEntry {
     pub time: String,
+    /// Epoch ms, for merging app lines with the service ring in order.
+    pub unix_ms: u64,
     pub level: String,
     pub source: String,
     pub message: String,
@@ -61,7 +63,6 @@ struct TrayHandles {
 
 pub struct AppState {
     settings_path: Mutex<Option<PathBuf>>,
-    config_dir: Mutex<Option<PathBuf>>,
     logs: Mutex<VecDeque<LogEntry>>,
     tray: Mutex<Option<TrayHandles>>,
     /// True only after the tray icon actually built; close-to-tray
@@ -75,7 +76,6 @@ impl AppState {
     fn new() -> Self {
         let state = AppState {
             settings_path: Mutex::new(None),
-            config_dir: Mutex::new(None),
             logs: Mutex::new(VecDeque::new()),
             tray: Mutex::new(None),
             tray_ready: AtomicBool::new(false),
@@ -91,8 +91,10 @@ impl AppState {
             if logs.len() >= MAX_LOG_ENTRIES {
                 logs.pop_front();
             }
+            let unix_ms = unix_ms_now();
             logs.push_back(LogEntry {
-                time: clock_now(),
+                time: clock_hms(unix_ms),
+                unix_ms,
                 level: level.to_string(),
                 source: source.to_string(),
                 message: message.to_string(),
@@ -137,12 +139,16 @@ impl AppState {
     }
 }
 
-/// HH:MM:SS in UTC from the system clock (std only, no chrono).
-fn clock_now() -> String {
-    let secs = SystemTime::now()
+fn unix_ms_now() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// HH:MM:SS in UTC for an epoch-ms instant (std only, no chrono).
+fn clock_hms(unix_ms: u64) -> String {
+    let secs = unix_ms / 1000;
     let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
     format!("{h:02}:{m:02}:{s:02}")
 }
@@ -251,6 +257,10 @@ pub struct TunnelStatus {
     pub up_bps: u64,
     pub session_down_bytes: u64,
     pub session_up_bytes: u64,
+    /// Calendar-month total from the service accumulator (the single
+    /// source; the app no longer keeps its own month counter).
+    pub traffic_month_bytes: u64,
+    pub traffic_month_key: String,
     pub kill_switch_desired: bool,
     pub kill_switch_enforced: bool,
     pub service_available: bool,
@@ -284,6 +294,8 @@ fn current_status(state: &AppState) -> TunnelStatus {
             up_bps: service_status.up_bps,
             session_down_bytes: service_status.session_down_bytes,
             session_up_bytes: service_status.session_up_bytes,
+            traffic_month_bytes: service_status.traffic_month_bytes,
+            traffic_month_key: service_status.traffic_month_key,
             kill_switch_desired: service_status.kill_switch_desired,
             kill_switch_enforced: service_status.kill_switch_enforced,
             service_available: true,
@@ -317,6 +329,8 @@ fn current_status(state: &AppState) -> TunnelStatus {
         up_bps: 0,
         session_down_bytes: 0,
         session_up_bytes: 0,
+        traffic_month_bytes: 0,
+        traffic_month_key: String::new(),
         kill_switch_desired: false,
         kill_switch_enforced: false,
         service_available: false,
@@ -947,13 +961,129 @@ fn set_setting(
     Ok(())
 }
 
-/// Replace the whole stored object (backup restore).
-#[tauri::command]
-fn save_settings(settings: Value, state: State<'_, AppState>) -> Result<(), String> {
+/// Keys that must never enter/leave via a settings backup: secrets
+/// (DNS-tunnel key, custom-exit configs carry credentials, manual
+/// bridges can carry passwords) and transient/learned state (the
+/// service owns the monthly traffic total). Checked on the base key,
+/// so every profile's copy (`p1_…` etc.) is covered.
+fn is_backup_excluded_key(key: &str) -> bool {
+    let base = match key.strip_prefix('p') {
+        Some(rest) if rest.len() > 2 && rest.as_bytes()[1] == b'_' => &rest[2..],
+        _ => key,
+    };
+    matches!(
+        base,
+        "identity_stored"
+            | "sections_open"
+            | "auto_scan_done"
+            | "traffic_month_bytes"
+            | "traffic_month_key"
+            | "dns_tunnel_key"
+            | "tor_manual_bridges"
+    ) || base.starts_with("warp_exit_custom_")
+        || ["password", "secret", "token", "credential", "private_key"]
+            .iter()
+            .any(|word| base.contains(word))
+}
+
+/// Validate a restored backup before it touches disk: known keys
+/// only (defaults + frontend-only keys, each optionally profiled),
+/// value type matching the default, sane scalars. Secret/transient
+/// keys are stripped, not imported. Returns the clean map.
+fn validate_restore(settings: Value) -> Result<Map<String, Value>, String> {
     let map = match settings {
         Value::Object(map) => map,
         _ => return Err("settings must be a JSON object".to_string()),
     };
+    // Frontend-only defaults (src/settings.ts) absent from Rust defaults.
+    let extra: &[(&str, &str)] = &[
+        ("split_apps", "string"), ("mtu_masque", "number"),
+        ("mtu_wireguard", "number"), ("mtu_wow", "number"),
+        ("mtu_psiphon", "number"), ("mtu_tor", "number"),
+        ("mtu_foxy", "number"), ("mtu_shard", "number"),
+        ("warp_exit_mode_masque", "string"),
+        ("warp_exit_mode_wireguard", "string"),
+        ("warp_exit_mode_wow", "string"),
+        ("identity_method", "string"), ("identity_strategy", "string"),
+        ("foxy_selected_country", "string"),
+        ("foxy_tls_split_mode", "string"),
+        ("foxy_multiplex_streams", "number"),
+        ("foxy_upstream_proxy_enabled", "boolean"),
+        ("close_to_tray", "boolean"),
+        ("warp_exit_chain_mode", "string"),
+    ];
+    let defaults = default_settings();
+    let type_of = |key: &str| -> Option<&'static str> {
+        if let Some(v) = defaults.get(key) {
+            return Some(match v {
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::Object(_) => "object",
+                _ => "string",
+            });
+        }
+        extra.iter().find(|(k, _)| *k == key).map(|(_, t)| *t)
+    };
+    let mut clean = Map::new();
+    for (key, value) in map {
+        if is_backup_excluded_key(&key) {
+            continue;
+        }
+        let base = match key.strip_prefix('p') {
+            Some(rest)
+                if rest.len() > 2
+                    && matches!(rest.as_bytes()[0], b'1'..=b'3')
+                    && rest.as_bytes()[1] == b'_' =>
+            {
+                &rest[2..]
+            }
+            _ => key.as_str(),
+        };
+        let Some(expected) = type_of(base) else {
+            return Err(format!("unknown settings key: {key}"));
+        };
+        let ok = match expected {
+            "boolean" => value.is_boolean(),
+            "number" => value.as_f64().is_some_and(|n| n.is_finite()),
+            "string" => value.as_str().is_some_and(|v| v.len() <= 65_536),
+            _ => value.as_object().is_some_and(|o| {
+                o.values().all(Value::is_boolean)
+            }),
+        };
+        if !ok {
+            return Err(format!("invalid value for settings key: {key}"));
+        }
+        if key == "active_profile"
+            && !value.as_u64().is_some_and(|n| n <= 3)
+        {
+            return Err("invalid active_profile".to_string());
+        }
+        clean.insert(key, value);
+    }
+    if clean.is_empty() {
+        return Err("not a settings backup".to_string());
+    }
+    Ok(clean)
+}
+
+/// Replace the whole stored object (backup restore).
+#[tauri::command]
+fn save_settings(settings: Value, state: State<'_, AppState>) -> Result<(), String> {
+    let mut map = validate_restore(settings)?;
+    // Backups never carry secrets, so restore must not wipe the
+    // ones already stored on this machine.
+    for (key, value) in state.read_stored() {
+        let base = key
+            .strip_prefix('p')
+            .filter(|r| r.len() > 2 && r.as_bytes()[1] == b'_')
+            .map(|r| &r[2..])
+            .unwrap_or(&key);
+        let secret = matches!(base, "dns_tunnel_key" | "tor_manual_bridges")
+            || base.starts_with("warp_exit_custom_");
+        if secret {
+            map.entry(key).or_insert(value);
+        }
+    }
     state.write_stored(&map)?;
     // A restored backup may flip start-with-Windows; the Run key
     // must follow or the toggle would lie.
@@ -972,13 +1102,29 @@ fn reset_settings(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// App buffer merged with the service ring (Core tab): service/core
+/// lines live only in the service, so without this the Core tab was
+/// empty. Service absent = app lines only, honestly.
 #[tauri::command]
 fn get_logs(state: State<'_, AppState>) -> Vec<LogEntry> {
-    state
+    let mut entries: Vec<LogEntry> = state
         .logs
         .lock()
         .map(|logs| logs.iter().cloned().collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Ok((service, _, _, _)) =
+        minab_fum_ipc::client::logs_filtered(0, None, None, None, 0)
+    {
+        entries.extend(service.into_iter().map(|e| LogEntry {
+            time: clock_hms(e.unix_ms),
+            unix_ms: e.unix_ms,
+            level: e.level,
+            source: e.source,
+            message: e.message,
+        }));
+        entries.sort_by_key(|e| e.unix_ms);
+    }
+    entries
 }
 
 #[tauri::command]
@@ -986,6 +1132,8 @@ fn clear_logs(state: State<'_, AppState>) {
     if let Ok(mut logs) = state.logs.lock() {
         logs.clear();
     }
+    // Clear the service ring too, or Core lines reappear next poll.
+    let _ = minab_fum_ipc::client::request(minab_fum_ipc::Request::ClearLogs);
 }
 
 /// Let the frontend record real UI events (navigation, profile or
@@ -1000,29 +1148,18 @@ fn log_event(level: String, source: String, message: String, state: State<'_, Ap
     state.push_log(level, source, &message);
 }
 
-/// Delete the saved gateway cache if one exists. Returns how many
-/// cache files were removed (0 until the scanner phase writes one) so
-/// the UI can report honestly instead of pretending.
+/// Clear saved gateways via the service: the real cache is the
+/// engine's `*-lastconn.toml` beside the identity in the service
+/// data dir, not files in the app config dir. The service refuses
+/// while connected; that error (and service-absent) is surfaced.
 #[tauri::command]
 fn clear_gateway_cache(state: State<'_, AppState>) -> Result<u32, String> {
-    let dir = state
-        .config_dir
-        .lock()
-        .map_err(|_| "settings state poisoned".to_string())?
-        .clone()
-        .ok_or_else(|| "settings store not ready".to_string())?;
-    let mut removed = 0u32;
-    for name in ["gateway_cache.json", "gateways.json"] {
-        let path = dir.join(name);
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-            removed += 1;
-        }
-    }
+    let removed = minab_fum_ipc::client::clear_gateway_cache()
+        .map_err(|e| e.to_string())?;
     state.push_log(
         "info",
         "app",
-        &format!("Gateway cache clear requested ({removed} file(s) removed)"),
+        &format!("Saved gateways cleared ({removed} file(s) removed)"),
     );
     Ok(removed)
 }
@@ -2353,9 +2490,6 @@ pub fn run() {
                     if let Ok(mut slot) = state.settings_path.lock() {
                         *slot = Some(file);
                     }
-                    if let Ok(mut slot) = state.config_dir.lock() {
-                        *slot = Some(dir);
-                    }
                     state.push_log(
                         "info",
                         "app",
@@ -2482,4 +2616,36 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Minab Fum VPN");
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn restore_strips_secrets_and_transient_keys() {
+        let clean = validate_restore(json!({
+            "default_protocol": "masque",
+            "dns_tunnel_key": "sekret",
+            "p2_dns_tunnel_key": "sekret2",
+            "warp_exit_custom_wireguard": "vless://uuid@host",
+            "tor_manual_bridges": "obfs4 1.2.3.4 cert=x",
+            "traffic_month_bytes": 123,
+            "identity_stored": {"masque": true},
+            "p1_mtu_tor": 1400,
+        }))
+        .unwrap();
+        assert_eq!(clean.len(), 2);
+        assert!(clean.contains_key("default_protocol"));
+        assert!(clean.contains_key("p1_mtu_tor"));
+    }
+
+    #[test]
+    fn restore_rejects_garbage() {
+        assert!(validate_restore(json!({"nope": 1})).is_err());
+        assert!(validate_restore(json!({"kill_switch": "yes"})).is_err());
+        assert!(validate_restore(json!({"active_profile": 9})).is_err());
+        assert!(validate_restore(json!({"dns_tunnel_key": "only-secret"})).is_err());
+        assert!(validate_restore(json!([1, 2])).is_err());
+    }
 }
