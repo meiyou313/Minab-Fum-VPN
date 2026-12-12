@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["src-tauri", "crates/service", "crates/ipc", "crates/core"]
+# The vendored engine is built as a separate cargo invocation
+# (scripts/build_aether.py); without this, cargo refuses to build it
+# because it believes it belongs to this workspace.
+exclude = ["third_party/aether"]
 
 [workspace.package]
 version = "0.1.0"
