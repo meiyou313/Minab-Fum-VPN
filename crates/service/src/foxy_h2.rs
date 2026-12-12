@@ -186,8 +186,10 @@ impl H2Session {
             .header("proxy-authorization", format!("Bearer {bearer}"))
             .body(())
             .map_err(|e| format!("connect request: {e}"))?;
-        let mut send = self.send.clone();
-        send.ready()
+        let mut send = self
+            .send
+            .clone()
+            .ready()
             .await
             .map_err(|e| format!("h2 session not ready: {e}"))?;
         let (response, mut send_stream) = send
