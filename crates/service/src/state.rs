@@ -20,8 +20,8 @@ use minab_fum_core::{
     TransportError, TransportState, TunnelMode,
 };
 use minab_fum_ipc::{
-    ErrorCode, IdentityAction, LogEntry, Request, Response, TunnelState, TunnelStatus,
-    PROTOCOL_VERSION,
+    ErrorCode, IdentityAction, LogEntry, Request, Response, ShardNodesAction, TunnelState,
+    TunnelStatus, PROTOCOL_VERSION,
 };
 
 use crate::chain::{ChainOuter, ChainTransport};
@@ -454,6 +454,61 @@ impl ServiceState {
                     Ok(()) => Response::Ack,
                     Err(e) => Response::error(ErrorCode::Internal, e),
                 }
+            }
+            Request::FoxyStatus => {
+                // Network-blocking (Guardian mint + country ping);
+                // the app calls it from a blocking task, never the
+                // 2 s status poll.
+                let foxy = crate::foxy_transport::FoxyTransport::new(
+                    crate::foxy_transport::FoxyPaths::resolve(),
+                );
+                Response::Foxy {
+                    status: foxy.account_status(),
+                }
+            }
+            Request::ShardNodes { action } => {
+                let mutating = matches!(
+                    action,
+                    ShardNodesAction::Import { .. }
+                        | ShardNodesAction::ClearImport
+                        | ShardNodesAction::SetSubscription { .. }
+                );
+                if mutating && self.transport.is_some() {
+                    Response::error(
+                        ErrorCode::Busy,
+                        "disconnect before changing SHARD user nodes",
+                    )
+                } else {
+                    let mut paths = ShardPaths::resolve();
+                    let result = match action {
+                        ShardNodesAction::Status => Ok(paths.user_nodes_status()),
+                        ShardNodesAction::Import { text } => {
+                            paths.import_user_nodes(&text)
+                        }
+                        ShardNodesAction::ClearImport => paths.clear_user_import(),
+                        ShardNodesAction::SetSubscription { url } => {
+                            paths.set_user_subscription(url)
+                        }
+                        ShardNodesAction::Update => paths.manual_update(),
+                    };
+                    match result {
+                        Ok(status) => {
+                            self.log(
+                                "info",
+                                format!(
+                                    "SHARD node source {} ({} nodes)",
+                                    status.source, status.node_count
+                                ),
+                            );
+                            Response::ShardNodes { status }
+                        }
+                        Err(e) => Response::error(ErrorCode::InvalidConfig, e),
+                    }
+                }
+            }
+            Request::PsiphonRegions => {
+                let (regions, live) = PsiphonPaths::resolve().merged_regions();
+                Response::PsiphonRegions { regions, live }
             }
         }
     }

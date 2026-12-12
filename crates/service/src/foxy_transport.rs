@@ -1080,6 +1080,63 @@ impl FoxyTransport {
         Ok(())
     }
 
+    /// Foxy screen state: sign-in from the token blob, quota
+    /// from a Guardian mint (Android `fetchFoxyQuota` — the mint
+    /// is also how the quota headers are obtained), countries
+    /// with measured TCP pings. Failures land in `message`;
+    /// nothing is guessed. Blocks on network — call off the
+    /// status-poll path.
+    pub fn account_status(&self) -> minab_fum_ipc::FoxyStatus {
+        let state = self.sign_in_state();
+        let mut status = minab_fum_ipc::FoxyStatus {
+            signed_in: state == FoxySignIn::Active,
+            pending: state == FoxySignIn::Pending,
+            ..Default::default()
+        };
+        let mut problems: Vec<String> = Vec::new();
+        match self.paths.server_list() {
+            Ok(countries) => {
+                let pings = measure_country_pings(&countries);
+                let mut rows: Vec<minab_fum_ipc::FoxyCountryPing> = countries
+                    .iter()
+                    .map(|c| minab_fum_ipc::FoxyCountryPing {
+                        code: c.code.to_ascii_lowercase(),
+                        name: c.name.clone(),
+                        ping_ms: pings.get(&c.code).copied(),
+                    })
+                    .collect();
+                // Fastest first; unanswered countries last, by name.
+                rows.sort_by(|a, b| match (a.ping_ms, b.ping_ms) {
+                    (Some(x), Some(y)) => x.cmp(&y).then(a.name.cmp(&b.name)),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.name.cmp(&b.name),
+                });
+                status.countries = rows;
+            }
+            Err(e) => problems.push(format!("server list: {e}")),
+        }
+        if status.signed_in {
+            match self
+                .paths
+                .access_token()
+                .and_then(|token| self.paths.mint_pass(&token))
+            {
+                Ok(pass) => {
+                    status.quota_remaining_gib = quota_remaining_gib(&pass.quota);
+                    status.quota_limit_bytes = pass.quota.limit;
+                    status.quota_remaining_bytes = pass.quota.remaining;
+                    status.quota_reset_unix = pass.quota.reset;
+                }
+                Err(e) => problems.push(format!("quota: {e}")),
+            }
+        }
+        if !problems.is_empty() {
+            status.message = Some(problems.join("; "));
+        }
+        status
+    }
+
     pub fn sign_in_state(&self) -> FoxySignIn {
         if self.paths.data_dir.join("pending.dpapi").is_file() {
             FoxySignIn::Pending

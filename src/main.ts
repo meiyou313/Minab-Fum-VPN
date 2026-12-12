@@ -107,7 +107,7 @@ const state = {
   openPicker: null as string | null,
   scroll: {} as Record<string, number>,
   logs: { tab: "all", paused: false, entries: [] as LogEntry[] },
-  dialog: null as null | { title: string; body: string; confirm: string; action: string; textarea?: string; url?: string },
+  dialog: null as null | { title: string; body: string; confirm: string; action: string; textarea?: string; url?: string; initial?: string },
   warpTransport: "masque" as "masque" | "wireguard" | "wow",
   // Identity Vault: status is only ever what the service reported;
   // null = not checked yet / service unavailable (never guessed).
@@ -122,6 +122,29 @@ const state = {
   splitQuery: "",
   shardDelay: "",
   shardNodes: [] as [string, number][],
+  // Foxy account state is only ever what the service reported;
+  // null = not checked yet (never guessed as signed out/in).
+  foxy: {
+    status: null as null | {
+      signedIn: boolean; pending: boolean;
+      quotaRemainingGib: number | null; quotaLimitBytes: number | null;
+      quotaRemainingBytes: number | null; quotaResetUnix: number | null;
+      countries: { code: string; name: string; pingMs: number | null }[];
+      message: string | null;
+    },
+    loading: false,
+    error: "",
+    checkedAt: 0,
+  },
+  shardUser: {
+    status: null as null | {
+      source: string; nodeCount: number; unsupported: number;
+      duplicates: number; subscriptionUrl: string | null; message: string | null;
+    },
+    loading: false,
+    error: "",
+  },
+  psiphonRegions: [] as string[],
   exit: { ip: "", country: "", colo: "", loading: false, failed: false },
   latencyHistory: [] as number[],
   serviceMsg: "",
@@ -158,6 +181,8 @@ function toast(message: string): void {
 
 function nav(next: Screen): void {
   if (next === "warp") state.vault.checked = false;
+  if (next === "foxy") void fetchFoxyStatus();
+  if (next === "settings") { void fetchShardUser(); void fetchPsiphonRegions(); }
   saveScroll();
   state.stack.push(next);
   state.openPicker = null;
@@ -553,6 +578,76 @@ const COUNTRY = (): Option[] => {
   ];
 };
 
+// Bundled Psiphon regions (core PSIPHON_REGIONS); the service
+// merges the live AvailableEgressRegions list over these and
+// fetchPsiphonRegions replaces this list when it answers.
+const PSIPHON_BUNDLED = ["us","ca","de","nl","gb","fr","se","ch","at","be","cz","dk","es","fi","hu","ie","it","jp","no","pl","pt","sg","sk","ua","ro"];
+const PSIPHON_COUNTRY = (): Option[] => {
+  const codes = state.psiphonRegions.length ? state.psiphonRegions : PSIPHON_BUNDLED;
+  const current = getString("psiphon_egress_region");
+  const all = current && current !== "auto" && !codes.includes(current) ? [...codes, current] : codes;
+  let names: Intl.DisplayNames | null = null;
+  try { names = new Intl.DisplayNames([getLang()], { type: "region" }); } catch { names = null; }
+  return [
+    { value: "auto", label: t("automatic"), desc: t("autoRecommended") },
+    ...all.map((cc) => ({
+      value: cc,
+      label: `${flagEmoji(cc)} ${names?.of(cc.toUpperCase()) ?? cc.toUpperCase()}`,
+    })),
+  ];
+};
+
+async function fetchPsiphonRegions(): Promise<void> {
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const regions = await invoke<string[]>("psiphon_regions");
+    if (Array.isArray(regions) && regions.length) {
+      state.psiphonRegions = regions;
+      if (screen() === "settings") rerenderKeepScroll();
+    }
+  } catch { /* bundled list stays */ }
+}
+
+async function fetchFoxyStatus(): Promise<void> {
+  if (state.foxy.loading) return;
+  state.foxy.loading = true;
+  state.foxy.checkedAt = Date.now();
+  if (screen() === "foxy") rerenderKeepScroll();
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    state.foxy.status = await invoke("foxy_status");
+    state.foxy.error = "";
+  } catch (e) {
+    state.foxy.error = String(e);
+  }
+  state.foxy.loading = false;
+  state.foxy.checkedAt = Date.now();
+  if (screen() === "foxy") rerenderKeepScroll();
+}
+
+async function fetchShardUser(): Promise<void> {
+  if (state.shardUser.loading) return;
+  state.shardUser.loading = true;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    state.shardUser.status = await invoke("shard_nodes_status");
+    state.shardUser.error = "";
+  } catch (e) {
+    state.shardUser.error = String(e);
+  }
+  state.shardUser.loading = false;
+  if (screen() === "settings") rerenderKeepScroll();
+}
+
+function shardSourceLabel(): string {
+  const st = state.shardUser.status;
+  if (!st) return state.shardUser.error || "—";
+  const source = st.source === "user_file" ? t("shardSourceUserFile")
+    : st.source === "user_subscription" ? t("shardSourceUserSub")
+    : t("shardSourceDefault");
+  return `${source} · ${t("shardNodesCount").replace("{n}", String(st.nodeCount))}`;
+}
+
 // Windows ships exactly one TUN bridge (Rust/smoltcp in the
 // service). Zeptun/Hev stay listed for Android parity but are
 // labelled not-yet-implemented and fail the connect by name.
@@ -632,7 +727,7 @@ function settingsHtml(): string {
       editorRow("psicdnsni", t("cdnSni"), "psiphon_cdn_sni_hostnames", { multiline: true, placeholder: "e.g. a.akamaized.net, www.fastly.com" }) +
       toggleRow("chain_armed", t("psiphonOverWarp"), t("chainSubPsiphon")) +
       pickerRow("psiouter", t("outerTransport"), labelOf(OUTER(), getString("chain_outer_mode")), "chain_outer_mode", OUTER(), getString("chain_outer_mode")) +
-      pickerRow("psicountry", t("preferredCountry"), labelOf(COUNTRY(), getString("psiphon_egress_region")), "psiphon_egress_region", COUNTRY(), getString("psiphon_egress_region")))}
+      pickerRow("psicountry", t("preferredCountry"), labelOf(PSIPHON_COUNTRY(), getString("psiphon_egress_region")), "psiphon_egress_region", PSIPHON_COUNTRY(), getString("psiphon_egress_region")))}
 
     ${section("tor", t("secTor"),
       pickerRow("tormode", t("connectionMode"), labelOf(TOR_MODES(), getString("tor_connection_mode")), "tor_connection_mode", TOR_MODES(), getString("tor_connection_mode"), t("torModeSub")) +
@@ -642,6 +737,14 @@ function settingsHtml(): string {
       pickerRow("torcountry", t("preferredCountry"), labelOf(COUNTRY(), getString("tor_exit_region")), "tor_exit_region", COUNTRY(), getString("tor_exit_region")))}
 
     ${section("shard", t("secShard"),
+      navRow("shardimport", t("importNodes"), shardSourceLabel()) +
+      (state.shardUser.status?.source === "user_file"
+        ? navRow("shardclearimport", t("clearImport")) : "") +
+      navRow("shardsub", t("subscriptionUrl"),
+        state.shardUser.status?.subscriptionUrl
+          ? state.shardUser.status.subscriptionUrl.slice(0, 42) + "…"
+          : t("shardSourceDefault")) +
+      navRow("shardupdate", t("updateNodes"), state.shardUser.status?.message ?? undefined) +
       navRow("nodelist", t("nodeList"), t("nodesAvailable").replace("{n}", String(state.shardNodes.length))) +
       editorRow("shardip", t("customCfIp"), "shard_custom_cf_ip", { sub: t("customCfIpSub"), placeholder: "203.0.113.10", applyLabel: t("apply") }) +
       toggleRow("smart_split_enabled", t("smartSplitRow")) +
@@ -1275,6 +1378,40 @@ function foxyHtml(): string {
     { value: "SNI", label: t("beforeSni") },
   ];
   const streams = getNumber("foxy_multiplex_streams") || 32;
+  const fs = state.foxy.status;
+  const signedIn = fs?.signedIn === true;
+  const pending = fs?.pending === true;
+  const chip = state.foxy.loading && !fs ? t("checkingIp")
+    : signedIn ? t("accountSignedIn")
+    : pending ? t("accountPending")
+    : t("accountNotSignedIn");
+  const quota = !signedIn ? t("showsAfterSignIn")
+    : state.foxy.loading ? t("checkingIp")
+    : fs?.quotaRemainingGib != null
+      ? t("quotaRemaining").replace("{gib}", fs.quotaRemainingGib.toFixed(1))
+        + (fs.quotaResetUnix
+          ? ` · ${t("quotaResets").replace("{date}", new Date(fs.quotaResetUnix * 1000).toLocaleDateString(getLang()))}`
+          : "")
+      : fs?.quotaRemainingBytes == null && !fs?.message ? t("quotaUnlimited")
+      : (fs?.message ?? "—");
+  // Country picker: live server list with measured ping when the
+  // service answered, bundled list otherwise. A pinned country
+  // missing from the live list stays selectable (honest error at
+  // connect, not a silently changed setting).
+  const foxyCountries: Option[] = fs?.countries.length
+    ? [
+        { value: "auto", label: t("automatic"), desc: t("autoRecommended") },
+        ...fs.countries.map((c) => ({
+          value: c.code,
+          label: `${flagEmoji(c.code)} ${c.name}${c.pingMs != null ? ` · ${c.pingMs} ms` : ""}`,
+        })),
+      ]
+    : COUNTRY();
+  const pinned = getString("foxy_selected_country");
+  if (pinned && pinned !== "auto" && !foxyCountries.some((o) => o.value === pinned)) {
+    foxyCountries.push({ value: pinned, label: `${flagEmoji(pinned)} ${pinned.toUpperCase()}` });
+  }
+  const bestPing = fs?.countries.find((c) => c.pingMs != null);
   const infoRow = (title: string, value: string, action?: string): string =>
     `<button class="row" ${action ? `data-action="${action}"` : "disabled"}>
       <span class="row-main"><span class="row-title">${esc(title)}</span></span>
@@ -1285,18 +1422,21 @@ function foxyHtml(): string {
     ${pageHead(`🦊  ${t("foxySetting")}`)}
     <section class="card foxy-card">
       <div class="traffic-head">🦊 ${t("foxyAccount")}</div>
-      <span class="foxy-chip">${t("accountNotSignedIn")}</span>
-      <p class="dns-desc">${t("foxySignedOutSub")}</p>
-      <button class="btn-primary dns-btn" data-action="foxysignin">${t("signInFirefox")}</button>
-      <button class="btn-ghost dns-btn" data-action="foxysignout">${t("signOut")}</button>
+      <span class="foxy-chip">${esc(chip)}</span>
+      <p class="dns-desc">${signedIn ? t("foxySignedInSub") : t("foxySignedOutSub")}</p>
+      ${state.foxy.error ? `<p class="warp-hint">${esc(state.foxy.error)}</p>` : ""}
+      ${fs?.message && signedIn ? `<p class="warp-hint">${esc(fs.message)}</p>` : ""}
+      ${signedIn || pending ? "" : `<button class="btn-primary dns-btn" data-action="foxysignin">${t("signInFirefox")}</button>`}
+      ${signedIn || pending ? `<button class="btn-ghost dns-btn" data-action="foxysignout">${t("signOut")}</button>` : ""}
+      <button class="btn-ghost dns-btn" data-action="foxyrefresh">${t("refreshStatus")}</button>
       <p class="warp-hint">${t("foxyFastlyLine")}</p>
     </section>
     <section class="card foxy-card">
       <div class="traffic-head">⚡ ${t("connectionWord")}</div>
-      ${pickerRow("foxycountry", t("foxyCountry"), labelOf(COUNTRY(), getString("foxy_selected_country")), "foxy_selected_country", COUNTRY(), getString("foxy_selected_country"))}
-      <p class="warp-hint">${t("foxyFallback")}</p>
+      ${pickerRow("foxycountry", t("foxyCountry"), labelOf(foxyCountries, pinned), "foxy_selected_country", foxyCountries, pinned)}
+      <p class="warp-hint">${t("foxyFallback")}${bestPing ? ` · ${esc(bestPing.name)} ${bestPing.pingMs} ms` : ""}</p>
       ${infoRow(t("statusWord"), protocol() === "foxy" && isActive() ? statusText() : t("disconnected"))}
-      ${infoRow(t("monthlyQuota"), t("showsAfterSignIn"))}
+      ${infoRow(t("monthlyQuota"), quota)}
     </section>
     <section class="card foxy-card">
       <div class="traffic-head">${t("antiCensorship")}</div>
@@ -1780,8 +1920,9 @@ function dialogHtml(): string {
     <div class="card dialog" role="dialog" aria-modal="true" aria-label="${esc(d.title)}">
       <h2>${esc(d.title)}</h2>
       ${d.body ? `<p>${esc(d.body)}</p>` : ""}
-      ${d.textarea !== undefined ? `<textarea class="field" id="dialog-text" rows="6" placeholder="${esc(d.textarea)}"></textarea>` : ""}
+      ${d.textarea !== undefined ? `<textarea class="field" id="dialog-text" rows="6" placeholder="${esc(d.textarea)}">${esc(d.initial ?? "")}</textarea>` : ""}
       ${d.action === "restore" ? `<input class="field" id="dialog-file" type="file" accept=".json,application/json"/>` : ""}
+      ${d.action === "shardimport" ? `<input class="field" id="dialog-file" type="file" accept=".txt,.json,text/plain"/>` : ""}
       <div class="dialog-actions">
         <button class="btn-ghost" data-dialog-cancel>${t("cancel")}</button>
         <button class="btn-primary" data-dialog-confirm>${esc(d.confirm)}</button>
@@ -1959,6 +2100,7 @@ async function handleAction(action: string): Promise<void> {
         const { invoke } = await import("@tauri-apps/api/core");
         const reply = await invoke<string>("foxy_sign_in");
         toast(reply && reply !== "already-open" ? reply : t("foxySignInOpened"));
+        state.foxy.checkedAt = 0; // pollStatus re-checks while on this screen
       } catch (e) { toast(String(e)); }
       return;
     }
@@ -1968,6 +2110,41 @@ async function handleAction(action: string): Promise<void> {
         const reply = await invoke<string>("foxy_sign_out");
         toast(reply || t("foxySignedOut"));
       } catch (e) { toast(String(e)); }
+      void fetchFoxyStatus();
+      return;
+    }
+    case "foxyrefresh": void fetchFoxyStatus(); return;
+    case "shardimport":
+      state.dialog = {
+        title: t("importNodes"), body: shardSourceLabel(),
+        confirm: t("importNodes"), action: "shardimport",
+        textarea: t("importNodesHint"),
+      };
+      render();
+      return;
+    case "shardsub":
+      state.dialog = {
+        title: t("subscriptionUrl"), body: "",
+        confirm: t("save"), action: "shardsub",
+        textarea: t("subscriptionHint"),
+        initial: state.shardUser.status?.subscriptionUrl ?? "",
+      };
+      render();
+      return;
+    case "shardclearimport":
+      state.dialog = {
+        title: t("clearImport"), body: t("clearImportConfirm"),
+        confirm: t("clearImport"), action: "shardclearimport",
+      };
+      render();
+      return;
+    case "shardupdate": {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        state.shardUser.status = await invoke("shard_update_nodes");
+        toast(t("nodesUpdated").replace("{n}", String(state.shardUser.status?.nodeCount ?? 0)));
+      } catch (e) { toast(String(e)); }
+      render();
       return;
     }
     case "checkupdates": void checkForUpdates(); return;
@@ -2086,8 +2263,31 @@ async function handleDialogConfirm(): Promise<void> {
     }
     return;
   }
+  if (d.action === "shardimport" || d.action === "shardsub") {
+    const text = ((document.getElementById("dialog-text") as HTMLTextAreaElement | null)?.value ?? "").trim();
+    state.dialog = null;
+    render();
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      state.shardUser.status = d.action === "shardimport"
+        ? await invoke("shard_import_nodes", { text })
+        : await invoke("shard_set_subscription", { url: text || null });
+      toast(state.shardUser.status?.message ?? t("saved"));
+    } catch (e) { toast(String(e)); }
+    render();
+    return;
+  }
   state.dialog = null;
-  if (d.action === "openupdate") {
+  if (d.action === "shardclearimport") {
+    render();
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      state.shardUser.status = await invoke("shard_clear_import");
+      toast(t("saved"));
+    } catch (e) { toast(String(e)); }
+    render();
+    return;
+  } else if (d.action === "openupdate") {
     window.open(d.url ?? `${GITHUB_URL}/releases`, "_blank");
     render();
   } else if (d.action === "dismiss") {
@@ -2390,6 +2590,10 @@ async function pollStatus(): Promise<void> {
       void refreshExitIp();
     }
     if (screen() === "home" || screen() === "traffic") render();
+    if (screen() === "foxy" && !state.foxy.status?.signedIn
+        && Date.now() - state.foxy.checkedAt > 15000) {
+      void fetchFoxyStatus();
+    }
   } catch {
     /* not running in Tauri */
   }

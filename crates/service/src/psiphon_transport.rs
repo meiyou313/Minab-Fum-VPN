@@ -28,8 +28,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use minab_fum_core::psiphon::{
-    ladder, notice_tunnel_count, parse_notice, render_config, wants_region_attempt,
-    PsiphonConfigParams, PsiphonNetworkMaterial, PsiphonRung,
+    ladder, merge_regions, notice_available_regions, notice_tunnel_count, parse_notice,
+    render_config, wants_region_attempt, PsiphonConfigParams, PsiphonNetworkMaterial,
+    PsiphonRung,
 };
 use minab_fum_core::{
     CoreConfig, Protocol, StatusEvent, Transport, TransportError, TransportResult,
@@ -76,6 +77,40 @@ impl PsiphonPaths {
             entries_file: data_dir.join(ENTRIES_FILE_NAME),
             data_dir,
         }
+    }
+
+    fn regions_file(&self) -> PathBuf {
+        self.data_dir.join("psiphon-regions.json")
+    }
+
+    /// Live regions last reported by the core
+    /// (`AvailableEgressRegions`), persisted across restarts so
+    /// the picker can merge them over the bundled list before
+    /// the next connect.
+    pub fn live_regions(&self) -> Vec<String> {
+        std::fs::read_to_string(self.regions_file())
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn store_live_regions(&self, regions: &[String]) {
+        if regions.is_empty() {
+            return; // a partial/empty notice never wipes the list
+        }
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        if let Ok(text) = serde_json::to_string(regions) {
+            let tmp = self.regions_file().with_extension("json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, self.regions_file());
+            }
+        }
+    }
+
+    /// (merged picker list, live-only list).
+    pub fn merged_regions(&self) -> (Vec<String>, Vec<String>) {
+        let live = self.live_regions();
+        (merge_regions(&live), live)
     }
 
     fn load_material(&self) -> Result<PsiphonNetworkMaterial, TransportError> {
@@ -308,6 +343,9 @@ impl PsiphonTransport {
             if let Some((kind, data)) = parse_notice(raw) {
                 if let Some(count) = notice_tunnel_count(&kind, &data) {
                     self.tunnel_count = count;
+                }
+                if let Some(regions) = notice_available_regions(&kind, &data) {
+                    self.paths.store_live_regions(&regions);
                 }
             }
             self.events.push(StatusEvent::Log { level, message });

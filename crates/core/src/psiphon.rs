@@ -909,6 +909,56 @@ pub fn notice_active_protocol(notice_type: &str, data: &Value) -> Option<String>
     data.get("protocol")?.as_str().map(|s| s.to_string())
 }
 
+/// Normalise one region code: 2 ASCII letters, lowercase
+/// (the form settings store). Anything else is dropped.
+pub fn normalise_region(code: &str) -> Option<String> {
+    let code = code.trim().to_ascii_lowercase();
+    if code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase()) {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+/// Live egress regions from an `AvailableEgressRegions` notice
+/// (ConsoleClient emits it after handshake; upstream
+/// `PsiphonRegions` merges this list over the bundled one).
+/// Accepts `{"regions": ["US", ...]}` and a bare array; invalid
+/// codes are dropped, duplicates removed, order kept.
+pub fn notice_available_regions(notice_type: &str, data: &Value) -> Option<Vec<String>> {
+    if notice_type != "AvailableEgressRegions" {
+        return None;
+    }
+    let list = data
+        .get("regions")
+        .and_then(|v| v.as_array())
+        .or_else(|| data.as_array())?;
+    let mut out: Vec<String> = Vec::new();
+    for entry in list {
+        if let Some(code) = entry.as_str().and_then(normalise_region) {
+            if !out.contains(&code) {
+                out.push(code);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Picker region list: bundled regions in bundled order, then
+/// live-only regions in live order. A live list never removes a
+/// bundled region (it may be a partial handshake view), and a
+/// stale live code stays selectable — `preferred_region`
+/// already accepts any 2-letter code.
+pub fn merge_regions(live: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = PSIPHON_REGIONS.iter().map(|c| c.to_string()).collect();
+    for code in live.iter().filter_map(|c| normalise_region(c)) {
+        if !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    out
+}
+
 /// In-proxy broker evidence in a log/notice line (upstream checks
 /// for `inproxy: selected broker`).
 pub fn line_shows_inproxy_broker(line: &str) -> bool {
@@ -1010,6 +1060,18 @@ mod tests {
         let (kind, data) = parse_notice(r#"Tunnels: {"count":0}"#).unwrap();
         assert_eq!(notice_tunnel_count(&kind, &data), Some(0));
         assert!(parse_notice("not a notice").is_none());
+        let (kind, data) = parse_notice(
+            r#"{"noticeType":"AvailableEgressRegions","data":{"regions":["US","jp","XX","us","bad","JPN"]}}"#,
+        )
+        .unwrap();
+        let live = notice_available_regions(&kind, &data).unwrap();
+        assert_eq!(live, vec!["us", "jp", "xx"]);
+        let merged = merge_regions(&live);
+        assert_eq!(&merged[..PSIPHON_REGIONS.len()], PSIPHON_REGIONS);
+        assert_eq!(merged.last().map(|s| s.as_str()), Some("xx"));
+        assert_eq!(merged.iter().filter(|c| *c == "us").count(), 1);
+        assert!(notice_available_regions("Tunnels", &data).is_none());
+        assert_eq!(merge_regions(&[]).len(), PSIPHON_REGIONS.len());
     }
 
     #[test]

@@ -67,7 +67,7 @@ pub const DNS_UPSTREAMS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ShardNode {
-    /// vless | trojan | shadowsocks | socks | hysteria2
+    /// vless | trojan | shadowsocks | socks | hysteria2 | anytls
     pub protocol: String,
     pub credential: String,
     pub username: String,
@@ -465,6 +465,38 @@ pub fn parse_one(line: &str) -> Option<ShardNode> {
             }
             Some(node)
         }
+        "anytls" => {
+            // anytls://password@host:port?sni=&insecure=1&alpn=&fp=#label
+            // AnyTLS is TLS-only over TCP; a security=none link is
+            // malformed, never a plaintext downgrade.
+            let uri = parse_uri(rest)?;
+            if uri.host.is_empty() || uri.userinfo.is_empty() {
+                return None;
+            }
+            if uri.query_get("security") == Some("none") {
+                return None;
+            }
+            let mut node = base_node("anytls", &uri);
+            if !uri.query.is_empty() {
+                apply_common_query(&mut node, &uri);
+            }
+            node.network = "tcp".to_string();
+            node.security = "tls".to_string();
+            node.flow = String::new();
+            if node.server_name.is_empty() {
+                node.server_name = if node.host.is_empty() {
+                    node.address.clone()
+                } else {
+                    node.host.clone()
+                };
+            }
+            // sing-box spelling of the cert pin.
+            if let Some(pin) = uri.query_get("pinSHA256") {
+                node.pinned_peer_cert_sha256 = pin.to_string();
+                node.allow_insecure = false;
+            }
+            Some(node)
+        }
         _ => None,
     }
 }
@@ -785,7 +817,7 @@ pub fn outbound_json(node: &ShardNode, custom_cf_ip: &str, mux: bool) -> Value {
                 json!({"vnext": [{"address": address, "port": node.port, "users": [user]}]}),
             );
         }
-        "trojan" | "shadowsocks" => {
+        "trojan" | "shadowsocks" | "anytls" => {
             outbound.insert("protocol".to_string(), json!(node.protocol));
             let mut server = Map::new();
             server.insert("address".to_string(), json!(address));
@@ -1895,6 +1927,38 @@ mod tests {
         assert_eq!(smart_split_budget_ms(&masks), 12_000);
         let slow = json!([{"type":"fragment","settings":{"delays":["60000"]}}]);
         assert_eq!(smart_split_budget_ms(&slow), 45_000);
+    }
+
+    #[test]
+    fn anytls_link_parses_and_renders() {
+        let node = parse_one(
+            "anytls://secretpw@edge.example.com:8443?sni=cdn.example.com&insecure=1&alpn=h2,http/1.1&fp=chrome#DE%20node",
+        )
+        .unwrap();
+        assert_eq!(node.protocol, "anytls");
+        assert_eq!(node.credential, "secretpw");
+        assert_eq!(node.address, "edge.example.com");
+        assert_eq!(node.port, 8443);
+        assert_eq!(node.security, "tls");
+        assert_eq!(node.network, "tcp");
+        assert_eq!(node.server_name, "cdn.example.com");
+        assert!(node.allow_insecure);
+        let out = outbound_json(&node, "", false);
+        assert_eq!(out["protocol"], json!("anytls"));
+        assert_eq!(out["settings"]["servers"][0]["password"], json!("secretpw"));
+        assert_eq!(out["settings"]["servers"][0]["port"], json!(8443));
+        assert_eq!(out["streamSettings"]["security"], json!("tls"));
+        assert_eq!(
+            out["streamSettings"]["tlsSettings"]["serverName"],
+            json!("cdn.example.com")
+        );
+        // Defaults: port 443, SNI falls back to host; plaintext refused.
+        let bare = parse_one("anytls://pw@a.example.com#x").unwrap();
+        assert_eq!(bare.port, 443);
+        assert_eq!(bare.server_name, "a.example.com");
+        assert!(parse_one("anytls://pw@a.example.com:443?security=none").is_none());
+        assert!(parse_one("anytls://@a.example.com:443").is_none());
+        assert_eq!(parse_import("anytls://pw@a.example.com:443#x").nodes.len(), 1);
     }
 
     #[test]

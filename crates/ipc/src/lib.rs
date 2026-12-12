@@ -213,6 +213,89 @@ impl IdentityStatus {
     }
 }
 
+/// One Foxy country with its measured TCP ping (`None` = did not
+/// answer; never invented).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FoxyCountryPing {
+    pub code: String,
+    pub name: String,
+    pub ping_ms: Option<i64>,
+}
+
+/// Foxy account state for the Foxy screen. `signed_in` is true
+/// only when the service holds a stored access token; quota
+/// fields come from a Guardian pass mint (Android
+/// `fetchFoxyQuota`) and stay `None` when signed out or when the
+/// mint failed — `message` then says why, honestly.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FoxyStatus {
+    pub signed_in: bool,
+    /// Sign-in started but verification still pending.
+    pub pending: bool,
+    pub quota_remaining_gib: Option<f64>,
+    pub quota_limit_bytes: Option<i64>,
+    pub quota_remaining_bytes: Option<i64>,
+    pub quota_reset_unix: Option<i64>,
+    pub countries: Vec<FoxyCountryPing>,
+    pub message: Option<String>,
+}
+
+/// SHARD user-node actions (settings UI). Import text and the
+/// subscription URL cross IPC only for these explicit user
+/// actions; the service owns the files (see shard_transport).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ShardNodesAction {
+    Status,
+    /// Replace the user import file with this pasted/file text.
+    Import { text: String },
+    /// Delete the user import file (fall back to subscription /
+    /// default pool precedence).
+    ClearImport,
+    /// Set (`Some`, https) or clear (`None`) the user's own
+    /// subscription URL. Persisted service-side, never in app
+    /// settings/backups.
+    SetSubscription { url: Option<String> },
+    /// Manual update: force-refresh the active subscription /
+    /// default pool now, ignoring the 6 h floor.
+    Update,
+}
+
+impl std::fmt::Debug for ShardNodesAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Import text and subscription URLs carry credentials.
+        match self {
+            ShardNodesAction::Status => write!(f, "Status"),
+            ShardNodesAction::Import { .. } => write!(f, "Import {{ text: <redacted> }}"),
+            ShardNodesAction::ClearImport => write!(f, "ClearImport"),
+            ShardNodesAction::SetSubscription { url } => write!(
+                f,
+                "SetSubscription {{ url: {} }}",
+                if url.is_some() { "<redacted>" } else { "None" }
+            ),
+            ShardNodesAction::Update => write!(f, "Update"),
+        }
+    }
+}
+
+/// SHARD node-source state for the settings UI. Counts are from
+/// actually parsing the active source's stored body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ShardNodesStatus {
+    /// `user_file` | `user_subscription` | `default_pool`.
+    pub source: String,
+    pub node_count: u32,
+    pub unsupported: u32,
+    pub duplicates: u32,
+    /// The user's subscription URL when one is configured (their
+    /// own value, shown back for editing; never logged).
+    pub subscription_url: Option<String>,
+    pub message: Option<String>,
+}
+
 /// Requests the app sends to the service.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -267,6 +350,14 @@ pub enum Request {
     },
     /// Delete stored Foxy tokens (sign out).
     FoxySignOut,
+    /// Foxy screen state: sign-in, quota (Guardian mint) and
+    /// per-country ping. May block on network for seconds.
+    FoxyStatus,
+    /// SHARD user-node settings actions (see ShardNodesAction).
+    ShardNodes { action: ShardNodesAction },
+    /// Psiphon picker regions: bundled merged with the live
+    /// `AvailableEgressRegions` list persisted by the service.
+    PsiphonRegions,
     Ping,
 }
 
@@ -325,6 +416,16 @@ pub enum Response {
     },
     /// Answer to `ClearGatewayCache`: files actually removed.
     GatewayCacheCleared { removed: u32 },
+    /// Answer to `FoxyStatus`.
+    Foxy { status: FoxyStatus },
+    /// Answer to `ShardNodes`.
+    ShardNodes { status: ShardNodesStatus },
+    /// Answer to `PsiphonRegions`: `regions` is the merged
+    /// picker list, `live` only what the core last reported.
+    PsiphonRegions {
+        regions: Vec<String>,
+        live: Vec<String>,
+    },
     Pong { protocol_version: u32, service_version: String },
     /// Answer to `IdentityAction::Status/Provision/Import/Reset`.
     Identity { status: IdentityStatus },
@@ -492,6 +593,14 @@ mod tests {
                 },
             },
             Request::Ping,
+            Request::FoxyStatus,
+            Request::PsiphonRegions,
+            Request::ShardNodes {
+                action: ShardNodesAction::Status,
+            },
+            Request::ShardNodes {
+                action: ShardNodesAction::Update,
+            },
             Request::Connect {
                 config: CoreConfig {
                     protocol: Protocol::Masque,

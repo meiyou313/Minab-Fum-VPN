@@ -59,7 +59,9 @@ pub struct ShardPaths {
     /// else `<data_dir>/shard-user-nodes.txt` when present.
     pub user_nodes_file: PathBuf,
     pub user_nodes_file_explicit: bool,
-    /// User subscription: `MINAB_FUM_SHARD_SUBSCRIPTION_URL`.
+    /// User subscription: `MINAB_FUM_SHARD_SUBSCRIPTION_URL`,
+    /// else the URL saved from Settings
+    /// (`shard-user-subscription-url.txt` in the data dir).
     pub user_subscription_url: Option<String>,
 }
 
@@ -88,7 +90,15 @@ impl ShardPaths {
             user_nodes_file_explicit: explicit_nodes.is_some(),
             user_subscription_url: std::env::var("MINAB_FUM_SHARD_SUBSCRIPTION_URL")
                 .ok()
-                .filter(|u| !u.trim().is_empty()),
+                .filter(|u| !u.trim().is_empty())
+                .or_else(|| {
+                    std::fs::read_to_string(
+                        data_dir.join("shard-user-subscription-url.txt"),
+                    )
+                    .ok()
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty())
+                }),
             data_dir,
         }
     }
@@ -411,6 +421,185 @@ impl ShardPaths {
                     )
                 })?;
                 Ok((parse_batch(&body), NodeSourceKind::DefaultPool))
+            }
+        }
+    }
+}
+
+impl ShardPaths {
+    fn subscription_url_file(&self) -> PathBuf {
+        self.data_dir.join("shard-user-subscription-url.txt")
+    }
+
+    fn source_kind(&self) -> NodeSourceKind {
+        select_node_source(
+            self.user_nodes_file_explicit || self.user_nodes_file.is_file(),
+            self.user_subscription_url.as_deref(),
+        )
+    }
+
+    /// Settings-UI state: active source + counts from parsing
+    /// its stored body (no network fetch).
+    pub fn user_nodes_status(&self) -> minab_fum_ipc::ShardNodesStatus {
+        let kind = self.source_kind();
+        let (source, body) = match kind {
+            NodeSourceKind::UserFile => (
+                "user_file",
+                std::fs::read_to_string(&self.user_nodes_file).ok(),
+            ),
+            NodeSourceKind::UserSubscription => (
+                "user_subscription",
+                std::fs::read_to_string(self.user_subscription_cache()).ok(),
+            ),
+            NodeSourceKind::DefaultPool => (
+                "default_pool",
+                std::fs::read_to_string(self.subscription_cache()).ok(),
+            ),
+        };
+        let report = body.as_deref().map(parse_import).unwrap_or_default();
+        minab_fum_ipc::ShardNodesStatus {
+            source: source.to_string(),
+            node_count: report.nodes.len() as u32,
+            unsupported: report.unsupported as u32,
+            duplicates: report.duplicates as u32,
+            subscription_url: self.user_subscription_url.clone(),
+            message: if body.is_none() {
+                Some("no stored node list yet".to_string())
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Replace the user import file. Rejected (file untouched)
+    /// when the text has no usable nodes.
+    pub fn import_user_nodes(
+        &self,
+        text: &str,
+    ) -> Result<minab_fum_ipc::ShardNodesStatus, String> {
+        if text.len() > MAX_IMPORT_BYTES {
+            return Err(format!(
+                "import is larger than {} bytes",
+                MAX_IMPORT_BYTES
+            ));
+        }
+        let report = parse_import(text);
+        if report.nodes.is_empty() {
+            return Err(format!(
+                "no usable nodes in import ({} lines, {} unsupported)",
+                report.lines_seen, report.unsupported
+            ));
+        }
+        if let Some(dir) = self.user_nodes_file.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("create SHARD data dir: {e}"))?;
+        }
+        let tmp = self.user_nodes_file.with_extension("tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("write import: {e}"))?;
+        std::fs::rename(&tmp, &self.user_nodes_file)
+            .map_err(|e| format!("store import: {e}"))?;
+        let mut status = self.user_nodes_status();
+        status.message = Some(format!(
+            "imported {} node(s), {} unsupported, {} duplicate(s)",
+            report.nodes.len(),
+            report.unsupported,
+            report.duplicates
+        ));
+        Ok(status)
+    }
+
+    pub fn clear_user_import(&self) -> Result<minab_fum_ipc::ShardNodesStatus, String> {
+        if self.user_nodes_file_explicit {
+            return Err(
+                "user node file is pinned by MINAB_FUM_SHARD_NODES_FILE;                  remove it there"
+                    .to_string(),
+            );
+        }
+        if self.user_nodes_file.is_file() {
+            std::fs::remove_file(&self.user_nodes_file)
+                .map_err(|e| format!("remove import: {e}"))?;
+        }
+        Ok(self.user_nodes_status())
+    }
+
+    /// Save/clear the user's subscription URL. Changing it drops
+    /// the old cache so stale nodes from the previous URL are
+    /// never used under the new one.
+    pub fn set_user_subscription(
+        &mut self,
+        url: Option<String>,
+    ) -> Result<minab_fum_ipc::ShardNodesStatus, String> {
+        let url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+        if let Some(url) = &url {
+            validate_subscription_url(url)?;
+        }
+        std::fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("create SHARD data dir: {e}"))?;
+        match &url {
+            Some(url) => {
+                let tmp = self.subscription_url_file().with_extension("tmp");
+                std::fs::write(&tmp, url).map_err(|e| format!("save subscription: {e}"))?;
+                std::fs::rename(&tmp, self.subscription_url_file())
+                    .map_err(|e| format!("save subscription: {e}"))?;
+            }
+            None => {
+                let _ = std::fs::remove_file(self.subscription_url_file());
+            }
+        }
+        if self.user_subscription_url != url {
+            let _ = std::fs::remove_file(self.user_subscription_cache());
+            let _ = std::fs::remove_file(self.meta_file("shard-user"));
+        }
+        self.user_subscription_url = url;
+        Ok(self.user_nodes_status())
+    }
+
+    /// Manual update (Settings): force-refresh the active
+    /// subscription/default pool now. A user import file is
+    /// simply re-parsed. Honest error when the fetch fails and
+    /// no usable cache exists.
+    pub fn manual_update(&self) -> Result<minab_fum_ipc::ShardNodesStatus, String> {
+        match self.source_kind() {
+            NodeSourceKind::UserFile => {
+                let status = self.user_nodes_status();
+                if status.node_count == 0 {
+                    Err("user import file has no usable nodes".to_string())
+                } else {
+                    Ok(status)
+                }
+            }
+            NodeSourceKind::UserSubscription => {
+                let url = self.user_subscription_url.clone().unwrap_or_default();
+                validate_subscription_url(&url)?;
+                let usable = self.refresh_cache(
+                    "shard-user",
+                    &url,
+                    &self.user_subscription_cache(),
+                    true,
+                    &|body| !parse_import(body).nodes.is_empty(),
+                );
+                let status = self.user_nodes_status();
+                if !usable || status.node_count == 0 {
+                    Err("subscription update failed and no usable cache exists"
+                        .to_string())
+                } else {
+                    Ok(status)
+                }
+            }
+            NodeSourceKind::DefaultPool => {
+                let usable = self.refresh_cache(
+                    "shard",
+                    SUBSCRIPTION_URL,
+                    &self.subscription_cache(),
+                    true,
+                    &|body| !parse_batch(body).is_empty(),
+                );
+                let status = self.user_nodes_status();
+                if !usable || status.node_count == 0 {
+                    Err("node update failed and no usable cache exists".to_string())
+                } else {
+                    Ok(status)
+                }
             }
         }
     }
@@ -866,6 +1055,43 @@ mod tests {
         explicit.user_nodes_file = dir.join("missing.txt");
         explicit.user_nodes_file_explicit = true;
         assert!(explicit.load_pool().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_import_subscription_and_status() {
+        let dir = std::env::temp_dir().join(format!("shard-ui-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = paths_in(&dir);
+        assert_eq!(paths.user_nodes_status().source, "default_pool");
+        // Garbage import is rejected and writes nothing.
+        assert!(paths.import_user_nodes("garbage\n").is_err());
+        assert!(!paths.user_nodes_file.is_file());
+        let status = paths
+            .import_user_nodes("anytls://pw@203.0.113.9:443#mine\nbad\n")
+            .unwrap();
+        assert_eq!(status.source, "user_file");
+        assert_eq!(status.node_count, 1);
+        assert_eq!(status.unsupported, 1);
+        // Subscription saves service-side and survives re-resolve
+        // shape (file content), but the import file still wins.
+        let status = paths
+            .set_user_subscription(Some("https://example.com/sub?t=1".to_string()))
+            .unwrap();
+        assert_eq!(status.source, "user_file");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("shard-user-subscription-url.txt")).unwrap(),
+            "https://example.com/sub?t=1"
+        );
+        assert!(paths
+            .set_user_subscription(Some("http://example.com/sub".to_string()))
+            .is_err());
+        let status = paths.clear_user_import().unwrap();
+        assert_eq!(status.source, "user_subscription");
+        let status = paths.set_user_subscription(None).unwrap();
+        assert_eq!(status.source, "default_pool");
+        assert!(status.subscription_url.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

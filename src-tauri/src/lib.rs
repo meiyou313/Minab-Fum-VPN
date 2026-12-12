@@ -1696,6 +1696,86 @@ fn foxy_sign_in(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Str
     Ok("opened".to_string())
 }
 
+/// Foxy screen state from the service (sign-in / quota /
+/// country ping). Blocking network work in the service, so it
+/// runs on a blocking thread here.
+#[tauri::command]
+async fn foxy_status() -> Result<minab_fum_ipc::FoxyStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        match minab_fum_ipc::client::request(minab_fum_ipc::Request::FoxyStatus) {
+            Ok(minab_fum_ipc::Response::Foxy { status }) => Ok(status),
+            Ok(minab_fum_ipc::Response::Error { message, .. }) => Err(message),
+            Ok(_) => Err("unexpected service response".into()),
+            Err(e) => Err(format!("service unavailable: {e}")),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn shard_nodes_request(
+    action: minab_fum_ipc::ShardNodesAction,
+) -> Result<minab_fum_ipc::ShardNodesStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        match minab_fum_ipc::client::request(minab_fum_ipc::Request::ShardNodes { action }) {
+            Ok(minab_fum_ipc::Response::ShardNodes { status }) => Ok(status),
+            Ok(minab_fum_ipc::Response::Error { message, .. }) => Err(message),
+            Ok(_) => Err("unexpected service response".into()),
+            Err(e) => Err(format!("service unavailable: {e}")),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn shard_nodes_status() -> Result<minab_fum_ipc::ShardNodesStatus, String> {
+    shard_nodes_request(minab_fum_ipc::ShardNodesAction::Status).await
+}
+
+#[tauri::command]
+async fn shard_import_nodes(text: String) -> Result<minab_fum_ipc::ShardNodesStatus, String> {
+    // One IPC frame is capped at 1 MiB; refuse here with a clear
+    // message instead of a framing error.
+    if text.len() > 900_000 {
+        return Err("import text is too large (over ~900 KB); split the node list".into());
+    }
+    shard_nodes_request(minab_fum_ipc::ShardNodesAction::Import { text }).await
+}
+
+#[tauri::command]
+async fn shard_clear_import() -> Result<minab_fum_ipc::ShardNodesStatus, String> {
+    shard_nodes_request(minab_fum_ipc::ShardNodesAction::ClearImport).await
+}
+
+#[tauri::command]
+async fn shard_set_subscription(
+    url: Option<String>,
+) -> Result<minab_fum_ipc::ShardNodesStatus, String> {
+    shard_nodes_request(minab_fum_ipc::ShardNodesAction::SetSubscription { url }).await
+}
+
+#[tauri::command]
+async fn shard_update_nodes() -> Result<minab_fum_ipc::ShardNodesStatus, String> {
+    shard_nodes_request(minab_fum_ipc::ShardNodesAction::Update).await
+}
+
+/// Psiphon picker regions (bundled merged with the live list
+/// the service persisted from `AvailableEgressRegions`).
+#[tauri::command]
+async fn psiphon_regions() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        match minab_fum_ipc::client::request(minab_fum_ipc::Request::PsiphonRegions) {
+            Ok(minab_fum_ipc::Response::PsiphonRegions { regions, .. }) => Ok(regions),
+            Ok(minab_fum_ipc::Response::Error { message, .. }) => Err(message),
+            Ok(_) => Err("unexpected service response".into()),
+            Err(e) => Err(format!("service unavailable: {e}")),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn foxy_sign_out() -> Result<(), String> {
     match minab_fum_ipc::client::request(minab_fum_ipc::Request::FoxySignOut) {
@@ -2445,6 +2525,13 @@ pub fn run() {
             list_installed_apps,
             foxy_sign_in,
             foxy_sign_out,
+            foxy_status,
+            shard_nodes_status,
+            shard_import_nodes,
+            shard_clear_import,
+            shard_set_subscription,
+            shard_update_nodes,
+            psiphon_regions,
             autostart_registered,
             set_autostart,
             check_for_updates,
