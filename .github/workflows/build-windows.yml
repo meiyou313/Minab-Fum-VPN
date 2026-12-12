@@ -7,7 +7,7 @@ name: Build Windows
 # The service binary and the aether/Wintun/Tor sidecars are built or
 # fetched and staged into staging/ before `tauri build`, because
 # src-tauri/tauri.conf.json bundles ../staging/ as installer resources.
-# Each of those steps is separate and fail-closed (no
+# The sidecars are handled by a single fail-closed ci_sidecars step (no
 # continue-on-error, no --allow-missing), so if a component cannot be
 # produced yet, the log names exactly which step failed and no
 # installer is built without it.
@@ -66,28 +66,8 @@ jobs:
       - name: Install NASM
         uses: ilammy/setup-nasm@v1
 
-      - name: Build aether sidecar
-        run: python scripts/build_aether.py --out target/sidecars
-
-      # Fetched straight into staging/ so the Wintun licence text from
-      # the official zip ships next to wintun.dll;
-      # stage_packaging.py validates the pre-staged DLL.
-      - name: Fetch Wintun
-        run: python scripts/fetch_wintun.py --out staging
-
-      - name: Fetch Tor
-        run: python scripts/fetch_tor.py --out target/sidecars/tor
-
-      # --require makes Tor/Lyrebird fail-closed too (service, aether
-      # and Wintun are required by default): staging must be complete
-      # before the installer is built from it.
-      - name: Stage packaging
-        run: >-
-          python scripts/stage_packaging.py
-          --service-exe target/release/minab-fum-service.exe
-          --aether-exe target/sidecars/aether.exe
-          --tor-dir target/sidecars/tor
-          --require tor,lyrebird
+      - name: Build and stage sidecars
+        run: python scripts/ci_sidecars.py --service-exe target/release/minab-fum-service.exe
 
       - name: Build Tauri app (NSIS + MSI installers)
         run: npm run tauri build
