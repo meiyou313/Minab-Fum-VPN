@@ -1,6 +1,6 @@
 # Windows service design — Minab Fum VPN
 
-Status: phase 2. Implemented code is in `crates/ipc`, `crates/core` and
+Status: phase 3b. Implemented code is in `crates/ipc`, `crates/core` and
 `crates/service`; this document records the decisions and the parts
 that are designed but **not yet implemented**. Nothing in this build
 creates a tunnel, an adapter, a route, or a firewall filter, and the
@@ -63,20 +63,13 @@ searched on `PATH`, not downloaded at runtime.
   for the 64 KiB max IP packet. Adapter MTU comes from the per-method
   MTU setting (`minab_fum_core::MtuSettings`).
 
-**Licence: UNVERIFIED.** Wintun is a WireGuard LLC / Jason Donenfeld
-project. What was verified from the upstream clone in this repo:
-`core/fcae-ffi/buildtools/src/wintun.rs` downloads
-`https://www.wintun.net/builds/wintun-0.14.1.zip` at build time and
-stages `wintun.dll` (or takes `WINTUN_DLL` from the environment);
-several FCAE bridges then embed it (`include_bytes!`) or expect it in
-the application directory. No Wintun licence text was found in the
-upstream clone, and the redistribution terms were **not** verified
-against wintun.net during phase 2. Before any public release:
-read the current Wintun licence/prebuilt-binary terms, confirm
-redistribution inside our installer is permitted (and under what
-attribution/signature conditions), record the exact version + SHA-256
-we ship, and prefer fetching the pinned official build in CI over
-committing the binary to git. Do not ship until this is verified.
+**Licence: VERIFIED 2026-12-12** (docs/wintun-licence.md). The
+official prebuilt `wintun.dll` may be redistributed alongside
+software that uses it only via the documented `wintun.h` API —
+exactly this design — provided it ships unmodified as downloaded
+from wintun.net with its licence/notices. Fetch the pinned official
+build in CI (record version + SHA-256); do not commit the DLL to
+git and do not build our own driver.
 
 ## Route / DNS transaction and rollback
 

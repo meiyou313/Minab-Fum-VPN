@@ -15,7 +15,11 @@
 //! route/DNS/WFP OS executors, Windows service install/uninstall, and
 //! every tunnel engine (Connect returns `NotImplemented`).
 
+mod identity;
 mod ipc_server;
+mod supervisor;
+#[allow(dead_code)]
+mod tun_bridge;
 // Phase 2: these modules are implemented logic awaiting their OS
 // executors; nothing calls them yet, hence allow(dead_code) until the
 // connect path wires them in. Their unit tests exercise them.
@@ -122,7 +126,7 @@ fn main() -> ExitCode {
         Mode::Console => {
             eprintln!(
                 "minab-fum-service {} — console IPC mode (newline JSON on stdin/stdout); \
-                 no tunnel engine is integrated yet, Connect returns NotImplemented",
+                 WARP-family methods run the vendored core sidecar when present; other methods return NotImplemented",
                 env!("CARGO_PKG_VERSION")
             );
             let stdin = io::stdin();

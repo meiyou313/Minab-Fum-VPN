@@ -25,3 +25,7 @@ Thumbs.db
 *.pem
 identity*.json
 warp*.json
+
+# Vendored engine build outputs
+third_party/aether/target/
+third_party/quiche/target/

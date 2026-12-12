@@ -1,8 +1,13 @@
 # Core integration — upstream `core/aether` analysis and plan
 
-Status: phase 2 analysis. No aether code is vendored or linked yet;
-`crates/core` defines our config/trait surface and stub transports
-that return `NotImplemented`. Paths below are in the upstream
+Status: phase 3b. The engine is vendored under `third_party/`
+(aether + quiche @ upstream `bfb48bd`, no patches; see
+third_party/README.md) and the service supervisor
+(`crates/service/src/supervisor.rs`) spawns it as a sidecar with the
+full `AETHER_*` env, evidence-based readiness probing, log capture
+and bounded crash restart. The sidecar's Windows build and runtime
+are **not yet verified** — that CI job is the next gate; until
+`aether.exe` is present the service honestly reports NotImplemented. Paths below are in the upstream
 MSN-GUARD clone (`hidden_files/upstream` at analysis time).
 
 ## What the upstream core is

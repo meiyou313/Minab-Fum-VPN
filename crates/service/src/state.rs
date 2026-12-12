@@ -12,7 +12,11 @@
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use minab_fum_core::{transport_for, CoreConfig, Transport, TransportError};
+use minab_fum_core::{
+    transport_for, CoreConfig, StatusEvent, Transport, TransportError,
+};
+
+use crate::supervisor::{SidecarPaths, SidecarTransport};
 use minab_fum_ipc::{
     ErrorCode, LogEntry, Request, Response, TunnelState, TunnelStatus, PROTOCOL_VERSION,
 };
@@ -49,7 +53,7 @@ impl ServiceState {
         state.log(
             "info",
             format!(
-                "minab-fum-service {} started (phase 2: no tunnel engine integrated yet)",
+                "minab-fum-service {} started (phase 3b: WARP-family core sidecar supervised when present)",
                 env!("CARGO_PKG_VERSION")
             ),
         );
@@ -96,6 +100,7 @@ impl ServiceState {
             Request::Connect { config } => self.connect(config),
             Request::Disconnect => self.disconnect(),
             Request::GetLogs { since } => {
+                self.refresh_transport_status();
                 let entries: Vec<LogEntry> = self
                     .logs
                     .iter()
@@ -127,7 +132,18 @@ impl ServiceState {
                 config.mtu.get(config.protocol)
             ),
         );
-        let mut transport = transport_for(config.protocol);
+        // WARP-family methods run the vendored core as a supervised
+        // sidecar (docs/core-integration.md); it honestly returns
+        // NotImplemented when aether.exe is absent. Other methods keep
+        // their stubs until their engines land.
+        let mut transport: Box<dyn Transport> = if config.protocol.is_warp_family() {
+            Box::new(SidecarTransport::new(
+                config.protocol,
+                SidecarPaths::resolve(),
+            ))
+        } else {
+            transport_for(config.protocol)
+        };
         let result = transport.start(&config);
         self.last_config = Some(config);
         match result {
@@ -198,6 +214,17 @@ impl ServiceState {
     /// Fold the transport's polled status into the reported status.
     /// With stub transports this is a no-op in practice.
     fn refresh_transport_status(&mut self) {
+        // Drain sidecar log lines / events into the log ring first, so
+        // GetLogs shows engine output without a separate channel.
+        let events = match self.transport.as_mut() {
+            Some(transport) => transport.drain_events(),
+            None => Vec::new(),
+        };
+        for event in events {
+            if let StatusEvent::Log { level, message } = event {
+                self.log(&level, message);
+            }
+        }
         if let Some(transport) = self.transport.as_mut() {
             let polled = transport.poll_status();
             self.status.state = match polled.state {

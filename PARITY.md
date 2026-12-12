@@ -22,9 +22,9 @@ final full audit passes. CI artifacts are development builds only.
 | Traffic, DNS, MTU screens | §1.8–1.10 | 🟡 Phase 3a: screens + persisted settings; DNS Test probes real resolvers (UDP/DoT/DoH in Rust), Real fetch test live; traffic counters wait for engine (honest waiting/zero) |
 | Warp Setting (exit route, scanner, Identity Vault) | §1.11 | 🟡 Phase 3a: full UI + persisted per-transport exit/scanner/strategy; provisioning engine pending (START says not-yet, no fake key) |
 | Foxy account & settings | §1.12 | 🟡 Phase 3a: account/connection/tuning UI + persisted TLS-split & multiplex; sign-in + server list pending engine (honest not-yet) |
-| Split tunneling, Donate | §1.13–1.14 | 🟡 Phase 3a: mode + app picker (Start Menu/Program Files scan, .exe browse dialog, path entry, search, persisted); Donate cards with upstream addresses — **ownership question: keep upstream author's addresses or replace with this project's own before release?** |
+| Split tunneling, Donate | §1.13–1.14 | 🟡 Phase 3a: mode + app picker (Start Menu/Program Files scan, .exe browse dialog, path entry, search, persisted); Donate: upstream addresses **removed by product decision 2026-12-12** — screen shell only, neutral 'support options will be added later' in 4 languages, no crypto addresses in repo |
 | Tray / notifications / navigation | §1.15 | 🟡 tray stub (Open/Quit) |
-| WireGuard / MASQUE / WoW (Rust core) | §2.1–2.3 | 🟡 Phase 2: transport trait + config/env projection + sidecar integration plan (docs/core-integration.md); engine not yet integrated |
+| WireGuard / MASQUE / WoW (Rust core) | §2.1–2.3 | 🟡 Phase 3b: engine vendored under third_party/ (aether+quiche @ bfb48bd, no patches), service supervisor spawns it with full AETHER_* env, SOCKS+data-plane readiness probe, log capture, crash restart, identity ACL; sidecar Windows build + runtime still unverified (CI job pending) |
 | Psiphon / Tor | §2.4–2.5 | ⚪ not started |
 | Foxy / SHARD | §2.6–2.7 | ⚪ not started |
 | Lantern (README only upstream) | §2.8 | ⚪ engine decision needed |
@@ -45,16 +45,17 @@ final full audit passes. CI artifacts are development builds only.
   was removed — port the code, not the docs.
 - **TUN engine picker** (BadVPN/Zeptun/Hev) has no honest 1:1 Windows
   mapping; final approach decided during the service phase.
-- Donate addresses currently shown are the upstream author's
-  (MainActivity.DONATE_ADDRESSES) — **decision needed: keep or replace
-  with this project's own before release.** Telegram link still unset.
+- Donate: upstream author's addresses were **removed** (product
+  decision, 2026-12-12). The Donate screen is a shell with a neutral
+  'support options will be added later' message; no wallet addresses
+  remain in the repo. Telegram link still unset.
 
 ## Phases
 
 1. Scaffold + Home UI + docs + Windows CI ✅
 2. Service/IPC/core skeleton + Mode/Scanner/Settings/Tunnel-controls/Logs screens ✅
-3a. **Remaining UI screens (Traffic/DNS/MTU/Warp/Foxy/Split/Donate, splash, language picker, update check)** ← current
-3. Aether sidecar build spike + supervision; Wintun/routes/DNS/kill-switch Windows executors; WireGuard/MASQUE/WoW live
+3a. Remaining UI screens (Traffic/DNS/MTU/Warp/Foxy/Split/Donate, splash, language picker, update check) ✅
+3b. **Engine vendored + sidecar supervision + tun-bridge skeleton + Wintun licence verified** ← current; next: sidecar Windows CI build spike, Wintun/routes/DNS/kill-switch executors, WireGuard/MASQUE/WoW live
 4. Psiphon, Tor, Foxy, SHARD; chains; scanner/MTU/identity/profiles
 5. Lantern + DNS tunnels; remaining screens; full 4-language string table
 6. Full parity audit, Windows 10/11 testing, installers, first public release

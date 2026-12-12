@@ -1057,26 +1057,15 @@ async function browseExe(): Promise<void> {
 
 // ---------- Donate ----------
 
-// Upstream MSN-GUARD addresses (MainActivity.DONATE_ADDRESSES).
-// Ownership question flagged in PARITY.md — replace before release
-// if these should be this project's own.
-const DONATE_ADDRESSES: [string, string][] = [
-  ["Ethereum Chain", "0xA9e165Db72a6f1B3261dfcFb7cc9ADD725Ea2f25"],
-  ["Bitcoin", "bc1q4ntxszj643n0ujj3uuncljk8uyprug4swprxlg"],
-  ["Tron Chain", "TN58EHrD9AvtVEx4FSka5kitwpgXdXbri9"],
-  ["Solana Chain", "3wPEfTm1bCbrU9aqie7xMgAXJK1qXGktRn2yjtjb6LPt"],
-];
-
+// No donation addresses are shown. The upstream author's addresses
+// were removed by product decision (2026-12-12); support options for
+// this project will be added later if at all.
 function donateHtml(): string {
-  const cards = DONATE_ADDRESSES.map(([chain, address]) =>
-    `<section class="card donate-card">
-      <div class="traffic-head">${esc(chain)}</div>
-      <div class="donate-address">${esc(address)}</div>
-      <button class="btn-ghost" data-donate-copy="${esc(address)}">${t("copyBtn")}</button>
-    </section>`).join("");
   return `<div class="page"><div class="page-scroll">
     ${pageHead(t("donate"), t("donateSub"))}
-    ${cards}
+    <section class="card donate-card">
+      <div class="traffic-head">${esc(t("donateLater"))}</div>
+    </section>
   </div></div>`;
 }
 
@@ -1275,12 +1264,6 @@ function bindScreens(): void {
     setSetting("split_apps", JSON.stringify([...new Set([...splitApps(), raw])]));
     render();
   });
-  document.querySelectorAll<HTMLElement>("[data-donate-copy]").forEach((el) =>
-    el.addEventListener("click", () => {
-      void copyText(el.dataset.donateCopy ?? "").then((ok) => {
-        if (ok) toast(t("addressCopied"));
-      });
-    }));
 }
 
 function dialogHtml(): string {
