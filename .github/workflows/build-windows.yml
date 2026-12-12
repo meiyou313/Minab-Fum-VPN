@@ -3,6 +3,14 @@ name: Build Windows
 # Phase 1: build verification only. Artifacts are uploaded for testing;
 # there is intentionally NO release job yet. The first public release
 # happens only after full Android parity and a final audit (see PARITY.md).
+#
+# The service binary and the aether/Wintun/Tor sidecars are built or
+# fetched and staged into staging/ before `tauri build`, because
+# src-tauri/tauri.conf.json bundles ../staging/ as installer resources.
+# Each of those steps is separate and fail-closed (no
+# continue-on-error, no --allow-missing), so if a component cannot be
+# produced yet, the log names exactly which step failed and no
+# installer is built without it.
 
 on:
   push:
@@ -42,14 +50,47 @@ jobs:
       - name: Type-check and build frontend
         run: npm run build
 
-      - name: Check Rust workspace
-        run: cargo check --workspace
+      # Icons and the frontend bundle must exist before the Tauri crate
+      # compiles, so the workspace tests run after the steps above.
+      - name: Test Rust workspace
+        run: cargo test --workspace
+
+      - name: Build service binary
+        run: cargo build --release -p minab-fum-service
+
+      # quiche/BoringSSL (linked into aether) needs CMake, Ninja and
+      # NASM; do not rely on whatever the runner image happens to ship.
+      - name: Install CMake and Ninja
+        uses: lukka/get-cmake@latest
+
+      - name: Install NASM
+        uses: ilammy/setup-nasm@v1
+
+      - name: Build aether sidecar
+        run: python scripts/build_aether.py --out target/sidecars
+
+      # Fetched straight into staging/ so the Wintun licence text from
+      # the official zip ships next to wintun.dll;
+      # stage_packaging.py validates the pre-staged DLL.
+      - name: Fetch Wintun
+        run: python scripts/fetch_wintun.py --out staging
+
+      - name: Fetch Tor
+        run: python scripts/fetch_tor.py --out target/sidecars/tor
+
+      # --require makes Tor/Lyrebird fail-closed too (service, aether
+      # and Wintun are required by default): staging must be complete
+      # before the installer is built from it.
+      - name: Stage packaging
+        run: >-
+          python scripts/stage_packaging.py
+          --service-exe target/release/minab-fum-service.exe
+          --aether-exe target/sidecars/aether.exe
+          --tor-dir target/sidecars/tor
+          --require tor,lyrebird
 
       - name: Build Tauri app (NSIS + MSI installers)
         run: npm run tauri build
-
-      - name: Build service stub
-        run: cargo build --release -p minab-fum-service
 
       - name: Upload installers and binaries
         uses: actions/upload-artifact@v4
