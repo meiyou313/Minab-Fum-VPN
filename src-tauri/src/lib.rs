@@ -406,6 +406,48 @@ fn mtu_scan() -> Result<u16, String> {
 
 /// Service presence/version for the repair flow: `Ping` over IPC.
 /// Returns the service version, or an honest error when absent.
+
+/// SHARD real-delay tester (TCP leg of Android ShardRealDelayTester):
+/// times TCP connects to cached node endpoints, 16-wide, fastest
+/// first. Honest empty result when no subscription cache exists.
+#[tauri::command]
+async fn shard_delay_test() -> Result<Vec<(String, i64)>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let base = std::env::var_os("ProgramData")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+        let cache = base.join("MinabFum").join("shard").join("shard-configs.txt");
+        let body = std::fs::read_to_string(&cache)
+            .map_err(|_| "no SHARD subscription cache yet — connect with SHARD once to fetch nodes".to_string())?;
+        let nodes = minab_fum_core::shard::parse_batch(&body);
+        let mut results: Vec<(String, i64)> = Vec::new();
+        for batch in minab_fum_core::shard_fetch::delay_batches(nodes.len().min(64)) {
+            let handles: Vec<_> = batch.iter().map(|(i, _)| {
+                let node = nodes[*i].clone();
+                std::thread::spawn(move || {
+                    use std::net::ToSocketAddrs;
+                    let started = std::time::Instant::now();
+                    let addr = (node.address.as_str(), node.port)
+                        .to_socket_addrs().ok().and_then(|mut a| a.next());
+                    let delay = match addr {
+                        Some(a) => std::net::TcpStream::connect_timeout(
+                            &a, std::time::Duration::from_millis(
+                                minab_fum_core::shard_fetch::TCP_TIMEOUT_MS))
+                            .map(|_| started.elapsed().as_millis() as i64)
+                            .unwrap_or(minab_fum_core::shard_fetch::UNTESTED),
+                        None => minab_fum_core::shard_fetch::UNTESTED,
+                    };
+                    (node.display_name(), delay)
+                })
+            }).collect();
+            for h in handles {
+                if let Ok(r) = h.join() { results.push(r); }
+            }
+        }
+        Ok(minab_fum_core::shard_fetch::sort_delays(results))
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn service_version() -> Result<String, String> {
     let (protocol_version, service_version) =
@@ -998,6 +1040,7 @@ pub fn run() {
             connect_tunnel,
             disconnect_tunnel,
             mtu_scan,
+            shard_delay_test,
             service_version,
             install_service_elevated,
             uninstall_service_elevated,

@@ -25,6 +25,7 @@ serde_json = "1"
 tauri-plugin-dialog = "2"
 native-tls = "0.2"
 minab-fum-ipc = { path = "../crates/ipc" }
+minab-fum-core = { path = "../crates/core" }
 
 [target.'cfg(windows)'.dependencies]
 # Elevation helper only (ShellExecuteExW "runas" for service install).

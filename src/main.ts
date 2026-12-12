@@ -109,6 +109,7 @@ const state = {
     bundle: "",
   },
   splitQuery: "",
+  shardDelay: "",
   installedApps: [] as { name: string; path: string }[],
   appsLoading: false,
   splash: true,
@@ -503,7 +504,7 @@ function settingsHtml(): string {
       navRow("notyet", t("nodeList"), t("nodesAvailable").replace("{n}", "0")) +
       editorRow("shardip", t("customCfIp"), "shard_custom_cf_ip", { sub: t("customCfIpSub"), placeholder: "203.0.113.10", applyLabel: t("apply") }) +
       toggleRow("smart_split_enabled", t("smartSplitRow")) +
-      navRow("notyet", t("remeasure")))}
+      navRow("sharddelay", t("remeasure"), state.shardDelay))}
 
     ${section("lantern", t("secLantern"),
       pickerRow("lanterncountry", t("lanternCountry"), labelOf(COUNTRY(), getString("lantern_country")), "lantern_country", COUNTRY(), getString("lantern_country"), t("lanternSub")) +
@@ -1628,6 +1629,22 @@ async function handleAction(action: string): Promise<void> {
   switch (action) {
     case "notyet": notYet(); return;
     case "checkupdates": void checkForUpdates(); return;
+    case "sharddelay": {
+      state.shardDelay = t("connecting");
+      render();
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const rows = await invoke<[string, number][]>("shard_delay_test");
+        const best = rows.find((r) => r[1] >= 0);
+        state.shardDelay = best
+          ? `${best[0]} · ${best[1]} ms (${rows.filter((r) => r[1] >= 0).length}/${rows.length})`
+          : t("autoScanNone");
+      } catch (e) {
+        state.shardDelay = String(e);
+      }
+      render();
+      return;
+    }
     case "telegram": toast(t("telegramNotSet")); return;
     case "github": window.open(GITHUB_URL, "_blank"); return;
     case "backup": {

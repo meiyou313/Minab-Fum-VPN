@@ -16,6 +16,7 @@ pub mod mtu_scan;
 pub mod foxy;
 pub mod identity;
 pub mod shard;
+pub mod shard_fetch;
 pub mod psiphon;
 pub mod settings_projection;
 pub mod tor;

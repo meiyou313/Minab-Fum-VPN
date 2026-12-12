@@ -20,8 +20,13 @@ use std::time::{Duration, Instant};
 
 use minab_fum_core::shard::{
     classify_probe, diversify, parse_batch, probe_config_json, rank_nodes,
-    tunnel_config_json, Health, ProbeOutcome, ShardNode, PROBE_BASE_PORT,
-    PROBE_TARGETS, PROBE_TIMEOUT_MS, RACE_BUDGET_MS, RACE_WIDTH, SHARD_SOCKS_PORT,
+    smart_split_outbounds, tunnel_config_json, Health, ProbeOutcome, ShardNode,
+    PROBE_BASE_PORT, PROBE_TARGETS, PROBE_TIMEOUT_MS, RACE_BUDGET_MS, RACE_WIDTH,
+    SHARD_SOCKS_PORT,
+};
+use minab_fum_core::shard_fetch::{
+    decide_measurement, parse_profiles, refresh_due, Measurement, PROBE_HOSTS,
+    SMART_SPLIT_URL, SUBSCRIPTION_URL,
 };
 use minab_fum_core::{
     CoreConfig, Protocol, StatusEvent, Transport, TransportError, TransportResult,
@@ -157,6 +162,84 @@ fn probe_once(
     Ok(text.lines().next().unwrap_or("").to_string())
 }
 
+/// HTTPS GET via the OS curl (Windows ships curl.exe; no TLS stack
+/// is vendored for two small text fetches). Returns (status, etag,
+/// body). Fail-closed: any error is Err, cache stays untouched.
+fn https_get(url: &str, etag: Option<&str>) -> Result<(u16, Option<String>, String), String> {
+    let mut cmd = Command::new("curl.exe");
+    cmd.args([
+        "-sS", "-i", "--max-time", "32", "--connect-timeout", "12",
+        "-A", "MinabFumVPN/0.1",
+    ]);
+    if let Some(e) = etag {
+        cmd.args(["-H", &format!("If-None-Match: {e}")]);
+    }
+    let out = cmd.arg(url).output().map_err(|e| format!("curl: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").or_else(|| text.split_once("\n\n"))
+        .ok_or_else(|| "curl: no HTTP response".to_string())?;
+    let status: u16 = head.lines().next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| "curl: bad status line".to_string())?;
+    let new_etag = head.lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("etag:"))
+        .map(|l| l[5..].trim().to_string());
+    Ok((status, new_etag, body.to_string()))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+impl ShardPaths {
+    fn meta_file(&self, name: &str) -> PathBuf {
+        self.data_dir.join(format!("{name}-meta.json"))
+    }
+    fn smart_split_cache(&self) -> PathBuf {
+        self.data_dir.join("smart-split-profiles.json")
+    }
+
+    /// Refresh one cached body if due (Android refreshIfDue):
+    /// ETag conditional GET, 304 keeps cache, 200 replaces it.
+    /// Returns true when a usable cache exists afterwards.
+    fn refresh_cache(&self, name: &str, url: &str, cache: &PathBuf, force: bool) -> bool {
+        let meta: serde_json::Value = std::fs::read_to_string(self.meta_file(name))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let last = meta.get("last_check").and_then(|v| v.as_u64()).unwrap_or(0);
+        if !refresh_due(last, now_ms(), force) {
+            return cache.is_file();
+        }
+        let etag = meta.get("etag").and_then(|v| v.as_str());
+        match https_get(url, etag) {
+            Ok((304, _, _)) => {}
+            Ok((200, new_etag, body)) if !body.trim().is_empty() => {
+                let _ = std::fs::create_dir_all(&self.data_dir);
+                if std::fs::write(cache, &body).is_err() {
+                    return cache.is_file();
+                }
+                let meta = serde_json::json!({
+                    "last_check": now_ms(), "etag": new_etag,
+                });
+                let _ = std::fs::write(self.meta_file(name), meta.to_string());
+            }
+            _ => return cache.is_file(),
+        }
+        let meta = serde_json::json!({
+            "last_check": now_ms(),
+            "etag": meta.get("etag").cloned().unwrap_or(serde_json::Value::Null),
+        });
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let _ = std::fs::write(self.meta_file(name), meta.to_string());
+        cache.is_file()
+    }
+}
+
 pub struct ShardTransport {
     paths: ShardPaths,
     child: Option<Child>,
@@ -255,6 +338,59 @@ impl ShardTransport {
         let _ = probe_child.wait();
         best
     }
+
+    /// SmartSplit measurement (Android SmartSplit): fetch profiles,
+    /// try each fragment profile as a direct leg, probe SNI-blocked
+    /// hosts with real TLS via curl through a temporary xray socks
+    /// inbound. Returns winning masks, or None (unavailable/off).
+    fn measure_smart_split(&mut self) -> Option<serde_json::Value> {
+        self.paths.refresh_cache(
+            "smart-split", SMART_SPLIT_URL, &self.paths.smart_split_cache(), false,
+        );
+        let body = std::fs::read_to_string(self.paths.smart_split_cache()).ok()?;
+        let profiles = parse_profiles(&body)?;
+        let mut results: Vec<(String, Vec<Option<u16>>)> = Vec::new();
+        for profile in &profiles {
+            let port = 21_450u16;
+            let config = serde_json::json!({
+                "log": {"loglevel": "warning"},
+                "inbounds": [{"tag":"socks-in","listen":"127.0.0.1","port":port,
+                    "protocol":"socks","settings":{"auth":"noauth","udp":false}}],
+                "outbounds": smart_split_outbounds(&profile.masks),
+            });
+            let mut child = self.spawn_xray("smart-split-probe.json", &config).ok()?;
+            std::thread::sleep(Duration::from_millis(600));
+            let mut statuses = Vec::new();
+            for host in PROBE_HOSTS {
+                let out = Command::new("curl.exe")
+                    .args(["-sS", "-o", "NUL", "-w", "%{http_code}",
+                           "--max-time", "10",
+                           "--socks5-hostname", &format!("127.0.0.1:{port}"),
+                           &format!("https://{host}/")])
+                    .output();
+                let code = out.ok()
+                    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u16>().ok())
+                    .filter(|c| *c != 0);
+                statuses.push(code);
+                if code.map(|c| c == 200 || c == 301).unwrap_or(false) {
+                    break;
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            results.push((profile.key.clone(), statuses));
+            if matches!(decide_measurement(&results), Measurement::Profile(_)) {
+                break;
+            }
+        }
+        match decide_measurement(&results) {
+            Measurement::Profile(key) => profiles
+                .iter()
+                .find(|p| p.key == key)
+                .map(|p| p.masks.clone()),
+            Measurement::Unavailable => None,
+        }
+    }
 }
 
 impl Transport for ShardTransport {
@@ -270,9 +406,13 @@ impl Transport for ShardTransport {
                     .to_string(),
             ));
         }
+        // Subscription fetch (6 h floor, ETag) before reading cache.
+        self.paths.refresh_cache(
+            "shard", SUBSCRIPTION_URL, &self.paths.subscription_cache(), false,
+        );
         let body = std::fs::read_to_string(self.paths.subscription_cache()).map_err(|_| {
             TransportError::NotImplemented(
-                "SHARD node subscription has not been fetched yet; no tunnel was started"
+                "SHARD node subscription could not be fetched and no cache exists; no tunnel was started"
                     .to_string(),
             )
         })?;
@@ -311,13 +451,34 @@ impl Transport for ShardTransport {
             self.state = TransportState::Failed;
             TransportError::Failed("no SHARD node passed the real-traffic probe".to_string())
         })?;
-        let tunnel = tunnel_config_json(
+        let smart_masks = if config.shard.smart_split_enabled {
+            self.measure_smart_split()
+        } else {
+            None
+        };
+        let mut tunnel = tunnel_config_json(
             &node,
             SHARD_SOCKS_PORT,
             config.lan_sharing,
             &custom_cf_ip,
             config.log_level == "debug" || config.log_level == "trace",
         );
+        if let Some(masks) = &smart_masks {
+            if let Some(outbounds) = tunnel.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
+                outbounds.extend(smart_split_outbounds(masks));
+            }
+            if let Some(rules) = tunnel
+                .get_mut("routing")
+                .and_then(|r| r.get_mut("rules"))
+                .and_then(|r| r.as_array_mut())
+            {
+                rules.insert(0, serde_json::json!({
+                    "type": "field",
+                    "domain": ["domain:instagram.com", "domain:youtube.com", "domain:twitter.com"],
+                    "outboundTag": "direct-frag"
+                }));
+            }
+        }
         let child = self.spawn_xray("tunnel.json", &tunnel)?;
         self.child = Some(child);
         self.active_node = Some(node);
