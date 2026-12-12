@@ -378,7 +378,28 @@ fn fe_sq(a: &Fe) -> Fe {
 }
 
 fn fe_mul_small(a: &Fe, n: u64) -> Fe {
-    fe_carry([a[0] * n, a[1] * n, a[2] * n, a[3] * n, a[4] * n])
+    // Limbs are ~2^51 and n is 121665, so a[i] * n overflows u64;
+    // propagate carries in u128 instead (debug builds panic on the
+    // plain u64 multiply).
+    let mask = MASK51 as u128;
+    let mut out = [0u64; 5];
+    let mut carry: u128 = 0;
+    for i in 0..5 {
+        let s = a[i] as u128 * n as u128 + carry;
+        out[i] = (s & mask) as u64;
+        carry = s >> 51;
+    }
+    // Fold the overflow past 2^255 back in as carry * 19.
+    let mut s = out[0] as u128 + carry * 19;
+    out[0] = (s & mask) as u64;
+    let mut c = s >> 51;
+    for i in 1..5 {
+        s = out[i] as u128 + c;
+        out[i] = (s & mask) as u64;
+        c = s >> 51;
+    }
+    out[0] += (c * 19) as u64;
+    fe_carry(out)
 }
 
 fn fe_cswap(a: &mut Fe, b: &mut Fe, swap: u64) {

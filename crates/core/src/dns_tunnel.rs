@@ -90,7 +90,18 @@ impl DnsTunnelMethod {
     }
 
     pub fn from_wire_name(name: &str) -> Option<DnsTunnelMethod> {
-        let n = name.trim().to_ascii_lowercase().replace(['-', ' ', '+'], "_");
+        // Accept wire names and display names alike: "dnstt_ssh",
+        // "DNSTT + SSH" and "dnstt-ssh" all normalise to "dnstt_ssh"
+        // (runs of separators collapse to a single underscore).
+        let mut n = String::new();
+        for c in name.trim().chars() {
+            if c.is_ascii_alphanumeric() {
+                n.push(c.to_ascii_lowercase());
+            } else if !n.is_empty() && !n.ends_with('_') {
+                n.push('_');
+            }
+        }
+        let n = n.trim_end_matches('_');
         DnsTunnelMethod::ALL
             .into_iter()
             .find(|m| m.wire_name() == n)
