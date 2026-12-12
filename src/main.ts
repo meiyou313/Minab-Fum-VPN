@@ -51,6 +51,7 @@ const ICONS: Record<string, string> = {
   chevron: '<path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
   log: '<path d="M4 7h16M4 12h16M4 17h9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>',
   split: '<path d="M12 21v-8M12 13L5 5M12 13l7-8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>',
   scan: '<path d="M4 16a9 9 0 0 1 16 0M7.5 16a5.5 5.5 0 0 1 9 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="17.5" r="1.6" fill="currentColor"/>',
 };
 
@@ -62,7 +63,7 @@ function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c);
 }
 
-function dialSvg(): string {
+function dialSvg(stateName: string): string {
   const ticks: string[] = [];
   for (let i = 0; i < 60; i++) {
     const major = i % 5 === 0;
@@ -71,12 +72,13 @@ function dialSvg(): string {
     ticks.push(`<line class="tick${major ? " major" : ""}" x1="${150 + r1 * Math.cos(a)}" y1="${150 + r1 * Math.sin(a)}" x2="${150 + 148 * Math.cos(a)}" y2="${150 + 148 * Math.sin(a)}"/>`);
   }
   const circumference = 2 * Math.PI * 128;
+  const frac = stateName === "connected" ? 0.85 : stateName === "degraded" ? 0.55 : stateName === "connecting" ? 0.35 : 0;
   return `<svg viewBox="0 0 300 300" aria-hidden="true">
     <circle class="halo" cx="150" cy="150" r="146"/>
     <circle class="dashed" cx="150" cy="150" r="136"/>
     ${ticks.join("")}
     <circle class="track" cx="150" cy="150" r="128"/>
-    <circle class="progress" cx="150" cy="150" r="128" stroke-dasharray="${circumference}" stroke-dashoffset="${circumference}"/>
+    <circle class="progress" cx="150" cy="150" r="128" stroke-dasharray="${circumference}" stroke-dashoffset="${circumference * (1 - frac)}"/>
   </svg>`;
 }
 
@@ -120,6 +122,7 @@ const state = {
   shardDelay: "",
   shardNodes: [] as [string, number][],
   exit: { ip: "", country: "", colo: "", loading: false, failed: false },
+  latencyHistory: [] as number[],
   serviceMsg: "",
   logQuery: "",
   installedApps: [] as { name: string; path: string }[],
@@ -143,6 +146,7 @@ function toast(message: string): void {
     el = document.createElement("div");
     el.id = "toast";
     el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
     document.body.appendChild(el);
   }
   el.textContent = message;
@@ -328,6 +332,21 @@ async function refreshExitIp(): Promise<void> {
 
 // ---------- Home ----------
 
+function shortIp(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  const parts = ip.split(":").filter(Boolean);
+  return parts.length > 4 ? `${parts.slice(0, 2).join(":")}…${parts.slice(-2).join(":")}` : ip;
+}
+
+function sparkPoints(): string {
+  const h = state.latencyHistory.slice(-12);
+  if (h.length < 2) return "0,15 74,15";
+  const max = Math.max(...h, 1), min = Math.min(...h);
+  const span = Math.max(max - min, 1);
+  return h.map((v, i) => `${(i / (h.length - 1)) * 74},${26 - ((v - min) / span) * 20}`).join(" ");
+}
+
+
 function slotInfo(): { title: string; sub: string; key: string | null; badgeOn: string } {
   switch (protocol()) {
     case "psiphon": return { title: "PSIPHON OVER WARP", sub: getBool("chain_armed") ? t("chained") : t("off"), key: "chain_armed", badgeOn: t("chained") };
@@ -359,23 +378,24 @@ function homeHtml(): string {
       <div class="exit-flag" aria-hidden="true">${flagEmoji(exitCountry)}</div>
       <div class="exit-main">
         <div class="exit-label">${t("yourIp")}</div>
-        <div class="exit-ip">${esc(exitIp || "—")}</div>
+        <div class="exit-ip" title="${esc(exitIp)}">${esc(exitIp ? shortIp(exitIp) : "—")}</div>
         <div class="exit-sub">${esc(exitSub)}</div>
       </div>
       <svg class="exit-spark" viewBox="0 0 74 30" aria-hidden="true">
-        <polyline points="0,24 12,20 24,22 36,14 48,17 60,10 74,13" fill="none" stroke="var(--primary)" stroke-width="1.8" stroke-linecap="round"/>
+        <polyline points="${sparkPoints()}" fill="none" stroke="var(--primary)" stroke-width="1.8" stroke-linecap="round"/>
       </svg>
     </section>
 
     <section class="dial-wrap">
-      <button class="dial" id="dial" data-state="${state.status.state}" aria-label="${t("tapToConnect")}">
-        ${dialSvg()}
+      <button class="dial" id="dial" data-state="${state.status.state}" aria-label="${isActive() ? t("tapToDisconnect") : t("tapToConnect")}">
+        ${dialSvg(state.status.state)}
         <span class="dial-core">
-          <span class="dial-shield">${icon("shield")}</span>
-          <span class="dial-action">${isActive() ? t("tapToDisconnect") : t("tapToConnect")}</span>
+          <span class="dial-shield">${icon(state.status.state === "connected" ? "check" : "shield")}</span>
+          <span class="dial-action">${state.status.state === "failed" ? t("retry") : state.status.state === "connecting" ? t("connecting") : isActive() ? t("tapToDisconnect") : t("tapToConnect")}</span>
+          ${(st.sessionSecs ?? 0) > 0 && isActive() ? `<span class="dial-timer">${fmtDuration(st.sessionSecs ?? 0)}</span>` : ""}
         </span>
       </button>
-      <div class="status-line">${statusText()}</div>
+      <div class="status-line" role="status" aria-live="polite">${statusText()}</div>
       <div class="status-sub">${esc(statusSub())}</div>
       ${st.serviceAvailable === false ? `<button class="btn-primary service-repair" data-action="installservice">${t("installRepairService")}</button>` : ""}
     </section>
@@ -385,18 +405,18 @@ function homeHtml(): string {
       <button class="rail-more" data-nav="mode" aria-label="${t("connectionMode")}">${icon("chevron")}</button>
     </div>
     <nav class="rail" role="tablist" aria-label="${t("connectionMode")}">
-      ${PROTOCOLS.map((p) => `<button class="rail-cell" role="tab" data-protocol="${p.id}" aria-selected="${p.id === protocol()}">${icon(p.icon)}<span>${p.label}</span></button>`).join("")}
+      ${PROTOCOLS.map((p) => `<button class="rail-cell" role="tab" data-protocol="${p.id}" aria-selected="${p.id === protocol()}" ${isActive() ? "disabled" : ""}>${icon(p.icon)}<span>${p.label}</span></button>`).join("")}
     </nav>
 
     <section class="card slot-card" id="slot-card">
       <div class="slot-title">${esc(slot.title)}<div class="slot-sub">${esc(slot.sub)}</div></div>
-      <button class="slot-badge" id="slot-switch" aria-pressed="${slotOn}" aria-label="${esc(slot.title)}">${slotOn ? esc(slot.badgeOn) : t("off")}</button>
+      <button class="slot-badge" id="slot-switch" ${isActive() ? "disabled" : ""} aria-pressed="${slotOn}" aria-label="${esc(slot.title)}">${slotOn ? esc(slot.badgeOn) : t("off")}</button>
     </section>
 
     <section class="metrics">
       <div class="card metric down"><div class="metric-label">${t("download").toUpperCase()}</div><div class="metric-value">${esc(fmtBytes(st.sessionDownBytes ?? 0))}</div></div>
       <div class="card metric up"><div class="metric-label">${t("upload").toUpperCase()}</div><div class="metric-value">${esc(fmtBytes(st.sessionUpBytes ?? 0))}</div></div>
-      <div class="card metric speed"><div class="metric-label">SPEED</div><div class="metric-value">↓ ${esc(fmtSpeed(st.downBps ?? 0))}</div><div class="metric-sub">↑ ${esc(fmtSpeed(st.upBps ?? 0))}</div></div>
+      <div class="card metric speed"><div class="metric-label">SPEED</div><div class="metric-value">↓ ${esc(fmtSpeed(st.downBps ?? 0))}</div><div class="metric-sub">↑ ${esc(fmtSpeed(st.upBps ?? 0))}${st.latencyMs != null && isActive() ? ` · ${st.latencyMs} ms` : ""}</div></div>
     </section>
 
     <nav class="action-bar">
@@ -422,8 +442,8 @@ function bindHome(): void {
     cell.addEventListener("contextmenu", (e) => { e.preventDefault(); nav("mode"); });
     cell.addEventListener("click", () => {
       if (longPressed) return;
+      if (isActive()) { toast(t("disconnectFirst")); return; }
       setSetting("default_protocol", toCoreProtocol(cell.dataset.protocol as ProtocolId));
-      if (isActive()) toast(t("disconnectFirst"));
       render();
     });
   });
@@ -730,6 +750,21 @@ function tunnelHtml(): string {
 // ---------- Logs ----------
 
 let logsTimer: number | undefined;
+
+function redactLog(text: string): string {
+  return text
+    .replace(/([A-Za-z0-9+/=_-]{32,})/g, (m) => (/^[0-9a-fA-F-]+$/.test(m) && m.length < 40 ? m : "•••"))
+    .replace(/(password|token|secret|key)\s*[:=]\s*\S+/gi, "$1=•••");
+}
+
+function visibleLogText(): string {
+  const q = state.logQuery.trim().toLowerCase();
+  return state.logs.entries
+    .filter((e) => (state.logs.tab === "all" || e.source === state.logs.tab)
+      && (!q || `${e.time} ${e.level} ${e.source} ${e.message}`.toLowerCase().includes(q)))
+    .map((e) => `${e.time} [${e.source}] ${e.level.toUpperCase()} ${redactLog(e.message)}`)
+    .join("\n");
+}
 
 function logLinesHtml(): string {
   const q = state.logQuery.trim().toLowerCase();
@@ -1134,6 +1169,7 @@ function foxyHtml(): string {
     <section class="card foxy-card">
       <div class="traffic-head">⚡ ${t("connectionWord")}</div>
       ${pickerRow("foxycountry", t("foxyCountry"), labelOf(COUNTRY(), getString("foxy_selected_country")), "foxy_selected_country", COUNTRY(), getString("foxy_selected_country"))}
+      <p class="warp-hint">${t("foxyFallback")}</p>
       ${infoRow(t("statusWord"), protocol() === "foxy" && isActive() ? statusText() : t("disconnected"))}
       ${infoRow(t("monthlyQuota"), t("showsAfterSignIn"))}
     </section>
@@ -1199,13 +1235,13 @@ function splitAppsHtml(): string {
   for (const p of selected) if (!known.has(p)) known.set(p, { name: p.split(/[\\/]/).pop() ?? p, path: p });
   const list = [...known.values()]
     .filter((a) => !query || a.name.toLowerCase().includes(query) || a.path.toLowerCase().includes(query))
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .sort((a, b) => Number(selected.includes(b.path)) - Number(selected.includes(a.path)) || a.name.localeCompare(b.name));
   const rows = list.map((a) => {
     const sel = selected.includes(a.path);
     return `<button class="row app-row" data-split-app="${esc(a.path)}" aria-pressed="${sel}">
       <span class="app-icon" aria-hidden="true">${esc((a.name[0] ?? "?").toUpperCase())}</span>
       <span class="row-main"><span class="row-title">${esc(a.name)}</span>
-      <span class="row-sub app-path">${esc(a.path)}</span></span>
+      <span class="row-sub app-path">${esc(a.path)}${sel && state.installedApps.length > 0 && !state.installedApps.some((x) => x.path === a.path) ? ` · ${t("staleApp")}` : ""}</span></span>
       ${sel ? `<span class="option-marker">${t("selected").toUpperCase()}</span>` : ""}
     </button>`;
   }).join("");
@@ -1220,6 +1256,7 @@ function splitAppsHtml(): string {
       placeholder="${esc(t("searchApps"))}" autocomplete="off"/>
     <div class="split-tools">
       <button class="btn-ghost" data-split-browse>${t("browseExe")}</button>
+      ${selected.length ? `<button class="btn-ghost" data-split-clear>${t("clearSelected")}</button>` : ""}
     </div>
     <div class="exit-row">
       <input class="field" id="split-path" placeholder="${esc(t("pathHint"))}" autocomplete="off" spellcheck="false"/>
@@ -1434,6 +1471,7 @@ function bindScreens(): void {
     const field = document.getElementById("exit-field") as HTMLInputElement | null;
     const raw = field?.value.trim() ?? "";
     if (!raw) { toast(t("pasteConfigFirst")); return; }
+    if (!/^(vless|vmess|trojan|ss|socks5?|hysteria2|hy2):\/\//i.test(raw)) { toast(t("invalidConfig")); return; }
     setSetting(`warp_exit_custom_${state.warpTransport}`, raw);
     setSetting(`warp_exit_mode_${state.warpTransport}`, "custom");
     toast(t("warpExitSaved"));
@@ -1495,12 +1533,16 @@ function bindScreens(): void {
     if (pos !== null) again?.setSelectionRange(pos, pos);
   });
   document.querySelector<HTMLElement>("[data-split-browse]")?.addEventListener("click", () => void browseExe());
+  document.querySelector<HTMLElement>("[data-split-clear]")?.addEventListener("click", () => {
+    setSetting("split_apps", "[]");
+    render();
+  });
   document.querySelector<HTMLElement>("[data-split-addpath]")?.addEventListener("click", () => {
     const field = document.getElementById("split-path") as HTMLInputElement | null;
     const raw = field?.value.trim() ?? "";
     if (!raw) return;
     if (!/\.exe$/i.test(raw)) { toast(t("invalidExePath")); return; }
-    setSetting("split_apps", JSON.stringify([...new Set([...splitApps(), raw])]));
+    setSetting("split_apps", JSON.stringify(splitApps().some((p) => p.toLowerCase() === raw.toLowerCase()) ? splitApps() : [...splitApps(), raw]));
     render();
   });
 }
@@ -1646,6 +1688,8 @@ function render(): void {
   if (current === "home") bindHome();
   if (current === "logs") startLogsTimer();
   if (current === "splitapps") void loadInstalledApps();
+  if (state.dialog) document.querySelector<HTMLElement>(".dialog [data-dialog-confirm]")?.focus();
+  else if (state.langPicker) document.querySelector<HTMLElement>(".lang-sheet .lang-row")?.focus();
 }
 
 function rerenderKeepScroll(): void {
@@ -1693,6 +1737,25 @@ function saveEditor(key: string): void {
     const n = Number(raw || "0");
     if (!Number.isInteger(n) || n < 0 || n > 65535) { toast(t("invalidPort")); return; }
     setSetting(key, n);
+  } else if (key === "psiphon_cdn_edge_ips") {
+    const bad = raw.split(/[,\s]+/).filter(Boolean).some((e) => !/^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/.test(e));
+    if (bad) { toast(t("invalidIpv4")); return; }
+    setSetting(key, raw);
+  } else if (key === "psiphon_cdn_sni_hostnames") {
+    const bad = raw.split(/[,\s]+/).filter(Boolean).some((e) => !/^[a-z0-9.*-]+\.[a-z]{2,}$/i.test(e));
+    if (bad) { toast(t("invalidDomain")); return; }
+    setSetting(key, raw);
+  } else if (key === "tor_manual_bridges") {
+    const bad = raw.split(/\n+/).map((l) => l.trim()).filter(Boolean)
+      .some((l) => !/^(obfs4|meek_lite|webtunnel|snowflake)\s+\S+/.test(l) && !/^(\[[0-9a-fA-F:]+\]|[0-9a-zA-Z.-]+):\d{1,5}(\s|$)/.test(l));
+    if (bad) { toast(t("invalidBridge")); return; }
+    setSetting(key, raw);
+  } else if (key === "dns_tunnel_domain") {
+    if (raw && !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(raw)) { toast(t("invalidDomain")); return; }
+    setSetting(key, raw);
+  } else if (key === "dns_tunnel_record") {
+    if (raw && !/^(TXT|NULL|CNAME|A|AAAA|MX|SRV)$/i.test(raw)) { toast(t("invalidValue")); return; }
+    setSetting(key, raw.toUpperCase());
   } else if (key === "manual_endpoint" || key === "manual_inner_endpoint") {
     if (raw && !ENDPOINT_RE.test(raw)) { toast(t("invalidEndpoint")); return; }
     setSetting(key, raw);
@@ -1706,13 +1769,15 @@ function saveEditor(key: string): void {
 
 function handlePick(group: string, value: string): void {
   if (group === "protocol") {
+    if (isActive()) { toast(t("disconnectFirst")); return; }
     setSetting("default_protocol", toCoreProtocol(value as ProtocolId));
     logEvent(`Connection mode set to ${value}`);
-    toast(isActive() ? t("disconnectFirst") : t("protocolSaved"));
+    toast(t("protocolSaved"));
     back();
     return;
   }
   if (group === "active_profile") {
+    if (isActive() && Number(value) !== activeProfile()) { toast(t("disconnectFirst")); state.openPicker = null; rerenderKeepScroll(); return; }
     setSetting("active_profile", Number(value));
     logEvent(`Switched to Profile ${"ABCD"[Number(value)]}`);
     toast(t("profileSwitched"));
@@ -1830,13 +1895,16 @@ async function handleAction(action: string): Promise<void> {
     case "telegram": toast(t("telegramNotSet")); return;
     case "github": window.open(GITHUB_URL, "_blank"); return;
     case "backup": {
-      const json = JSON.stringify(exportSettings(), null, 2);
+      const all = exportSettings();
+      for (const k of ["identity_stored", "sections_open", "auto_scan_done", "traffic_month_bytes", "traffic_month_key"]) delete all[k];
+      const json = JSON.stringify({ format: "minab-fum-vpn-settings", version: 1, settings: all }, null, 2);
       downloadText("minab-fum-vpn-settings-backup.json", json);
       const ok = await copyText(json);
       toast(ok ? t("backupCopied") : t("backupDownloaded"));
       return;
     }
     case "restore":
+      if (isActive()) { toast(t("disconnectFirst")); return; }
       state.dialog = { title: t("restoreSettings"), body: "", confirm: t("restoreSettings"), action: "restore", textarea: t("restorePasteHint") };
       render();
       return;
@@ -1868,7 +1936,20 @@ async function handleDialogConfirm(): Promise<void> {
     try {
       const parsed = JSON.parse(text) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("shape");
-      await replaceSettings(parsed as Record<string, string | number | boolean>);
+      const obj = parsed as Record<string, unknown>;
+      const wrapped = obj.format === "minab-fum-vpn-settings" && typeof obj.settings === "object" && obj.settings !== null;
+      const raw = (wrapped ? obj.settings : obj) as Record<string, unknown>;
+      const clean: Record<string, string | number | boolean | Record<string, boolean>> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (!/^(p[1-3]_)?[a-z][a-z0-9_]*$/.test(k)) continue;
+        if (["identity_stored"].includes(k)) continue;
+        if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") clean[k] = v;
+        else if (v && typeof v === "object" && !Array.isArray(v)
+          && Object.values(v as object).every((x) => typeof x === "boolean")) clean[k] = v as Record<string, boolean>;
+      }
+      if (Object.keys(clean).length === 0) throw new Error("empty");
+      await replaceSettings(clean);
+      if (wrapped) toast(t("backupVersion").replace("{v}", String(obj.version ?? 1)));
       state.dialog = null;
       applyAppearance();
       if (getBool("language_chosen")) setLang(getString("app_language") as Lang);
@@ -1962,6 +2043,9 @@ function bindCommon(): void {
       const n = Math.max(0, Math.min(max, Math.trunc(Number(field?.value ?? 0)) || 0));
       setSetting(key, n);
     };
+    const jmin = Math.max(0, Math.min(1024, Math.trunc(Number((document.getElementById("ed-obfuscation_jmin") as HTMLInputElement | null)?.value ?? 0)) || 0));
+    const jmax = Math.max(0, Math.min(1024, Math.trunc(Number((document.getElementById("ed-obfuscation_jmax") as HTMLInputElement | null)?.value ?? 0)) || 0));
+    if (jmax > 0 && jmin > jmax) { toast(t("jminJmax")); return; }
     clamp("obfuscation_jc", 10);
     clamp("obfuscation_jmin", 1024);
     clamp("obfuscation_jmax", 1024);
@@ -2017,19 +2101,15 @@ function bindCommon(): void {
     if (view) view.innerHTML = logLinesHtml();
   });
   document.querySelector<HTMLElement>("[data-log-export]")?.addEventListener("click", () => {
-    const text = state.logs.entries
-      .map((e) => `${e.time} [${e.source}] ${e.level.toUpperCase()} ${e.message}`)
-      .join("\n");
-    downloadText("minab-fum-vpn.log", text);
+    downloadText("minab-fum-vpn.log", visibleLogText());
+    toast(t("logRedactedNote"));
   });
   document.querySelectorAll<HTMLInputElement>('input.field[id^="ed-"]').forEach((el) =>
     el.addEventListener("keydown", (e) => {
       if (e.key === "Enter") saveEditor(el.id.slice(3));
     }));
   document.querySelector<HTMLElement>("[data-log-copy]")?.addEventListener("click", () => {
-    const text = state.logs.entries
-      .map((e) => `${e.time} [${e.source}] ${e.level.toUpperCase()} ${e.message}`)
-      .join("\n");
+    const text = visibleLogText();
     void copyText(text).then((ok) => {
       if (ok) toast(t("logCopied").replace("{n}", String(Math.round(text.length / 1024))));
     });
@@ -2147,6 +2227,10 @@ async function pollStatus(): Promise<void> {
     const { invoke } = await import("@tauri-apps/api/core");
     const prevState = state.status.state;
     state.status = await invoke<Status>("tunnel_status");
+    if (state.status.latencyMs != null && isActive()) {
+      state.latencyHistory.push(state.status.latencyMs);
+      if (state.latencyHistory.length > 24) state.latencyHistory.shift();
+    }
     accountTraffic(prevState);
     if (prevState !== state.status.state
         && ["connected", "degraded", "disconnected"].includes(state.status.state)) {

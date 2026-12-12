@@ -428,7 +428,7 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 4px; }
 
 /* Android clamps letter-spacing to 0 for fa/zh (joined script). */
-html[lang="fa"] * { letter-spacing: normal !important; }
+html[lang="fa"] *, html[lang="zh"] * { letter-spacing: normal !important; }
 
 /* ---------- phase 3a: traffic/dns/mtu/warp/foxy/split/donate/splash ---------- */
 .traffic-metric, .dns-card, .foxy-card, .donate-card, .warp-box { padding: 15px 18px; margin-bottom: 11px; }
@@ -530,3 +530,33 @@ html[lang="fa"] * { letter-spacing: normal !important; }
 .service-repair { margin-top: 10px; }
 .log-search { margin-bottom: 10px; }
 .exit-card { cursor: pointer; }
+
+/* ---------- batch E4: dial states, a11y, per-language fonts ---------- */
+html[lang="fa"] body { font-family: "Vazirmatn", Tahoma, "Segoe UI", sans-serif; }
+html[lang="zh"] body { font-family: "Noto Sans SC", "Microsoft YaHei", "Segoe UI", sans-serif; }
+html[lang="ru"] body { font-family: "Segoe UI", Tahoma, sans-serif; }
+.dial[data-state="connecting"] .progress { animation: dial-sweep 1.6s ease-in-out infinite; }
+@keyframes dial-sweep { 0% { stroke-dashoffset: 700; } 55% { stroke-dashoffset: 380; } 100% { stroke-dashoffset: 700; } }
+.dial[data-state="connected"]::before, .dial[data-state="connected"]::after {
+  content: ""; position: absolute; inset: 4%; border-radius: 50%;
+  border: 1.5px solid var(--connected); opacity: 0; pointer-events: none;
+  animation: dial-ripple 2.8s ease-out infinite;
+}
+.dial[data-state="connected"]::after { animation-delay: 1.4s; }
+@keyframes dial-ripple { 0% { transform: scale(0.92); opacity: 0.45; } 100% { transform: scale(1.08); opacity: 0; } }
+.dial[data-state="degraded"] .progress { stroke: var(--amber); }
+.dial[data-state="degraded"] .dial-shield { color: var(--amber); }
+.rail-cell:disabled, .slot-badge:disabled { opacity: 0.45; cursor: default; }
+.picker-body > * { animation: page-in 180ms ease-out both; }
+.picker-body > *:nth-child(2) { animation-delay: 25ms; }
+.picker-body > *:nth-child(3) { animation-delay: 50ms; }
+.picker-body > *:nth-child(4) { animation-delay: 75ms; }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}
+@media (max-width: 380px) {
+  .console { padding: 12px 12px 0; }
+  .page-scroll { padding: 14px 12px 24px; }
+  .metric-value { font-size: 17px; }
+}

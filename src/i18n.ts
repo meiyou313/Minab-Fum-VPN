@@ -418,6 +418,17 @@ const en = {
   killSwitchNotEnforced: "not enforced yet",
   invalidExePath: "Path must end in .exe",
   noNodesYet: "No nodes yet — connect with SHARD once to fetch them",
+  retry: "RETRY",
+  clearSelected: "Clear selected",
+  staleApp: "not found on this PC",
+  foxyFallback: "May fall back to another country if yours is unavailable",
+  invalidBridge: "Invalid bridge line",
+  invalidDomain: "Invalid domain",
+  invalidConfig: "Invalid config link",
+  invalidValue: "Invalid value",
+  jminJmax: "Jmin must not exceed Jmax",
+  backupVersion: "Backup version {v}",
+  logRedactedNote: "Secrets are redacted in copy/export",
 } as const;
 
 export type StringKey = keyof typeof en;
@@ -829,6 +840,17 @@ const fa: Record<StringKey, string> = {
   killSwitchNotEnforced: "هنوز اعمال نشده",
   invalidExePath: "مسیر باید به .exe ختم شود",
   noNodesYet: "هنوز نودی نیست — یک بار با SHARD وصل شوید تا گرفته شوند",
+  retry: "تلاش دوباره",
+  clearSelected: "پاک کردن انتخاب‌ها",
+  staleApp: "روی این رایانه پیدا نشد",
+  foxyFallback: "اگر کشور شما در دسترس نباشد ممکن است کشور دیگری انتخاب شود",
+  invalidBridge: "خط پل نامعتبر است",
+  invalidDomain: "دامنه نامعتبر است",
+  invalidConfig: "لینک کانفیگ نامعتبر است",
+  invalidValue: "مقدار نامعتبر است",
+  jminJmax: "Jmin نباید از Jmax بزرگ‌تر باشد",
+  backupVersion: "نسخه پشتیبان {v}",
+  logRedactedNote: "رمزها در کپی و خروجی پنهان می‌شوند",
 };
 
 const zh: Record<StringKey, string> = {
@@ -1238,6 +1260,17 @@ const zh: Record<StringKey, string> = {
   killSwitchNotEnforced: "尚未强制执行",
   invalidExePath: "路径必须以 .exe 结尾",
   noNodesYet: "暂无节点 — 先用 SHARD 连接一次以获取",
+  retry: "重试",
+  clearSelected: "清除所选",
+  staleApp: "在此电脑上未找到",
+  foxyFallback: "若所选国家不可用，可能改用其他国家",
+  invalidBridge: "网桥行无效",
+  invalidDomain: "域名无效",
+  invalidConfig: "配置链接无效",
+  invalidValue: "值无效",
+  jminJmax: "Jmin 不得大于 Jmax",
+  backupVersion: "备份版本 {v}",
+  logRedactedNote: "复制/导出时密钥会被隐藏",
 };
 
 const ru: Record<StringKey, string> = {
@@ -1647,6 +1680,17 @@ const ru: Record<StringKey, string> = {
   killSwitchNotEnforced: "пока не применяется",
   invalidExePath: "Путь должен оканчиваться на .exe",
   noNodesYet: "Узлов пока нет — подключитесь через SHARD один раз",
+  retry: "ПОВТОРИТЬ",
+  clearSelected: "Сбросить выбранные",
+  staleApp: "не найдено на этом ПК",
+  foxyFallback: "Если ваша страна недоступна, может быть выбрана другая",
+  invalidBridge: "Недопустимая строка моста",
+  invalidDomain: "Недопустимый домен",
+  invalidConfig: "Недопустимая ссылка конфигурации",
+  invalidValue: "Недопустимое значение",
+  jminJmax: "Jmin не должен превышать Jmax",
+  backupVersion: "Версия резервной копии {v}",
+  logRedactedNote: "Секреты скрываются при копировании/экспорте",
 };
 
 const tables: Record<Lang, Record<StringKey, string>> = { en, fa, zh, ru };

@@ -233,7 +233,10 @@ export async function replaceSettings(next: SettingsMap): Promise<void> {
 }
 
 export async function resetSettings(): Promise<void> {
-  store = { ...DEFAULTS };
+  // Android reset keeps the monthly traffic total (checklist §5).
+  const monthBytes = store.traffic_month_bytes;
+  const monthKey = store.traffic_month_key;
+  store = { ...DEFAULTS, traffic_month_bytes: monthBytes ?? 0, traffic_month_key: monthKey ?? "" };
   if (inTauri) {
     await invoke("reset_settings");
   } else {
