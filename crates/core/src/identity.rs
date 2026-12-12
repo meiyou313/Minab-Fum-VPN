@@ -127,6 +127,50 @@ pub const ALL_IDENTITY_FILES: [&str; 4] = [
     "aether-masque-secondary.toml",
 ];
 
+/// Validate/normalise an HTTP proxy endpoint for `AETHER_HTTP_PROXY`:
+/// accepts `host:port` or `http://host:port`, rejects credentials,
+/// paths and non-HTTP schemes (the engine proxy is plain HTTP
+/// CONNECT; embedding credentials would leak them into env/logs).
+pub fn normalize_http_proxy(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    let rest = if let Some(r) = s.strip_prefix("http://") {
+        r
+    } else if s.contains("://") {
+        return Err(format!(
+            "relay proxy must be an HTTP proxy (host:port), got: {raw}"
+        ));
+    } else {
+        s
+    };
+    if rest.contains('@') || rest.contains('/') || rest.contains(char::is_whitespace) {
+        return Err(format!(
+            "relay proxy must be plain host:port without credentials or path, got: {raw}"
+        ));
+    }
+    let (host, port) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| format!("relay proxy must be host:port, got: {raw}"))?;
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return Err(format!("relay proxy host is invalid: {raw}"));
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("relay proxy port is invalid: {raw}"))?;
+    if port == 0 {
+        return Err(format!("relay proxy port must not be 0: {raw}"));
+    }
+    if host.contains(':') {
+        Ok(format!("[{host}]:{port}"))
+    } else {
+        Ok(format!("{host}:{port}"))
+    }
+}
+
 /// Identity Vault provisioning strategy cards. Android semantics for
 /// Relay/SHARD are unconfirmed (parity checklist §1.11/§9); only the
 /// strategies this build can really execute map to engine env, the
@@ -167,23 +211,45 @@ impl IdentityStrategy {
     }
 
     /// Extra engine environment for a `--register` run under this
-    /// strategy, or an honest error when the strategy cannot run in
-    /// this build.
-    pub fn register_env(&self) -> Result<Vec<(String, String)>, String> {
+    /// strategy, or an honest error when the strategy cannot run.
+    /// `carrier_proxy` is the HTTP proxy (`host:port`) the
+    /// registration calls must go through: for Relay it is the
+    /// user-configured relay endpoint; for SHARD it is the local
+    /// HTTP→SOCKS bridge the service starts in front of the SHARD
+    /// node's SOCKS5 listener. The engine honours
+    /// `AETHER_HTTP_PROXY` for its registration calls.
+    pub fn register_env_with(
+        &self,
+        carrier_proxy: Option<&str>,
+    ) -> Result<Vec<(String, String)>, String> {
         match self {
             IdentityStrategy::Plain => Ok(Vec::new()),
             IdentityStrategy::Ech => Ok(vec![("AETHER_ECH".to_string(), "auto".to_string())]),
-            IdentityStrategy::Relay => Err(
-                "Relay provisioning is not available in this build: no relay endpoint is \
-                 configured. Pick Native Link or Quantum ECH, or import an identity."
-                    .to_string(),
-            ),
-            IdentityStrategy::Shard => Err(
-                "SHARD-carried provisioning is not available in this build yet. \
-                 Pick Native Link or Quantum ECH, or import an identity."
-                    .to_string(),
-            ),
+            IdentityStrategy::Relay | IdentityStrategy::Shard => {
+                let proxy = carrier_proxy
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| match self {
+                        IdentityStrategy::Relay => {
+                            "Relay provisioning needs a relay proxy endpoint \
+                             (set MINAB_FUM_RELAY_PROXY=host:port for the service). \
+                             Pick Native Link or Quantum ECH, or import an identity."
+                                .to_string()
+                        }
+                        _ => "SHARD-carried provisioning needs a live SHARD carrier; \
+                              none could be started. Pick Native Link or Quantum \
+                              ECH, or import an identity."
+                            .to_string(),
+                    })?;
+                let normalized = normalize_http_proxy(proxy)?;
+                Ok(vec![("AETHER_HTTP_PROXY".to_string(), normalized)])
+            }
         }
+    }
+
+    /// Back-compat: no carrier configured.
+    pub fn register_env(&self) -> Result<Vec<(String, String)>, String> {
+        self.register_env_with(None)
     }
 }
 
@@ -1621,6 +1687,30 @@ mod tests {
         );
         assert!(IdentityStrategy::Relay.register_env().is_err());
         assert!(IdentityStrategy::Shard.register_env().is_err());
+        // With a carrier proxy both map to AETHER_HTTP_PROXY.
+        assert_eq!(
+            IdentityStrategy::Relay
+                .register_env_with(Some("http://relay.example:8080"))
+                .unwrap(),
+            vec![(
+                "AETHER_HTTP_PROXY".to_string(),
+                "relay.example:8080".to_string()
+            )]
+        );
+        assert_eq!(
+            IdentityStrategy::Shard
+                .register_env_with(Some("127.0.0.1:18080"))
+                .unwrap()[0]
+                .1,
+            "127.0.0.1:18080"
+        );
+        assert!(IdentityStrategy::Relay
+            .register_env_with(Some("socks5://127.0.0.1:1080"))
+            .is_err());
+        assert!(normalize_http_proxy("user:pass@host:8080").is_err());
+        assert!(normalize_http_proxy("host:0").is_err());
+        assert!(normalize_http_proxy("host").is_err());
+        assert_eq!(normalize_http_proxy("[::1]:3128").unwrap(), "[::1]:3128");
     }
 
     #[test]

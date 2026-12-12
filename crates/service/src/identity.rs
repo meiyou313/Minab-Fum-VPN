@@ -54,10 +54,17 @@
 //! machine.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use minab_fum_core::config::{CoreConfig, Protocol};
+use minab_fum_core::shard::SHARD_SOCKS_PORT;
+use minab_fum_core::transport::{Transport, TransportState};
 
 use minab_fum_core::identity::{
     export_bundle, import_bundle, IdentityMethod, IdentityStrategy, WarpIdentity,
@@ -346,13 +353,254 @@ fn sync_store(dir: &Path, protector: &dyn Protector) -> Result<(), String> {
 /// in `--register` mode. Existing usable identities are kept (the
 /// engine never replaces a file that is already there); the result
 /// is verified from disk before success is reported.
+/// Parse an HTTP CONNECT request head; returns (host, port).
+fn parse_connect_head(head: &str) -> Option<(String, u16)> {
+    let line = head.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "CONNECT" {
+        return None;
+    }
+    let authority = parts.next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+/// SOCKS5 CONNECT request bytes for `host:port` (domain form).
+fn socks5_connect_request(host: &str, port: u16) -> Vec<u8> {
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    req.extend_from_slice(host.as_bytes());
+    req.extend_from_slice(&port.to_be_bytes());
+    req
+}
+
+fn bridge_one(mut client: TcpStream, socks_port: u16) {
+    let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 1024];
+    let head_end = loop {
+        match client.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if buf.len() > 16384 {
+                    return;
+                }
+            }
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let Some((host, port)) = parse_connect_head(&head) else {
+        let _ = client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n");
+        return;
+    };
+    let Ok(mut socks) = TcpStream::connect(("127.0.0.1", socks_port)) else {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+        return;
+    };
+    let _ = socks.set_read_timeout(Some(Duration::from_secs(30)));
+    // SOCKS5 greeting (no auth) + CONNECT.
+    if socks.write_all(&[0x05, 0x01, 0x00]).is_err() {
+        return;
+    }
+    let mut greet = [0u8; 2];
+    if socks.read_exact(&mut greet).is_err() || greet != [0x05, 0x00] {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+        return;
+    }
+    if socks
+        .write_all(&socks5_connect_request(&host, port))
+        .is_err()
+    {
+        return;
+    }
+    let mut reply = [0u8; 4];
+    if socks.read_exact(&mut reply).is_err() || reply[0] != 0x05 || reply[1] != 0x00 {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+        return;
+    }
+    // Consume bound-address tail per ATYP.
+    let tail = match reply[3] {
+        0x01 => 6,
+        0x03 => {
+            let mut len = [0u8; 1];
+            if socks.read_exact(&mut len).is_err() {
+                return;
+            }
+            len[0] as usize + 2
+        }
+        0x04 => 18,
+        _ => return,
+    };
+    let mut sink = vec![0u8; tail];
+    if socks.read_exact(&mut sink).is_err() {
+        return;
+    }
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .is_err()
+    {
+        return;
+    }
+    let _ = client.set_read_timeout(None);
+    let _ = socks.set_read_timeout(None);
+    let mut socks_clone = match socks.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut client_clone = match client.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let up = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut client_clone, &mut socks_clone);
+        let _ = socks_clone.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut socks, &mut client);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    let _ = up.join();
+}
+
+/// Local HTTP CONNECT → SOCKS5 bridge so the engine (HTTP proxy
+/// only) can register through a SOCKS carrier such as SHARD.
+pub struct HttpSocksBridge {
+    pub addr: String,
+    stop: Arc<AtomicBool>,
+    listener_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HttpSocksBridge {
+    pub fn start(socks_port: u16) -> Result<HttpSocksBridge, String> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("could not bind local HTTP→SOCKS bridge: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("bridge address unavailable: {e}"))?
+            .to_string();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("bridge listener setup failed: {e}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let listener_thread = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        std::thread::spawn(move || bridge_one(stream, socks_port));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(HttpSocksBridge {
+            addr,
+            stop,
+            listener_thread: Some(listener_thread),
+        })
+    }
+}
+
+impl Drop for HttpSocksBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.listener_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Carrier for Relay/SHARD provisioning. Holds the SHARD transport
+/// and bridge alive for the whole `--register` run.
+struct ProvisionCarrier {
+    proxy: String,
+    _bridge: Option<HttpSocksBridge>,
+    shard: Option<crate::shard_transport::ShardTransport>,
+}
+
+impl Drop for ProvisionCarrier {
+    fn drop(&mut self) {
+        if let Some(shard) = self.shard.as_mut() {
+            let _ = shard.stop();
+        }
+    }
+}
+
+fn start_carrier(strategy: IdentityStrategy) -> Result<Option<ProvisionCarrier>, String> {
+    match strategy {
+        IdentityStrategy::Plain | IdentityStrategy::Ech => Ok(None),
+        IdentityStrategy::Relay => {
+            let proxy = std::env::var("MINAB_FUM_RELAY_PROXY").unwrap_or_default();
+            // register_env_with validates; empty fails honestly there.
+            Ok(Some(ProvisionCarrier {
+                proxy,
+                _bridge: None,
+                shard: None,
+            }))
+        }
+        IdentityStrategy::Shard => {
+            let mut shard = crate::shard_transport::ShardTransport::new(
+                crate::shard_transport::ShardPaths::resolve(),
+            );
+            let mut config = CoreConfig::default();
+            config.protocol = Protocol::Shard;
+            shard
+                .start(&config)
+                .map_err(|e| format!("SHARD carrier could not start: {e}"))?;
+            // SHARD start is synchronous through the real-traffic
+            // probe; still verify Connected before registering.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let status = shard.poll_status();
+                match status.state {
+                    TransportState::Connected => break,
+                    TransportState::Failed | TransportState::Disconnected => {
+                        let msg = status.message.unwrap_or_default();
+                        let _ = shard.stop();
+                        return Err(format!(
+                            "SHARD carrier did not connect; no identity was created. {msg}"
+                        ));
+                    }
+                    _ if Instant::now() >= deadline => {
+                        let _ = shard.stop();
+                        return Err(
+                            "SHARD carrier timed out; no identity was created".to_string()
+                        );
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(250)),
+                }
+            }
+            let bridge = HttpSocksBridge::start(SHARD_SOCKS_PORT)?;
+            let proxy = bridge.addr.clone();
+            Ok(Some(ProvisionCarrier {
+                proxy,
+                _bridge: Some(bridge),
+                shard: Some(shard),
+            }))
+        }
+    }
+}
+
 pub fn provision_identity(
     dir: &Path,
     sidecar_exe: &Path,
     method: IdentityMethod,
     strategy: IdentityStrategy,
 ) -> Result<IdentityStatus, String> {
-    let extra_env = strategy.register_env()?;
+    // Carrier first: Relay/SHARD fail honestly before any sidecar
+    // spawn when no proxy/carrier can be provided. `_carrier` stays
+    // alive until the register run finishes.
+    let _carrier = start_carrier(strategy)?;
+    let extra_env =
+        strategy.register_env_with(_carrier.as_ref().map(|c| c.proxy.as_str()))?;
     ensure_identity_dir(dir)?;
     let before = identity_status(dir);
     if before.stored(method) {
@@ -900,6 +1148,18 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("Relay"), "got: {error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_head_and_socks_request() {
+        assert_eq!(
+            parse_connect_head("CONNECT api.cloudflareclient.com:443 HTTP/1.1\r\nHost: x\r\n"),
+            Some(("api.cloudflareclient.com".to_string(), 443))
+        );
+        assert_eq!(parse_connect_head("GET http://x/ HTTP/1.1"), None);
+        let req = socks5_connect_request("example.com", 443);
+        assert_eq!(&req[..5], &[0x05, 0x01, 0x00, 0x03, 11]);
+        assert_eq!(&req[req.len() - 2..], &[0x01, 0xbb]);
     }
 
     #[test]
