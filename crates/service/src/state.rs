@@ -17,6 +17,7 @@ use minab_fum_core::{
 };
 
 use crate::chain::ChainTransport;
+use crate::dns_tunnel_transport::{DnsTunnelPaths, DnsTunnelTransport, LanternTransport};
 use crate::foxy_transport::{FoxyPaths, FoxyTransport};
 use crate::shard_transport::{ShardPaths, ShardTransport};
 use crate::psiphon_transport::{PsiphonPaths, PsiphonTransport};
@@ -159,6 +160,10 @@ impl ServiceState {
             }
             Protocol::Foxy => Box::new(FoxyTransport::new(FoxyPaths::resolve())),
             Protocol::Shard => Box::new(ShardTransport::new(ShardPaths::resolve())),
+            Protocol::DnsTunnel => {
+                Box::new(DnsTunnelTransport::new(DnsTunnelPaths::resolve()))
+            }
+            Protocol::Lantern => Box::new(LanternTransport::new()),
             protocol => transport_for(protocol),
         };
         let result = transport.start(&config);

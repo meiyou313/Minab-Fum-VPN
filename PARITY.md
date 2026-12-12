@@ -27,8 +27,8 @@ final full audit passes. CI artifacts are development builds only.
 | WireGuard / MASQUE / WoW (Rust core) | §2.1–2.3 | 🟡 Phase 3b: engine vendored under third_party/ (aether+quiche @ bfb48bd, no patches), service supervisor spawns it with full AETHER_* env, SOCKS+data-plane readiness probe, log capture, crash restart, identity ACL; sidecar Windows build + runtime still unverified (CI job pending) |
 | Psiphon / Tor | §2.4–2.5 | 🟡 Phase 4a: Tor transport (Expert Bundle sidecars, AUTO ladder, manual bridges, exit country, chain) + Psiphon transport (fork ConsoleClient, ladder/CDN/region/chain config) implemented in service; binaries fetched/built in CI (pins fail-closed), Psiphon network material NOT bundled (licensing gate, docs/tor-psiphon.md); Windows runtime unverified |
 | Foxy / SHARD | §2.6–2.7 | 🟡 Phase 4b: pure protocol logic ported + unit tests (Foxy FxA crypto/Hawk/PKCE, Guardian, server list, TLS split, SOCKS policy/health; SHARD share-link parsers, health ranking, probe ladder, Xray JSON) and service transports (SHARD race+winner launch; Foxy prerequisite gating, no fake sign-in). Pending: Foxy sign-in/control/data plane, Xray fork packaging, subscription fetchers, SmartSplit measurement; ownership/licence decisions in docs/foxy-shard.md |
-| Lantern (README only upstream) | §2.8 | ⚪ engine decision needed |
-| DNS tunnels ×11 (README only upstream) | §3 | ⚪ engines to source/build |
+| Lantern (README only upstream) | §2.8 | 🟡 Phase 5: settings model + Lantern settings section + transport skeleton (headless/radiance sidecar route, SOCKS 1826); engine not installed, production-network access is a terms/permission gate (docs/dns-tunnels.md) |
+| DNS tunnels ×11 (README only upstream) | §3 | 🟡 Phase 5: engines researched (3 lineages: Master/Storm/Cotten MIT, DNSTT/VayDNS CC0, Soar Apache-2.0; NoizDNS standalone licence unverified — gated); method/settings model + config generation + honest transport gating + DNS tunnel screen (4 languages). Pending: CI engine builds, supervisor spawn/probe, SSH chaining, Soar wrapper. Every method needs an operator-run server (delegated domain + key); none bundled |
 | Windows service: Wintun, routes, DNS, kill switch, split tunnel | §4 | 🟡 Phase 2: IPC protocol + service state machine + route/kill-switch/split logic & design; Windows executors not yet implemented |
 | Profiles, identity, secure storage, backup | §5 | 🟡 Phase 2: 4-profile settings store + clipboard backup/restore; identity/DPAPI pending |
 | Stats, logs, updater | §6 | 🟡 Phase 3a: log buffer + Logs screen + update-check UI (GitHub releases API, Later/Update dialog, browser download); live stats pending engine |
@@ -57,5 +57,5 @@ final full audit passes. CI artifacts are development builds only.
 3a. Remaining UI screens (Traffic/DNS/MTU/Warp/Foxy/Split/Donate, splash, language picker, update check) ✅
 3b. **Engine vendored + sidecar supervision + tun-bridge skeleton + Wintun licence verified** ← current; next: sidecar Windows CI build spike, Wintun/routes/DNS/kill-switch executors, WireGuard/MASQUE/WoW live
 4. **Psiphon + Tor + chains (4a), Foxy + SHARD logic (4b)** ← current; next: engines live (sidecar packaging, sign-in, fetchers), scanner/MTU/identity/profiles
-5. Lantern + DNS tunnels; remaining screens; full 4-language string table
+5. **Lantern + DNS tunnels (research, model, UI, gating)** ← current; next: engine CI builds + supervision, SSH chaining, remaining screens
 6. Full parity audit, Windows 10/11 testing, installers, first public release

@@ -184,7 +184,22 @@ fn default_settings() -> Map<String, Value> {
         "tor_exit_region": "auto",
         "shard_custom_cf_ip": "",
         "smart_split_enabled": false,
-        "split_mode": "all"
+        "split_mode": "all",
+        "dns_tunnel_method": "stormdns",
+        "dns_tunnel_domain": "",
+        "dns_tunnel_key": "",
+        "dns_tunnel_resolvers": "",
+        "dns_tunnel_transport": "udp",
+        "dns_tunnel_encryption": 1,
+        "dns_tunnel_qname": 0,
+        "dns_tunnel_rate": 0,
+        "dns_tunnel_record": "",
+        "dns_tunnel_ssh_host": "",
+        "dns_tunnel_ssh_port": 22,
+        "dns_tunnel_ssh_user": "",
+        "lantern_country": "auto",
+        "lantern_pro": false,
+        "lantern_smart": true
     });
     match value {
         Value::Object(map) => map,

@@ -17,7 +17,7 @@ const APP_VERSION = "0.1.0"; // keep in sync with src-tauri/tauri.conf.json
 const GITHUB_URL = "https://github.com/meiyou313/Minab-Fum-VPN";
 
 type ProtocolId = "wireguard" | "masque" | "wow" | "psiphon" | "tor" | "foxy" | "shard";
-type Screen = "home" | "mode" | "scanner" | "settings" | "tunnel" | "logs" | "traffic" | "dns" | "mtu" | "warp" | "foxy" | "split" | "splitapps" | "donate";
+type Screen = "home" | "mode" | "scanner" | "settings" | "tunnel" | "logs" | "traffic" | "dns" | "mtu" | "warp" | "foxy" | "split" | "splitapps" | "donate" | "dnstunnel";
 
 // Settings store the Android coreName (WoW = "gool", checklist §8);
 // the UI id stays "wow".
@@ -461,6 +461,7 @@ function settingsHtml(): string {
       navRow("nav:mtu", "MTU", undefined, getBool("mtu_automatic_scan") ? t("autoScan") : (MTU_METHODS.some((m) => getNumber(m.key) > 0) ? t("customWord") : t("defaultWord"))) +
       navRow("nav:warp", t("warpSetting")) +
       navRow("nav:foxy", t("foxySetting")) +
+      navRow("nav:dnstunnel", t("dnsTunnel"), t("dnsTunnelNeedServer"), DNS_TUNNEL_METHODS.find((m) => m.id === getString("dns_tunnel_method"))?.label) +
       toggleRow("lan_sharing", t("shareLan"), t("shareLanSub")) +
       navRow("nav:mode", t("connectionMode"), undefined, PROTOCOLS.find((p) => p.id === protocol())?.modeLabel) +
       navRow("nav:tunnel", t("tunnelControls")) +
@@ -489,6 +490,11 @@ function settingsHtml(): string {
       editorRow("shardip", t("customCfIp"), "shard_custom_cf_ip", { sub: t("customCfIpSub"), placeholder: "203.0.113.10", applyLabel: t("apply") }) +
       toggleRow("smart_split_enabled", t("smartSplitRow")) +
       navRow("notyet", t("remeasure")))}
+
+    ${section("lantern", t("secLantern"),
+      pickerRow("lanterncountry", t("lanternCountry"), labelOf(COUNTRY(), getString("lantern_country")), "lantern_country", COUNTRY(), getString("lantern_country"), t("lanternSub")) +
+      toggleRow("lantern_pro", t("lanternPro")) +
+      toggleRow("lantern_smart", t("lanternSmart")))}
 
     ${section("appearance", t("secAppearance"),
       pickerRow("theme", t("theme"), labelOf(themeOptions, getString("theme_mode")), "theme_mode", themeOptions, getString("theme_mode")) +
@@ -762,6 +768,59 @@ async function dnsRealFetch(): Promise<void> {
     }
   }
   status.textContent = parts.join(" · ");
+}
+
+
+// ---------- DNS tunnel (phase 5; README-only upstream) ----------
+
+const DNS_TUNNEL_METHODS: { id: string; label: string; ssh: boolean; master: boolean }[] = [
+  { id: "stormdns", label: "StormDNS", ssh: false, master: true },
+  { id: "masterdns", label: "MasterDNS", ssh: false, master: true },
+  { id: "cottendns", label: "CottenDNS", ssh: false, master: true },
+  { id: "soar", label: "Soar", ssh: false, master: false },
+  { id: "soar_ssh", label: "Soar + SSH", ssh: true, master: false },
+  { id: "dnstt", label: "DNSTT", ssh: false, master: false },
+  { id: "dnstt_ssh", label: "DNSTT + SSH", ssh: true, master: false },
+  { id: "vaydns", label: "VayDNS", ssh: false, master: false },
+  { id: "vaydns_ssh", label: "VayDNS + SSH", ssh: true, master: false },
+  { id: "noizdns", label: "NoizDNS", ssh: false, master: false },
+  { id: "noizdns_ssh", label: "NoizDNS + SSH", ssh: true, master: false },
+];
+
+function dnsTunnelHtml(): string {
+  const method = DNS_TUNNEL_METHODS.find((m) => m.id === getString("dns_tunnel_method")) ?? DNS_TUNNEL_METHODS[0];
+  const methodOptions: Option[] = DNS_TUNNEL_METHODS.map((m) => ({ value: m.id, label: m.label }));
+  const transportOptions: Option[] = [
+    { value: "udp", label: "UDP" }, { value: "tcp", label: "TCP" },
+    { value: "doh", label: "DoH" }, { value: "dot", label: "DoT" },
+  ];
+  const encryptionOptions: Option[] = [
+    { value: "0", label: "None" }, { value: "1", label: "XOR" },
+    { value: "2", label: "ChaCha20" }, { value: "3", label: "AES-128-GCM" },
+    { value: "4", label: "AES-192-GCM" }, { value: "5", label: "AES-256-GCM" },
+  ];
+  return `<div class="page"><div class="page-scroll">
+    ${pageHead(t("dnsTunnel"), t("dnsTunnelSub"))}
+    <div class="card rows-card">
+      ${pickerRow("dnstmethod", t("dnsTunnelMethod"), method.label, "dns_tunnel_method", methodOptions, method.id)}
+      ${editorRow("dnstdomain", t("dnsTunnelDomain"), "dns_tunnel_domain", { placeholder: t("dnsTunnelDomainHint") })}
+      ${editorRow("dnstkey", t("dnsTunnelKey"), "dns_tunnel_key", { placeholder: t("dnsTunnelKeyHint") })}
+      ${editorRow("dnstresolvers", t("dnsTunnelResolvers"), "dns_tunnel_resolvers", { multiline: true, placeholder: t("dnsTunnelResolversHint") })}
+      ${pickerRow("dnsttransport", t("dnsTunnelTransport"), labelOf(transportOptions, getString("dns_tunnel_transport")), "dns_tunnel_transport", transportOptions, getString("dns_tunnel_transport"))}
+      ${method.master ? pickerRow("dnstencryption", t("dnsTunnelEncryption"), labelOf(encryptionOptions, String(getNumber("dns_tunnel_encryption"))), "dns_tunnel_encryption", encryptionOptions, String(getNumber("dns_tunnel_encryption"))) : ""}
+    </div>
+    <div class="card rows-card">
+      ${editorRow("dnstqname", t("dnsTunnelQname"), "dns_tunnel_qname")}
+      ${editorRow("dnstrate", t("dnsTunnelRate"), "dns_tunnel_rate")}
+      ${editorRow("dnstrecord", t("dnsTunnelRecord"), "dns_tunnel_record", { placeholder: "TXT" })}
+    </div>
+    ${method.ssh ? `<div class="card rows-card">
+      ${editorRow("dnstsshhost", t("dnsTunnelSshHost"), "dns_tunnel_ssh_host", { placeholder: "203.0.113.10" })}
+      ${editorRow("dnstsshport", t("dnsTunnelSshPort"), "dns_tunnel_ssh_port")}
+      ${editorRow("dnstsshuser", t("dnsTunnelSshUser"), "dns_tunnel_ssh_user")}
+    </div>` : ""}
+    <p class="page-foot">${t("dnsTunnelNeedServer")}</p>
+  </div></div>`;
 }
 
 // ---------- MTU ----------
@@ -1301,6 +1360,7 @@ function render(): void {
     : current === "split" ? splitHtml()
     : current === "splitapps" ? splitAppsHtml()
     : current === "donate" ? donateHtml()
+    : current === "dnstunnel" ? dnsTunnelHtml()
     : logsHtml();
   app.innerHTML = `<div class="screen${state.anim === "enter" ? " page-enter" : ""}">${body}</div>${dialogHtml()}${splashHtml()}${langPickerHtml()}`;
   state.anim = "";
@@ -1354,6 +1414,10 @@ function saveEditor(key: string): void {
     state.openPicker = null;
     rerenderKeepScroll();
     return;
+  } else if (["dns_tunnel_qname", "dns_tunnel_rate", "dns_tunnel_ssh_port"].includes(key)) {
+    const n = Number(raw || "0");
+    if (!Number.isInteger(n) || n < 0 || n > 65535) { toast(t("invalidPort")); return; }
+    setSetting(key, n);
   } else if (key === "manual_endpoint" || key === "manual_inner_endpoint") {
     if (raw && !ENDPOINT_RE.test(raw)) { toast(t("invalidEndpoint")); return; }
     setSetting(key, raw);
@@ -1390,6 +1454,8 @@ function handlePick(group: string, value: string): void {
     state.openPicker = null;
     if (value === "all") { render(); } else { nav("splitapps"); }
     return;
+  } else if (group === "dns_tunnel_encryption") {
+    setSetting(group, Number(value));
   } else if (group === "wireguard_verification") {
     setSetting("wireguard_data_check", value === "strict");
   } else {

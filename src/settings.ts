@@ -103,6 +103,21 @@ export const DEFAULTS: SettingsMap = {
   foxy_selected_country: "auto",
   foxy_tls_split_mode: "OFF",
   foxy_multiplex_streams: 32,
+  dns_tunnel_method: "stormdns",
+  dns_tunnel_domain: "",
+  dns_tunnel_key: "",
+  dns_tunnel_resolvers: "",
+  dns_tunnel_transport: "udp",
+  dns_tunnel_encryption: 1,
+  dns_tunnel_qname: 0,
+  dns_tunnel_rate: 0,
+  dns_tunnel_record: "",
+  dns_tunnel_ssh_host: "",
+  dns_tunnel_ssh_port: 22,
+  dns_tunnel_ssh_user: "",
+  lantern_country: "auto",
+  lantern_pro: false,
+  lantern_smart: true,
 };
 
 const LS_KEY = "minab-fum-vpn-settings";

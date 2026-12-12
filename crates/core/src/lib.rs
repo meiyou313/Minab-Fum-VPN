@@ -9,6 +9,8 @@
 //! aether integration plan.
 
 pub mod config;
+pub mod dns_tunnel;
+pub mod lantern;
 pub mod foxy;
 pub mod shard;
 pub mod psiphon;

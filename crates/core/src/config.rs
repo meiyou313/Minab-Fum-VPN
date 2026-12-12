@@ -12,7 +12,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::dns_tunnel::DnsTunnelSettings;
 use crate::foxy::FoxySettings;
+use crate::lantern::LanternSettings;
 use crate::psiphon::PsiphonSettings;
 use crate::shard::ShardSettings;
 use crate::tor::TorSettings;
@@ -53,10 +55,14 @@ pub enum Protocol {
     Foxy,
     Shard,
     Lantern,
+    /// DNS-tunnel family (11 README methods; settings carry the
+    /// concrete method). Not an Android rail row; entered from
+    /// the DNS tunnel screen.
+    DnsTunnel,
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 8] = [
+    pub const ALL: [Protocol; 9] = [
         Protocol::Masque,
         Protocol::WireGuard,
         Protocol::Wow,
@@ -65,6 +71,7 @@ impl Protocol {
         Protocol::Foxy,
         Protocol::Shard,
         Protocol::Lantern,
+        Protocol::DnsTunnel,
     ];
 
     /// Name the aether engine / Android preferences use for this method
@@ -79,6 +86,7 @@ impl Protocol {
             Protocol::Foxy => "foxy",
             Protocol::Shard => "shard",
             Protocol::Lantern => "lantern",
+            Protocol::DnsTunnel => "dns_tunnel",
         }
     }
 
@@ -96,6 +104,7 @@ impl Protocol {
             "foxy" => Some(Protocol::Foxy),
             "shard" => Some(Protocol::Shard),
             "lantern" => Some(Protocol::Lantern),
+            "dns_tunnel" | "dnstunnel" | "dns-tunnel" => Some(Protocol::DnsTunnel),
             _ => None,
         }
     }
@@ -112,6 +121,8 @@ impl Protocol {
             Protocol::Foxy => 1400,
             Protocol::Shard => 1500,
             Protocol::Lantern => 1500,
+            // DNS tunnels carry small frames; TUN MTU stays modest.
+            Protocol::DnsTunnel => 1280,
         }
     }
 
@@ -260,6 +271,7 @@ pub struct MtuSettings {
     pub foxy: Option<u16>,
     pub shard: Option<u16>,
     pub lantern: Option<u16>,
+    pub dns_tunnel: Option<u16>,
 }
 
 impl MtuSettings {
@@ -273,6 +285,7 @@ impl MtuSettings {
             Protocol::Foxy => self.foxy,
             Protocol::Shard => self.shard,
             Protocol::Lantern => self.lantern,
+            Protocol::DnsTunnel => self.dns_tunnel,
         };
         chosen.unwrap_or_else(|| protocol.default_mtu())
     }
@@ -384,6 +397,10 @@ pub struct CoreConfig {
     pub foxy: FoxySettings,
     /// SHARD settings (custom CF IP, SmartSplit).
     pub shard: ShardSettings,
+    /// DNS-tunnel settings (11 README methods; docs/dns-tunnels.md).
+    pub dns_tunnel: DnsTunnelSettings,
+    /// Lantern settings (README-only upstream).
+    pub lantern: LanternSettings,
     /// Smart split: route only blocked destinations through the tunnel
     /// (Android smart-split / route-direct lists).
     pub smart_split: bool,
@@ -435,6 +452,8 @@ impl Default for CoreConfig {
             psiphon: PsiphonSettings::default(),
             foxy: FoxySettings::default(),
             shard: ShardSettings::default(),
+            dns_tunnel: DnsTunnelSettings::default(),
+            lantern: LanternSettings::default(),
             smart_split: false,
             route_direct: Vec::new(),
             route_block: Vec::new(),
@@ -514,6 +533,8 @@ impl CoreConfig {
                 return Err("DNS resolver entries must not be empty".to_string());
             }
         }
+        self.dns_tunnel.validate()?;
+        self.lantern.validate()?;
         if self.protocol == Protocol::Tor {
             self.tor.validate()?;
             if self.tunnel_mode == TunnelMode::Socks {

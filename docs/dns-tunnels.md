@@ -1,0 +1,131 @@
+# DNS tunnels + Lantern — engines, licences, integration (phase 5)
+
+Upstream MSN-GUARD lists Lantern and 11 DNS-tunnel methods in its
+README only; no Android code exists for them (parity-checklist
+§2.8–2.9). The user wants them complete anyway. Research checked
+2026-12-12 against upstream repos. **No method has a free public
+server model**: every DNS tunnel needs an operator-run server — a
+domain with a delegated subdomain (NS record + glue A/AAAA) to a
+VPS reachable on UDP/53 (some also TCP/53) — plus key material the
+operator shares. The app bundles no domains, keys, or resolvers
+beyond engine defaults, and the transport refuses to start
+without domain + key (honest `NotImplemented`, never fake).
+
+## Three lineages, eleven labels
+
+| Method | Upstream | Licence | Client shape | Credential |
+|---|---|---|---|---|
+| MasterDNS | github.com/masterking32/MasterDnsVPN | MIT | Go `cmd/client`, TOML + resolvers file, local SOCKS5 :18000 | shared encryption key + method |
+| StormDNS | github.com/nullroute1970/StormDNS | MIT lineage (NOASSERTION on GitHub; keep full LICENSE) | Go, TOML, SOCKS5/TCP | shared key |
+| CottenDNS | github.com/TaJirax/cottenDNS | MIT lineage | Go, TOML presets, SOCKS5; server also DoT/DoH ingress | shared key |
+| Soar | github.com/getlantern/soar (+ soar-rs) | Apache-2.0 | Go client **library** (no upstream client binary) + `soar-server` | server Ed25519 public key |
+| DNSTT | bamsoftware.com/software/dnstt (David Fifield) | Public domain / CC0-1.0 | Go `dnstt-client`, TCP forward, no built-in proxy | Noise public key hex |
+| VayDNS | github.com/net2share/vaydns | CC0-1.0 | Go client + embeddable library; `-dnstt-compat` | Noise public key hex |
+| NoizDNS | ⚠ no standalone repo verified; submodule inside github.com/anonvector/SlipNet | ⚠ unverified standalone (SlipNet AGPL-3.0) | embedded in SlipNet; server via SlipGate | Noise public key hex |
+| +SSH variants | pattern, not an engine (SlipNet docs) | SSH library licence | SSH dynamic forward through the tunnel | SSH host/user (+ key) |
+
+Lineage: MasterDnsVPN → StormDNS → CottenDNS (Cotten server stays
+compatible with Master/Storm clients). DNSTT → VayDNS (wire
+changed, compat mode exists) and DNSTT → NoizDNS (DPI-evading
+encoding/stealth, per SlipNet). Soar is original (Lantern team),
+multi-resolver, pre-release v0.2.x — protocol may change, client
+and server versions must match.
+
+## Integration plan
+
+1. **Master family** (Storm/Master/Cotten): sidecar `.exe` built
+   in CI from pinned upstream Go source (Windows is first-class
+   upstream), driven by generated `client_config.toml` +
+   `client_resolvers.txt` (`crates/core/src/dns_tunnel.rs`),
+   local SOCKS5 on 1824 into the TUN bridge. One codebase could
+   serve all three labels (Cotten compatibility), but ship each
+   label's own pinned engine to avoid silent protocol drift.
+2. **dnstt family** (DNSTT/VayDNS/NoizDNS): sidecar argv
+   (`-udp resolver:53 -pubkey HEX domain 127.0.0.1:1824`) or
+   VayDNS library embedding. These forward TCP only — pair with
+   SSH (+SSH variants) or a server-side SOCKS for general use.
+   NoizDNS: **do not vendor** until the submodule origin/licence
+   is inspected; label exists in UI/settings, transport reports
+   the gate honestly.
+3. **Soar**: embed the Go library in a small Go sidecar we build
+   (or evaluate soar-rs), wrapping `DialContext` with a SOCKS5
+   front on 1824. Server defaults allow only public :80/:443;
+   Soar+SSH needs `-allow-private -allow-ports 22,80,443`, which
+   exposes private addresses to anyone with the public key —
+   surface that trade-off in UI/docs.
+4. **+SSH**: SSH dynamic forward (SOCKS on 1825) through the
+   tunnel endpoint; key-based auth only, host-key pinning,
+   passwords never stored in settings.
+5. **Connected** only after a real data-plane probe through the
+   tunnel SOCKS (same rule as every transport).
+
+Security notes: Master-family shared key is one static secret for
+all clients of a server (compromise = total; anyone with
+domain+key can use the server). DNSTT/VayDNS/Soar public keys
+authenticate the server, not the client — anyone with domain+key
+can use the server unless SSH auth gates it. WhiteDNS app code is
+source-available proprietary and SlipNet is AGPL-3.0: vendor only
+upstream engines, keep notices, copy no app code/branding.
+
+## Lantern
+
+Two generations must not be confused (research 2026-12-12):
+
+- **Current (v9+, now v11.x):** Flutter app + Go `lantern-core` +
+  **radiance** backend (github.com/getlantern/radiance, GPL-3.0,
+  sing-box/lantern-box, TUN). Radiance documents a SOCKS-inbound
+  mode (`RADIANCE_USE_SOCKS_PROXY=true`,
+  `RADIANCE_SOCKS_ADDRESS=host:port`) replacing its TUN — the
+  credible sidecar path to today's network — but publishes **no
+  prebuilt releases**, so we build `lanternd`+`lantern` from Go
+  source in CI (Windows service/named-pipe IPC documented;
+  foreground + custom `--data-path` avoids colliding with an
+  official install). SOCKS-mode routing semantics (Smart Routing
+  vs full tunnel) and headless Pro login are unverified: spike
+  required.
+- **Legacy (pre-v9):** flashlight core + lantern-headless-client
+  (GPL-3.0) with ready Windows binaries and documented
+  `start --http-proxy-addr --socks-proxy-addr` flags; compatibility
+  with the current network is **unverified** — test candidate only.
+- **Own servers:** lantern-box (GPL-3.0) explicitly encourages
+  operators to run their own servers and hand users configs; that
+  avoids consuming Lantern's fleet but means we host exits.
+- **Licence/ToS gates:** radiance/lantern/lantern-box/headless are
+  **GPL-3.0** (publish sidecar corresponding source; separate
+  process over SOCKS/CLI is the cleanest structure). Lantern's
+  service Terms grant personal, non-commercial use, reserve
+  trademarks, and allow discretionary termination; no clause
+  expressly authorises third-party clients. Written permission
+  from Brave New Software Project is the safe route before
+  redistributing a client that uses Lantern's network; otherwise
+  user-enabled optional component or own-server mode. No Lantern
+  account material bundled; Pro sign-in tokens DPAPI-protected.
+- Settings model: `crates/core/src/lantern.rs` (radiance env +
+  legacy headless argv); transport skeleton in
+  `crates/service/src/dns_tunnel_transport.rs`.
+
+## Implemented in phase 5
+
+- `crates/core/src/dns_tunnel.rs`: 11-method enum, settings model,
+  domain/resolver validation, Master-lineage TOML + resolvers
+  generation, dnstt-lineage argv, prerequisite reporting, tests.
+- `crates/core/src/lantern.rs`: settings + headless argv, tests.
+- `Protocol::DnsTunnel` + `CoreConfig.dns_tunnel` / `.lantern`.
+- Service transports with honest gating (missing material /
+  missing engine / supervision-not-built are distinct messages).
+- UI: DNS tunnel screen (method picker, domain/key/resolvers,
+  transport, encryption for Master family, advanced QNAME/rate/
+  record-type, SSH fields for +SSH) + Lantern settings section,
+  i18n fa/en/zh/ru, persisted settings.
+
+## Not yet / decisions
+
+- Engine sidecar builds in CI (Go toolchain, pinned commits +
+  hashes, licence notices) and supervisor spawn/probe wiring.
+- Soar sidecar wrapper; NoizDNS licence inspection.
+- SSH chaining implementation (key storage, host-key pin UX).
+- Lantern: radiance Windows build spike (SOCKS mode, routing
+  semantics, Pro login) + network-access/permission decision.
+- Server-material UX: profile import links (`stormdns://` etc.)
+  if desired; project-operated servers are a product decision,
+  not assumed.

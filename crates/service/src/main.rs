@@ -16,6 +16,7 @@
 //! every tunnel engine (Connect returns `NotImplemented`).
 
 mod chain;
+mod dns_tunnel_transport;
 mod foxy_transport;
 mod shard_transport;
 mod identity;
