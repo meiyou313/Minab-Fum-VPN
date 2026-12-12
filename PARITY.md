@@ -60,11 +60,11 @@ final full audit passes. CI artifacts are development builds only.
 5. **Lantern + DNS tunnels (research, model, UI, gating)** ← current; next: engine CI builds + supervision, SSH chaining, remaining screens
 6. **Windows executors (pipe ACL, Wintun loader, IP Helper routes/DNS, WFP kill switch, SCM, smoltcp bridge)** ✅
 7. **Connect orchestration + counters + recovery + split WFP + identity/DPAPI + packaging scripts (Wintun/Tor pins, aether build, staging, NSIS hooks)** ← current; next: CI workflow wiring (cargo test, sidecar builds, staging before tauri build), endpoint-capture fix, Windows 10/11 testing
-8. **Final audit done 2026-12-12** (docs/final-audit.md): 189 items =
-   94 done / 77 partial / 18 missing-or-blocked. Audit fixes landed:
-   dial/tray connect wiring via settings projection, autostart Run
-   key, pinned Xray fetch + Psiphon fork pin, embedded Vazirmatn,
-   endpoint bypass from engine logs, MTU auto-scan. CI run #26 green
-   (NSIS 16.08 MiB + MSI 23.82 MiB artifact). Next: Windows 10/11
-   testing + decision gates (Psiphon/SHARD/Foxy/Lantern/signing),
-   then first public release.
+8. **Final recount 2026-12-12** (docs/final-audit.md, after
+   parallel batches A–E, wired-end-to-end standard): 189 items =
+   **105 done / 74 partial / 10 missing**. Missing fell because
+   §9 risks are mitigated-but-open; several UI-only rows were
+   downgraded to partial (settings never projected to service).
+   Next: fix projection/wiring gaps, Windows 10/11 testing +
+   decision gates (Psiphon/SHARD/Foxy/Lantern/signing), then
+   first public release. No release yet.

@@ -1,4 +1,4 @@
-# Final audit — 2026-12-12 (CI run #26 green)
+# Final audit — 2026-12-12 (recount after parallel batches A–E)
 
 Method: every one of the 189 parity-checklist items was checked
 against the code in this repo. **Done** = code complete (Windows
@@ -10,39 +10,39 @@ runtime still unverified — no real Windows 10/11 test yet).
 
 | Section | Items | Done | Partial | Missing |
 | --- | ---: | ---: | ---: | ---: |
-| Discrepancies | 4 | 0 | 4 | 0 |
+| Discrepancies | 4 | 1 | 2 | 1 |
 | 1.1 Launch | 3 | 2 | 1 | 0 |
-| 1.2 Home | 12 | 9 | 3 | 0 |
+| 1.2 Home | 12 | 10 | 2 | 0 |
 | 1.3 Mode | 2 | 2 | 0 | 0 |
 | 1.4 Scanner | 4 | 4 | 0 | 0 |
-| 1.5 Settings | 10 | 8 | 2 | 0 |
-| 1.6 Tunnel controls | 5 | 4 | 1 | 0 |
-| 1.7 Logs | 6 | 3 | 3 | 0 |
+| 1.5 Settings | 10 | 6 | 4 | 0 |
+| 1.6 Tunnel controls | 5 | 2 | 3 | 0 |
+| 1.7 Logs | 6 | 2 | 3 | 1 |
 | 1.8 Traffic | 1 | 0 | 1 | 0 |
-| 1.9 DNS | 4 | 4 | 0 | 0 |
-| 1.10 MTU | 3 | 3 | 0 | 0 |
-| 1.11 Warp Setting | 3 | 0 | 3 | 0 |
-| 1.12 Foxy screen | 6 | 0 | 4 | 2 |
+| 1.9 DNS | 4 | 3 | 1 | 0 |
+| 1.10 MTU | 3 | 1 | 2 | 0 |
+| 1.11 Warp Setting | 3 | 1 | 2 | 0 |
+| 1.12 Foxy screen | 6 | 2 | 3 | 1 |
 | 1.13 Split | 3 | 2 | 1 | 0 |
-| 1.14 Donate | 1 | 1 | 0 | 0 |
-| 1.15 System surfaces | 7 | 3 | 3 | 1 |
-| 2.1 WireGuard | 5 | 3 | 2 | 0 |
+| 1.14 Donate | 1 | 0 | 1 | 0 |
+| 1.15 System surfaces | 7 | 5 | 1 | 1 |
+| 2.1 WireGuard | 5 | 4 | 1 | 0 |
 | 2.2 MASQUE | 4 | 3 | 1 | 0 |
 | 2.3 WoW | 1 | 1 | 0 | 0 |
 | 2.4 Psiphon | 5 | 0 | 4 | 1 |
-| 2.5 Tor | 6 | 4 | 2 | 0 |
-| 2.6 Foxy | 4 | 0 | 2 | 2 |
-| 2.7 SHARD | 6 | 1 | 3 | 2 |
+| 2.5 Tor | 6 | 5 | 1 | 0 |
+| 2.6 Foxy | 4 | 2 | 1 | 1 |
+| 2.7 SHARD | 6 | 2 | 4 | 0 |
 | 2.8 Lantern | 1 | 0 | 1 | 0 |
-| 2.9 Auto behaviours | 4 | 2 | 1 | 1 |
-| 3 DNS tunnels ×11 | 12 | 3 | 7 | 2 |
-| 4 Tunnel/routing core | 14 | 9 | 4 | 1 |
-| 5 Profiles/identity | 7 | 5 | 2 | 0 |
+| 2.9 Auto behaviours | 4 | 2 | 2 | 0 |
+| 3 DNS tunnels ×11 | 12 | 5 | 5 | 2 |
+| 4 Tunnel/routing core | 14 | 8 | 6 | 0 |
+| 5 Profiles/identity | 7 | 4 | 3 | 0 |
 | 6 Stats/logs/updater | 4 | 3 | 1 | 0 |
 | 7 Appearance/language | 8 | 6 | 2 | 0 |
 | 8 Settings schema | 19 | 17 | 2 | 0 |
-| 9 Unknowns/risks | 15 | 0 | 8 | 7 |
-| **Total** | **189** | **101** | **69** | **19** |
+| 9 Unknowns/risks | 15 | 0 | 13 | 2 |
+| **Total** | **189** | **105** | **74** | **10** |
 
 ## Audit findings fixed in this pass
 
@@ -170,3 +170,71 @@ kept off the node; credential configs deleted after use;
 Remaining SHARD partials: settings UI for import/subscription,
 real-delay tester wiring, TUN-bridge UDP/DNS semantics, Windows
 runtime verification. Counts above not re-audited in this batch.
+
+
+## Final recount (2026-12-12, after parallel batches A–E)
+
+**105 done / 74 partial / 10 missing** of 189 (table above).
+Method stricter than the first audit: an item counts done only if
+wired end-to-end — a polished UI row whose setting never reaches
+the service is partial. That downgraded several previously-done
+items (iran_bypass, TUN-engine picker, advanced obfuscation,
+gateway-cache clear, MTU auto-scan-before-connect, warp-exit,
+logs Core tab, DNS three-list layout, donate cards, backup secret
+keys, restore validation), offsetting real gains from batches A–E
+(live home/traffic/logs/scanner, tray/notifications/autostart/
+updater, Tor front 1821, chain matrix, Foxy sign-in + h2, SHARD
+user nodes + parallel race + watchdog, DNS engine argv + SSH
+pinning, Lantern hardening, Wintun Authenticode, DNS cache flush,
+NotifyRouteChange2, kill-switch edge cases, identity relay/SHARD,
+417 i18n keys × 4). Missing fell 19→10 mainly because §9 risks
+are now mitigated-but-open (partial), not resolved. The batch-A
+claim of ~112 done is not supported under this standard.
+
+### Remaining partial/missing by blocker
+
+**Code (fixable here, mostly small wiring):** settings projection
+gaps (iran_bypass, tun_engine, obfuscation Jc/Jmin/Jmax/I1/I2 +
+retries, warp_exit custom-exit execution + chain modes,
+mtu_automatic_scan pre-connect); gateway-cache clear misdirected
+(app dir vs service `*-lastconn.toml`, unused IPC); logs Core tab
+never merged from service ring + no Log Key export (missing);
+traffic headline/month single-source; DNS three-list layout;
+Foxy screen signed-in/quota/country-ping state; dial connecting %;
+SHARD settings UI for user import/subscription + manual update,
+AnyTLS, SmartSplit full geo set, real-delay service wiring;
+Psiphon live region merge + remembered rung/outer ladder use;
+Tor verify budget + non-DNS UDP; Foxy UDP ASSOCIATE, upstream
+proxy, redial watchdog, mapdns; Lantern Pro sign-in + exit
+country; health probe generate_204 across transports + chain
+restart recovery; DNS +SSH key provisioning/fingerprint UI;
+Share-over-LAN firewall rule/address; custom DNS DoT/DoH front;
+backup secret-key exclusion + restore format validation;
+foxy_mtu key + transient-key persistence; AI Mode surface
+(missing); legacy Foxy email/code sign-in (missing).
+
+**Windows test:** everything counted done is still runtime-
+unverified — install/uninstall/UAC/service, Wintun/routes/DNS
+rollback, WFP kill switch + split, sleep/network recovery,
+every protocol/chain live, DNS leak, MSI hooks, tray/toasts,
+Foxy WebView2 sign-in, MTU DF-ping, LAN firewall behaviour.
+
+**User decision:** Psiphon network terms (permission / own-server
+/ accept risk — its 1 missing), SHARD node ownership, Foxy ToS,
+Lantern permission vs opt-in, code signing (SmartScreen),
+donate addresses + Telegram channel, TUN-engine picker honesty
+vs parity, backup Android cross-compat, auto-connect adoption,
+operator DNS-tunnel servers offered or not, final brand artwork.
+
+**Licence:** NoizDNS + NoizDNS+SSH (2 missing, origin/licence
+unverified, deliberately not fetched); Fastly challenge solver
+deliberately not ported (1 missing, anti-bot circumvention);
+SHARD geo dataset licence; Lantern radiance GPL-3.0 source
+offer if opt-in build ships; Noto Sans SC subset licence.
+
+**Accepted deviation:** Android TV/leanback entry (1 missing,
+no Windows equivalent). §9 still missing: Android source only
+sampled, AI Mode unmapped.
+
+Release rule stands: no public release until blockers resolve
+and Windows testing passes.
