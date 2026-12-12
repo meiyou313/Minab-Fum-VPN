@@ -3,8 +3,11 @@
 **Device-wide Windows VPN for difficult networks — a complete Windows port of [MSN-GUARD](https://github.com/mbm110/MSN-GUARD).**
 
 > 🚧 **Status: in development, not yet released.** There is no public release yet.
-> The first release will be published only after full feature parity with the
-> Android app and a final audit. CI artifacts are development builds for testing.
+> Windows CI is green (installers build with service + sidecars) and the final
+> parity audit is recorded in [docs/final-audit.md](docs/final-audit.md)
+> (189 items: 94 done / 77 partial / 18 missing-or-blocked). The first release
+> waits on real Windows 10/11 testing and the decision gates listed there.
+> CI artifacts are development builds for testing.
 
 **فارسی:** میناب فام وی‌پی‌ان نسخهٔ ویندوز برنامهٔ MSN-GUARD است و با هدف انتقال کامل
 همهٔ قابلیت‌های نسخهٔ اندروید و رابط کاربری موبه‌مو مشابه آن ساخته می‌شود.
