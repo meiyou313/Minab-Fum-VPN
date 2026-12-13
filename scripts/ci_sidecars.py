@@ -7,13 +7,14 @@ everything. Parent workflow (browser-edited) only needs:
     python scripts/ci_sidecars.py --service-exe target/release/minab-fum-service.exe
 
 Fail-closed for required payloads (service/aether/wintun/tor/
-lyrebird/xray). Psiphon is attempted but its script is a
+lyrebird/xray/lantern). Psiphon is attempted but its script is a
 fail-closed gate, so a refusal is recorded in the manifest as
-MISSING, not hidden. Lantern is OPT-IN ONLY (permission gate,
-docs/dns-tunnels.md): it is not even attempted unless
---include-lantern (or --require-lantern, which implies it) is
-passed, so default installers never bundle it. The radiance build
-needs Go >= the pinned go.mod version (1.26.10) on PATH.
+MISSING, not hidden. Lantern is bundled in the standard installer
+(user decision 2026-12-13, docs/decisions.md): it is always built
+and required (--skip-lantern exists only for local smoke builds and
+must not be used for release CI). The radiance build needs
+Go >= the pinned go.mod version (1.26.10) on PATH — the workflow
+must set up Go before this step.
 """
 import argparse
 import pathlib
@@ -39,11 +40,12 @@ def main() -> int:
     ap.add_argument("--service-exe", required=True)
     ap.add_argument("--require-psiphon", action="store_true")
     ap.add_argument("--require-lantern", action="store_true",
-                    help="build+require Lantern (implies --include-lantern; "
-                         "only after the permission decision)")
+                    help="deprecated no-op: Lantern is always built+required")
     ap.add_argument("--include-lantern", action="store_true",
-                    help="opt-in: build the Lantern radiance sidecars "
-                         "(permission gate, docs/dns-tunnels.md)")
+                    help="deprecated no-op: Lantern is bundled by default")
+    ap.add_argument("--skip-lantern", action="store_true",
+                    help="local smoke builds only: skip Lantern "
+                         "(never for release CI)")
     args = ap.parse_args()
     py = sys.executable
     sidecars = ROOT / "target" / "sidecars"
@@ -69,15 +71,14 @@ def main() -> int:
         args.require_psiphon,
     )
     lantern_ok = False
-    if args.include_lantern or args.require_lantern:
-        lantern_ok = run(
-            [py, "scripts/build_lantern.py", "--opt-in",
-             "--out", str(engines)],
-            args.require_lantern,
-        )
+    if args.skip_lantern:
+        print("lantern: SKIPPED via --skip-lantern (local smoke only; "
+              "standard installer must bundle it)")
     else:
-        print("lantern: skipped (opt-in only; --include-lantern after "
-              "the permission decision in docs/dns-tunnels.md)")
+        lantern_ok = run(
+            [py, "scripts/build_lantern.py", "--out", str(engines)],
+            True,
+        )
 
     require = ["tor", "lyrebird", "xray", "masterdns", "stormdns",
                "cottendns", "dnstt", "vaydns", "soar"]

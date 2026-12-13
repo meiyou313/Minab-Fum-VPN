@@ -19,10 +19,15 @@ irreversible for the user.
 - **Foxy**: sign-in only with the user's own Firefox account;
   Mozilla's terms apply and access may be limited/blocked. No
   bundled account, no Fastly challenge solver.
-- **Lantern**: not in the default installer. The build is opt-in
-  (`scripts/build_lantern.py --opt-in`, CI `--include-lantern`);
-  GPL-3.0 source-offer obligations and Lantern's terms apply to
-  anyone enabling it.
+- **Lantern**: **bundled in the standard installer** — user
+  decision 2026-12-13 («پس میشه اضافش کنی؟»), overriding the
+  earlier opt-in default. `scripts/ci_sidecars.py` always builds
+  and requires `lanternd`/`lantern-cli` (staging payloads are
+  required-by-default); GPL-3.0 licence + SOURCE + provenance
+  manifest ship beside the binaries. The honest ToS/risk notice
+  (`riskLantern`) stays in the UI: Lantern's terms grant personal,
+  non-commercial use with no third-party-client clause, so access
+  may be limited by Lantern.
 
 ## SHARD — user nodes by default
 

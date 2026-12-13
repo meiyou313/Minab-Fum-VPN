@@ -81,8 +81,9 @@ The user delegated all decisions; safest defaults are wired in:
 - **Psiphon/Foxy/Lantern**: present but optional/user-enabled, with
   honest ToS/risk notices in the UI (fa/en/zh/ru). No bundled
   credentials or Psiphon server entries; Foxy sign-in only with the
-  user's own Firefox account; Lantern excluded from the default
-  installer (opt-in build only).
+  user's own Firefox account; Lantern bundled in the standard
+  installer since 2026-12-13 at the user's explicit request
+  (docs/decisions.md), ToS notice kept in UI.
 - **SHARD nodes**: user-supplied import/subscription by default;
   public pool only behind the explicit `shard_public_pool_opt_in`
   toggle (default off, warning shown, enforced in the service).
@@ -148,7 +149,7 @@ user decisions (Psiphon/SHARD/Foxy/Lantern/signing).
 
 ## Batch E2 Lantern hardening (2026-12-12)
 
-Lantern stays **partial** (permission decision + opt-in Windows
+Lantern stays **partial** (Windows
 spike + Pro sign-in outstanding; counts unchanged). Code-completable
 partials landed: transport split to
 `crates/service/src/lantern_transport.rs` (re-exported for existing
@@ -163,7 +164,9 @@ downgrade) + exit-country normalisation; `scripts/build_lantern.py`
 toolchain check, fail-closed pinned-tree verification (env keys,
 CLI flags, Makefile TAGS, GPL-3.0 text, go.mod), pinned-build
 `common.Version` stamp, SHA-256 provenance manifest, `--self-test`.
-Opt-in gate unchanged: default installers contain no Lantern.
+Opt-in gate then unchanged; superseded 2026-12-13: Lantern is
+bundled in the standard installer (ci_sidecars always builds +
+requires it, staging payloads required-by-default).
 
 ## Batch E2-SHARD (2026-12-12, local)
 
@@ -229,7 +232,7 @@ Foxy WebView2 sign-in, MTU DF-ping, LAN firewall behaviour.
 
 **User decision:** Psiphon network terms (permission / own-server
 / accept risk — its 1 missing), SHARD node ownership, Foxy ToS,
-Lantern permission vs opt-in, code signing (SmartScreen),
+code signing (SmartScreen),
 donate addresses + Telegram channel, TUN-engine picker honesty
 vs parity, backup Android cross-compat, auto-connect adoption,
 operator DNS-tunnel servers offered or not, final brand artwork.
@@ -238,7 +241,8 @@ operator DNS-tunnel servers offered or not, final brand artwork.
 unverified, deliberately not fetched); Fastly challenge solver
 deliberately not ported (1 missing, anti-bot circumvention);
 SHARD geo dataset licence; Lantern radiance GPL-3.0 source
-offer if opt-in build ships; Noto Sans SC subset licence.
+offer (bundled since 2026-12-13: licence/SOURCE/manifest ship
+beside the binaries); Noto Sans SC subset licence.
 
 **Accepted deviation:** Android TV/leanback entry (1 missing,
 no Windows equivalent). §9 still missing: Android source only

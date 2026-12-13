@@ -28,7 +28,9 @@ Install: run `Minab Fum VPN_0.1.0_x64-setup.exe` (or the MSI) and accept
 the Administrator prompt — the VPN service needs it. Windows 10/11 x64.
 
 Notes: DNS-tunnel methods need your own server (delegated domain + key);
-nothing is bundled. The installer is unsigned, so SmartScreen may warn
+nothing is bundled. Lantern is included in the installer; Lantern's
+service terms apply to use of its network and access may be limited
+by Lantern. The installer is unsigned, so SmartScreen may warn
 ("More info" → "Run anyway") — see docs/signing-options.md.
 
 ## فارسی
@@ -55,5 +57,7 @@ A تا D، تونل تفکیکی، کنترل DNS، Kill Switch، مانیتور
 ویندوز ۱۰/۱۱ نسخه ۶۴ بیتی.
 
 نکته‌ها: روش‌های تونل DNS به سرور اختصاصی خودتان نیاز دارند (دامنه
-واگذارشده + کلید) و سرور آماده‌ای همراهشان نیست. نصب‌کننده امضا نشده
-است، پس ممکن است SmartScreen هشدار بدهد («More info» ← «Run anyway»).
+واگذارشده + کلید) و سرور آماده‌ای همراهشان نیست. Lantern داخل
+نصب‌کننده هست؛ شرایط استفاده از شبکه Lantern برقرار است و ممکن است
+دسترسی از طرف Lantern محدود شود. نصب‌کننده امضا نشده است، پس ممکن
+است SmartScreen هشدار بدهد («More info» ← «Run anyway»).

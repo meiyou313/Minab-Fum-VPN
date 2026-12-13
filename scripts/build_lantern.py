@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
 r"""Build the Lantern radiance sidecars (getlantern/radiance, GPL-3.0).
 
-OPT-IN ONLY — permission gate (docs/dns-tunnels.md §Lantern):
-radiance code is GPL-3.0, but Lantern's service Terms grant personal,
-non-commercial use with no trademark rights and no clause expressly
-authorising third-party clients. Bundling a client that uses
-Lantern's production network is therefore a permission decision
-(written permission from Brave New Software Project, or a deliberate
-user-enabled-optional-component decision), NOT a default. This script
-refuses to build unless the caller passes --opt-in (or sets
-MINAB_FUM_LANTERN_OPT_IN=1), and scripts/ci_sidecars.py only calls it
-under --include-lantern / --require-lantern. Default installers do
-not contain Lantern.
+BUNDLED BY DEFAULT — user decision 2026-12-13 (docs/decisions.md):
+the user explicitly asked for Lantern in the standard installer, as
+in the upstream source. radiance code is GPL-3.0; Lantern's service
+Terms grant personal, non-commercial use with no trademark rights
+and no clause expressly authorising third-party clients, so the
+honest ToS/risk notice stays in the UI (riskLantern) and access may
+be limited by Lantern. scripts/ci_sidecars.py always builds and
+requires these sidecars; --opt-in is accepted as a deprecated no-op.
 
 Build facts verified 2026-12-12 against the pinned tree (plain-text
-review; the build itself is verified by the opt-in CI run):
+review; the build itself is verified by CI):
 - No prebuilt radiance releases; build from Go source. go.mod at the
   pin requires Go 1.26.10 — CI must set up that toolchain first.
 - The daemon is ./cmd/lanternd and the IPC CLI is ./cmd/lantern
@@ -41,11 +38,10 @@ review; the build itself is verified by the opt-in CI run):
   file presence (env keys, CLI smart-routing flag, Makefile TAGS,
   GPL-3.0 licence text, go.mod version), `common.Version` is
   stamped with a pinned-build identifier instead of upstream's
-  `dev` default (config-API acceptance still needs the opt-in
-  Windows spike), and a SHA-256 manifest ships beside the
+  `dev` default (config-API acceptance still needs the Windows
+  spike), and a SHA-256 manifest ships beside the
   binaries. `--self-test` runs the pure parsing checks with no
-  network and no build; it does not bypass the opt-in gate, which
-  still guards every actual build.
+  network and no build.
 """
 import argparse
 import hashlib
@@ -111,7 +107,9 @@ def parse_makefile_tags(text):
 
 
 def opt_in_ok(flag, env):
-    return bool(flag) or env.get("MINAB_FUM_LANTERN_OPT_IN") == "1"
+    # Deprecated: Lantern is bundled by default (user decision
+    # 2026-12-13); the gate no longer refuses any build.
+    return True
 
 
 def ldflags():
@@ -264,8 +262,7 @@ def build_one(work, out, exe_name, package, tags, required, env):
 
 
 def self_test() -> int:
-    """Pure parsing/gate checks; no network, no build, no opt-in
-    needed because nothing is built or bundled."""
+    """Pure parsing checks; no network, no build."""
     assert parse_go_version("go version go1.26.10 windows/amd64") == (1, 26, 10)
     assert parse_go_version("go1.25.0") == (1, 25, 0)
     assert parse_go_version("no version here") is None
@@ -276,16 +273,13 @@ def self_test() -> int:
     assert parse_makefile_tags("TAGS := with_gvisor\n") == {"with_gvisor"}
     assert parse_makefile_tags("OTHER=1\n") is None
     assert opt_in_ok(True, {})
-    assert opt_in_ok(False, {"MINAB_FUM_LANTERN_OPT_IN": "1"})
-    assert not opt_in_ok(False, {})
-    assert not opt_in_ok(False, {"MINAB_FUM_LANTERN_OPT_IN": "yes"})
+    assert opt_in_ok(False, {})  # bundled by default since 2026-12-13
     flags = ldflags()
     assert "common.Commit=" + PINNED_COMMIT[:7] in flags
     assert "common.Version=0.0.0-pinned." + PINNED_COMMIT[:7] in flags
     # The daemon tag set is upstream Makefile TAGS + novpn only.
     assert DAEMON_TAGS.split(",")[0] == "novpn"
-    print("build_lantern self-test ok (no build performed; the "
-          "opt-in gate still guards every build)")
+    print("build_lantern self-test ok (no build performed)")
     return 0
 
 
@@ -295,8 +289,8 @@ def main() -> int:
     ap.add_argument("--work", default="target/lantern-src")
     ap.add_argument(
         "--opt-in", action="store_true",
-        help="acknowledge the Lantern network-access permission gate "
-             "(docs/dns-tunnels.md); without it this script refuses")
+        help="deprecated no-op: Lantern is bundled by default "
+             "(user decision 2026-12-13, docs/decisions.md)")
     ap.add_argument(
         "--self-test", action="store_true",
         help="run pure parsing/gate checks only (no network, no build)")
@@ -305,13 +299,6 @@ def main() -> int:
         return self_test()
     if not args.out:
         ap.error("--out is required unless --self-test")
-    if not opt_in_ok(args.opt_in, os.environ):
-        print("build_lantern: refusing — Lantern is opt-in only. "
-              "Bundling a client for Lantern's production network "
-              "needs the permission decision in docs/dns-tunnels.md; "
-              "pass --opt-in only once that decision is recorded.",
-              file=sys.stderr)
-        return 2
     if not PINNED_COMMIT:
         print("build_lantern: PINNED_COMMIT empty — refusing to build "
               "unreviewed Lantern code", file=sys.stderr)
@@ -332,10 +319,10 @@ def main() -> int:
                   "", CLI_REQUIRED_STRINGS, env),
     ]
     # Provenance manifest beside the binaries: exactly what was
-    # built, from what pin, with what hashes (opt-in acknowledged).
+    # built, from what pin, with what hashes.
     manifest = {
         "component": "lantern-radiance",
-        "opt_in": True,
+        "bundled_by_default": True,
         "repo": REPO,
         "pinned_commit": PINNED_COMMIT,
         "daemon_tags": DAEMON_TAGS,
@@ -360,7 +347,7 @@ def main() -> int:
         "Built from source by scripts/build_lantern.py; corresponding "
         "source is the pinned upstream tree above.\n",
         encoding="utf-8")
-    print("lantern sidecars built (opt-in); stage with "
+    print("lantern sidecars built; stage with "
           "stage_packaging.py --require lanternd,lantern-cli")
     return 0
 

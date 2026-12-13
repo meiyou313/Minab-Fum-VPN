@@ -173,12 +173,13 @@ Two generations must not be confused (research 2026-12-12):
   redistributing a client that uses Lantern's network; otherwise
   user-enabled optional component or own-server mode. No Lantern
   account material bundled; Pro sign-in tokens DPAPI-protected.
-- **Opt-in gate (implemented):** `scripts/build_lantern.py` refuses
-  without `--opt-in`; `scripts/ci_sidecars.py` only attempts it
-  under `--include-lantern`/`--require-lantern`; staging payloads
-  `lanternd`/`lantern-cli` are optional. Default installers contain
-  no Lantern. Recording the permission decision = enabling that
-  flag in the release build.
+- **Bundled by default (2026-12-13):** user explicitly asked for
+  Lantern in the standard installer. `scripts/build_lantern.py`
+  builds unconditionally (`--opt-in` is a deprecated no-op);
+  `scripts/ci_sidecars.py` always builds + requires it
+  (`--skip-lantern` is local-smoke only); staging payloads
+  `lanternd`/`lantern-cli` are required-by-default. The ToS risk
+  above stands and the UI notice (`riskLantern`) remains.
 - Settings/supervisor contract: `crates/core/src/lantern.rs`
   (incl. the pure `start_gate` classification: Pro refusal,
   missing engine, and partial radiance installs — daemon without
@@ -242,8 +243,8 @@ deletes stale optional sidecars before rebuilding them.
   in CI, argv wired); NoizDNS licence inspection.
 - SSH key provisioning + fingerprint-pin UI (transport pinning
   implemented; see +SSH above).
-- Lantern: permission decision (opt-in flag above), then opt-in CI
-  build (Go 1.26.10) + Windows run spike: novpn SOCKS semantics,
+- Lantern: CI build (Go 1.26.10; workflow must set up Go) +
+  Windows run spike: novpn SOCKS semantics,
   smart-routing, pinned-`Version` config acceptance,
   official-install pipe collision (preflight implemented, live
   behaviour unverified), Pro login. Exit-country selection stays

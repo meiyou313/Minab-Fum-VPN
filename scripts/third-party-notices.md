@@ -65,14 +65,16 @@ that library; the upstream licence text ships beside it as
 `engines/soar-licence.txt`. The Lantern team does not endorse
 this product.
 
-## Lantern radiance (`engines/lanternd.exe`, `engines/lantern.exe`, opt-in only)
+## Lantern radiance (`engines/lanternd.exe`, `engines/lantern.exe`)
 
 Lantern radiance, GPL-3.0 (https://github.com/getlantern/radiance,
 pinned commit in `engines/radiance-SOURCE.txt`; licence text in
-`engines/radiance-licence.txt`). NOT present in default builds: it
-is only included in opt-in builds after the Lantern network-access
-permission decision (docs/dns-tunnels.md). Lantern is a trademark of
-its owner; no endorsement is claimed.
+`engines/radiance-licence.txt`; build provenance in
+`engines/radiance-manifest.json`). Bundled in the standard
+installer since 2026-12-13 at the user's explicit request
+(docs/decisions.md); Lantern's service terms still apply to use of
+its network. Lantern is a trademark of its owner; no endorsement
+is claimed.
 
 ## Fonts and other assets
 

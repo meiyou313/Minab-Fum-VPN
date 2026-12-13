@@ -17,7 +17,7 @@ the service resolves its sidecars:
       tor/geoip, tor/geoip6
       xray/xray.exe             SHARD sidecar (fetch_xray.py, pinned)
       engines/*.exe             DNS-tunnel clients + lanternd/lantern
-                            (Lantern, opt-in only — not in default builds)
+                            (Lantern bundled by default since 2026-12-13)
       THIRD-PARTY-NOTICES.md    licence notices (scripts/third-party-notices.md)
       PACKAGING-MANIFEST.txt    what was staged / what is missing
 
@@ -56,8 +56,8 @@ PAYLOADS = {
     "tor": ("tor/tor.exe", False),
     "lyrebird": ("tor/pluggable_transports/lyrebird.exe", False),
     "xray": ("xray/xray.exe", False),
-    "lanternd": ("engines/lanternd.exe", False),
-    "lantern-cli": ("engines/lantern.exe", False),
+    "lanternd": ("engines/lanternd.exe", True),
+    "lantern-cli": ("engines/lantern.exe", True),
     "lantern-headless": ("engines/lantern-headless.exe", False),
     "masterdns": ("engines/masterdns-client.exe", False),
     "stormdns": ("engines/stormdns-client.exe", False),
@@ -194,6 +194,7 @@ def main() -> int:
             if licence.is_file() and (
                 any(tag in lower for tag in ("licence", "license", "notice", "copying"))
                 or lower.endswith("-source.txt")
+                or lower == "radiance-manifest.json"
             ):
                 stage_file(licence, staging / "engines" / licence.name)
                 manifest.append(f"PRESENT engines/{licence.name} (licence)")
