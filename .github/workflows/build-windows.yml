@@ -67,11 +67,11 @@ jobs:
         uses: ilammy/setup-nasm@v1
 
       - name: Set up Go
-              uses: actions/setup-go@v5
-                      with:
-                                go-version: '1.26.10'
-                                
-                                - name: Build and stage sidecars
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.10'
+
+      - name: Build and stage sidecars
         run: python scripts/ci_sidecars.py --service-exe target/release/minab-fum-service.exe
 
       - name: Build Tauri app (NSIS + MSI installers)
