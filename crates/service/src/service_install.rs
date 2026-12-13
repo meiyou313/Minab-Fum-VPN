@@ -80,13 +80,16 @@ mod win {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_SERVICE_ALREADY_RUNNING, HANDLE,
+    };
     use windows_sys::Win32::System::Services::{
         ChangeServiceConfig2W, CloseServiceHandle, ControlService,
         CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
-        QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION,
-        SERVICE_DESCRIPTIONW, SERVICE_FAILURE_ACTIONSW, SERVICE_STATUS,
-        SERVICE_TABLE_ENTRYW, SetServiceStatus, StartServiceCtrlDispatcherW,
+        QueryServiceStatus, RegisterServiceCtrlHandlerExW, StartServiceW,
+        SC_ACTION, SERVICE_DESCRIPTIONW, SERVICE_FAILURE_ACTIONSW,
+        SERVICE_STATUS, SERVICE_TABLE_ENTRYW, SetServiceStatus,
+        StartServiceCtrlDispatcherW,
     };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, SetEvent, WaitForSingleObject,
@@ -233,6 +236,26 @@ mod win {
         };
         if ok == 0 {
             notes.push(last_error("set service failure actions"));
+        }
+
+        // Start the service immediately so "Install / repair service"
+        // in the app makes it usable right away without a reboot.
+        let started = unsafe { StartServiceW(service.0, 0, std::ptr::null()) };
+        if started == 0 {
+            let code = unsafe { GetLastError() };
+            if code != ERROR_SERVICE_ALREADY_RUNNING {
+                notes.push(format!("start service: Win32 error {code}"));
+            }
+        } else {
+            for _ in 0..25 {
+                let mut current: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+                if unsafe { QueryServiceStatus(service.0, &mut current) } != 0
+                    && current.dwCurrentState == SERVICE_RUNNING
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
 
         Ok(format!(

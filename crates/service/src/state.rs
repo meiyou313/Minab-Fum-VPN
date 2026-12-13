@@ -11,6 +11,8 @@
 //! Sequence + rollback + limits: docs/connect-orchestration.md.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minab_fum_core::logs::{LogFilter, LogLevel, LogRing, SOURCE_CORE, SOURCE_SERVICE};
@@ -38,8 +40,8 @@ use crate::killswitch::{
 use crate::netwatch::{decide, restart_action, NetWatcher, RecoveryAction};
 use crate::orchestration::{
     bridge_socks_addr, connect_wait_timeout, dns_servers_for, local_ipv4_addrs,
-    manual_endpoint_ip, select_tun_ipv4, wait_for_transport, BridgeHandle,
-    RateTracker, TUN_IPV6,
+    manual_endpoint_ip, select_tun_ipv4, wait_for_transport,
+    wait_for_transport_cancellable, BridgeHandle, RateTracker, TUN_IPV6,
 };
 use crate::psiphon_transport::{PsiphonPaths, PsiphonTransport};
 use crate::routes::{RoutePlan, RouteTransaction};
@@ -147,6 +149,8 @@ pub struct ServiceState {
     last_counter_down: u64,
     last_counter_up: u64,
     counters_primed: bool,
+    connect_generation: u64,
+    connect_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for ServiceState {
@@ -200,6 +204,8 @@ impl ServiceState {
             last_counter_down: 0,
             last_counter_up: 0,
             counters_primed: false,
+            connect_generation: 0,
+            connect_cancel: None,
         };
         // Restore persisted kill-switch intent (desired only;
         // enforcement re-arms via recover_kill_switch in service
@@ -546,6 +552,304 @@ impl ServiceState {
             Protocol::Lantern => Box::new(LanternTransport::new()),
             protocol => transport_for(protocol),
         }
+    }
+
+    pub fn start_connect_async(
+        state: &Arc<Mutex<Self>>,
+        config: CoreConfig,
+    ) -> Response {
+        let (gen, cancel, initial_status) = {
+            let Ok(mut guard) = state.lock() else {
+                return Response::error(
+                    ErrorCode::Internal,
+                    "service state poisoned".to_string(),
+                );
+            };
+            if let Err(message) = config.validate() {
+                guard.log("warn", format!("connect rejected: {message}"));
+                return Response::error(ErrorCode::InvalidConfig, message);
+            }
+            if let Err(message) =
+                SplitTunnelConfig::from_core(&config.split_tunnel).validate()
+            {
+                guard.log("warn", format!("connect rejected: {message}"));
+                return Response::error(ErrorCode::InvalidConfig, message);
+            }
+            guard.connect_generation = guard.connect_generation.wrapping_add(1);
+            if let Some(prev_cancel) = guard.connect_cancel.take() {
+                prev_cancel.store(true, Ordering::SeqCst);
+            }
+            if guard.session.is_some() || guard.transport.is_some() {
+                guard.log(
+                    "info",
+                    "connect requested while a session exists; tearing it down first"
+                        .to_string(),
+                );
+                guard.teardown_session();
+            }
+            guard.pending_recovery = None;
+            guard.reconnect_attempt = 0;
+
+            guard.status.protocol = config.effective_wire_protocol().to_string();
+            guard.status.kill_switch_desired = config.kill_switch;
+            save_intent(KillSwitchIntent {
+                desired: config.kill_switch,
+                allow_lan: config.allow_lan,
+            });
+            guard.log(
+                "info",
+                format!(
+                    "connect requested: protocol={} tunnel_mode={:?} mtu={} \
+                     kill_switch={} split={:?}({} apps) auto_reconnect={}",
+                    config.effective_wire_protocol(),
+                    config.tunnel_mode,
+                    config.mtu.get(config.protocol),
+                    config.kill_switch,
+                    config.split_tunnel.mode,
+                    config.split_tunnel.apps.len(),
+                    config.auto_reconnect,
+                ),
+            );
+            if let Ok(plan) = minab_fum_core::plan_scan(&config) {
+                guard.log(
+                    "info",
+                    format!(
+                        "{} scan_mode={}",
+                        plan.describe(),
+                        config.scan_mode.wire_name()
+                    ),
+                );
+            }
+            guard.traffic_history.reset();
+            guard.status.peak_down_bps = 0;
+            guard.status.peak_up_bps = 0;
+            if config.tunnel_mode == TunnelMode::Vpn {
+                if let Err(message) = vpn_preflight() {
+                    guard.status.state = TunnelState::Disconnected;
+                    guard.status.message = Some(message.clone());
+                    guard.last_config = Some(config);
+                    guard.log("error", format!("connect failed: {message}"));
+                    return Response::error(ErrorCode::NotImplemented, message);
+                }
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            guard.connect_cancel = Some(Arc::clone(&cancel));
+            guard.status.state = TunnelState::Connecting;
+            guard.status.message = None;
+            guard.last_config = Some(config.clone());
+            (guard.connect_generation, cancel, guard.status.clone())
+        };
+
+        let bg_state = Arc::clone(state);
+        let spawn_res = std::thread::Builder::new()
+            .name("minab-fum-connect".to_string())
+            .spawn(move || {
+                Self::run_connect_background(bg_state, config, gen, cancel);
+            });
+        if let Err(e) = spawn_res {
+            if let Ok(mut guard) = state.lock() {
+                if guard.connect_generation == gen {
+                    guard.connect_cancel = None;
+                    guard.status.state = TunnelState::Failed;
+                    let msg = format!("could not spawn connect worker: {e}");
+                    guard.status.message = Some(msg.clone());
+                    guard.log("error", format!("connect failed: {msg}"));
+                    return Response::error(ErrorCode::Internal, msg);
+                }
+            }
+        }
+        Response::Status {
+            status: initial_status,
+        }
+    }
+
+    fn split_connect_notes(config: &CoreConfig, split: &SplitTunnelConfig) -> Vec<String> {
+        let mut notes: Vec<String> = Vec::new();
+        if config.tunnel_mode == TunnelMode::Socks && split.mode != SplitMode::All {
+            notes.push(
+                "split tunneling is not enforced in SOCKS mode (no TUN/WFP app rules)"
+                    .to_string(),
+            );
+        }
+        if split.mode == SplitMode::Exclude && split.apps.is_empty() {
+            notes.push("split exclude list is empty; all apps use the tunnel".to_string());
+        }
+        if split.is_active() && config.tunnel_mode == TunnelMode::Vpn {
+            notes.push(format!(
+                "split tunneling: {}",
+                routing_guarantee(split.mode)
+            ));
+            if let Some(note) = dns_leak_note(split.mode, config.kill_switch) {
+                notes.push(note.to_string());
+            }
+            if split.mode == SplitMode::Include && config.kill_switch {
+                notes.push(
+                    "kill switch protection is PARTIAL in split include mode: \
+                     block-all is suppressed so non-listed apps can go direct"
+                        .to_string(),
+                );
+            }
+        }
+        notes
+    }
+
+    fn run_connect_background(
+        state: Arc<Mutex<Self>>,
+        config: CoreConfig,
+        gen: u64,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let split = SplitTunnelConfig::from_core(&config.split_tunnel);
+        let mut notes = Self::split_connect_notes(&config, &split);
+        let mut transport = Self::make_transport(&config);
+        if let Err(error) = transport.start(&config) {
+            let (next_state, message) = match error {
+                TransportError::NotImplemented(message) => {
+                    (TunnelState::Disconnected, message)
+                }
+                TransportError::InvalidConfig(message) => {
+                    (TunnelState::Disconnected, message)
+                }
+                TransportError::Failed(message) => (TunnelState::Failed, message),
+            };
+            if let Ok(mut guard) = state.lock() {
+                if guard.connect_generation == gen && !cancel.load(Ordering::SeqCst) {
+                    guard.connect_cancel = None;
+                    guard.status.state = next_state;
+                    guard.status.message = Some(message.clone());
+                    guard.log("error", format!("connect failed: {message}"));
+                }
+            }
+            return;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let _ = transport.stop();
+            return;
+        }
+        if let Ok(mut guard) = state.lock() {
+            if guard.connect_generation != gen {
+                drop(guard);
+                let _ = transport.stop();
+                return;
+            }
+            guard.log(
+                "info",
+                "connect: transport started; waiting for data-plane proof".to_string(),
+            );
+        }
+
+        let wait_result = wait_for_transport_cancellable(
+            transport.as_mut(),
+            connect_wait_timeout(),
+            Duration::from_millis(500),
+            &cancel,
+            &mut |level, message| {
+                if let Ok(mut guard) = state.lock() {
+                    if guard.connect_generation == gen {
+                        guard.log(level, message);
+                    }
+                }
+            },
+        );
+        let proven = match wait_result {
+            Ok((status, events)) => (status, events),
+            Err(crate::orchestration::WaitError::Failed(message)) => {
+                let _ = transport.stop();
+                if let Ok(mut guard) = state.lock() {
+                    if guard.connect_generation == gen && !cancel.load(Ordering::SeqCst) {
+                        guard.connect_cancel = None;
+                        guard.status.state = TunnelState::Failed;
+                        guard.status.message = Some(message.clone());
+                        guard.log("error", format!("connect failed: {message}"));
+                    }
+                }
+                return;
+            }
+        };
+
+        let Ok(mut guard) = state.lock() else {
+            let _ = transport.stop();
+            return;
+        };
+        if guard.connect_generation != gen || cancel.load(Ordering::SeqCst) {
+            drop(guard);
+            let _ = transport.stop();
+            return;
+        }
+        guard.connect_cancel = None;
+        let (proven, events) = proven;
+        for event in events {
+            if let StatusEvent::Log { level, message } = event {
+                guard.log_core(&level, message);
+            }
+        }
+        guard.log(
+            "info",
+            format!(
+                "connect: transport proved data plane (exit={:?} country={:?} latency={:?}ms)",
+                proven.exit_ip, proven.exit_country, proven.latency_ms
+            ),
+        );
+        guard.transport = Some(transport);
+        guard.last_config = Some(config.clone());
+
+        let session_result = match config.tunnel_mode {
+            TunnelMode::Vpn => guard.build_vpn_session(
+                &config,
+                &split,
+                proven.endpoint_ip.as_deref(),
+                &mut notes,
+            ),
+            TunnelMode::Socks => guard.build_socks_session(&config, &split, &mut notes),
+        };
+        let mut session = match session_result {
+            Ok(session) => session,
+            Err(message) => {
+                if let Some(mut transport) = guard.transport.take() {
+                    let _ = transport.stop();
+                }
+                guard.tun_luid = None;
+                guard.status.state = TunnelState::Failed;
+                guard.status.message = Some(message.clone());
+                guard.status.kill_switch_enforced =
+                    guard.wfp_session.is_some() && guard.wfp_has_kill_switch;
+                guard.log("error", format!("connect failed: {message}"));
+                return;
+            }
+        };
+        if config.lan_sharing {
+            guard.setup_lan_share(&config, &mut session, &mut notes);
+        }
+        guard.session = Some(session);
+        guard.status.state = TunnelState::Connected;
+        guard.status.exit_ip = proven.exit_ip;
+        guard.status.exit_country = proven.exit_country;
+        guard.status.latency_ms = proven.latency_ms;
+        guard.status.session_secs = 0;
+        guard.status.down_bps = 0;
+        guard.status.up_bps = 0;
+        guard.status.session_down_bytes = proven.session_down_bytes;
+        guard.status.session_up_bytes = proven.session_up_bytes;
+        guard.status.kill_switch_enforced =
+            guard.wfp_session.is_some() && guard.wfp_has_kill_switch;
+        for note in &notes {
+            guard.log("warn", note.clone());
+        }
+        guard.status.message = if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("; "))
+        };
+        guard.log(
+            "info",
+            format!(
+                "connected: protocol={} mode={:?} exit={:?} kill_switch_enforced={}",
+                guard.status.protocol,
+                config.tunnel_mode,
+                guard.status.exit_ip,
+                guard.status.kill_switch_enforced
+            ),
+        );
     }
 
     fn connect(&mut self, config: CoreConfig) -> Response {
@@ -1139,6 +1443,11 @@ impl ServiceState {
     }
 
     fn disconnect(&mut self) -> Response {
+        // Cancel any in-flight background connect attempt immediately.
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        if let Some(cancel) = self.connect_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
         // Final counter fold so bytes since the last status poll
         // still land in the month/lifetime totals.
         self.refresh_transport_status(false);

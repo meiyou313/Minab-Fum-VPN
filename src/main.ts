@@ -14,7 +14,7 @@ import {
 // connection claims — the dial only reflects state reported by the
 // Rust core, and rows whose screens land in later phases say so.
 
-const APP_VERSION = "0.1.0"; // keep in sync with src-tauri/tauri.conf.json
+const APP_VERSION = "0.1.2"; // keep in sync with src-tauri/tauri.conf.json
 // Uncertain: exact repo slug not confirmed; checklist says the About
 // source link points at the Minab-Fum-VPN repo.
 const GITHUB_URL = "https://github.com/meiyou313/Minab-Fum-VPN";
@@ -26,7 +26,7 @@ type Screen = "home" | "mode" | "scanner" | "settings" | "tunnel" | "logs" | "tr
 // the UI id stays "wow".
 const toCoreProtocol = (id: ProtocolId): string => (id === "wow" ? "gool" : id);
 const fromCoreProtocol = (core: string): ProtocolId =>
-  core === "gool" ? "wow" : (["wireguard", "masque", "psiphon", "tor", "foxy", "shard"].includes(core) ? (core as ProtocolId) : "wireguard");
+  core === "gool" ? "wow" : (["wireguard", "masque", "psiphon", "tor", "foxy", "shard", "lantern"].includes(core) ? (core as ProtocolId) : "wireguard");
 
 const PROTOCOLS: { id: ProtocolId; label: string; modeLabel: string; icon: string; desc: StringKey }[] = [
   { id: "wireguard", label: "WireGuard", modeLabel: "WireGuard", icon: "shield", desc: "descWireguard" },
@@ -36,7 +36,7 @@ const PROTOCOLS: { id: ProtocolId; label: string; modeLabel: string; icon: strin
   { id: "tor", label: "Tor", modeLabel: "Tor", icon: "onion", desc: "descTor" },
   { id: "foxy", label: "Foxy", modeLabel: "Foxy", icon: "flame", desc: "descFoxy" },
   { id: "shard", label: "SHARD", modeLabel: "SHARD", icon: "gem", desc: "descShard" },
-  { id: "lantern", label: "Lantern", modeLabel: "Lantern", icon: "flame", desc: "secLantern" },
+  { id: "lantern", label: "Lantern", modeLabel: "Lantern", icon: "lantern", desc: "descLantern" },
 ];
 
 const ICONS: Record<string, string> = {
@@ -47,6 +47,7 @@ const ICONS: Record<string, string> = {
   onion: '<circle cx="12" cy="13" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="13" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 5.5C12 4 13 3 14.5 2.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
   flame: '<path d="M12 3c1 3.5 5 5.6 5 10a5 5 0 0 1-10 0c0-2 1-3.6 2.2-5 .4 1.2 1.1 2 2 2.5C11 8 11.3 5.4 12 3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
   gem: '<path d="M7 4h10l3 5-8 11L4 9l3-5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M4 9h16M12 20L8.5 9 12 4l3.5 5L12 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>',
+  lantern: '<path d="M9 4h6M8 7h8l1 3v6l-2 4H9l-2-4v-6l1-3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 10v5M9.5 13h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
   gear: '<circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
   back: '<path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
   chevron: '<path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
@@ -384,6 +385,7 @@ function slotInfo(): { title: string; sub: string; key: string | null; badgeOn: 
     case "tor": return { title: "TOR OVER WARP", sub: getBool("tor_chain_armed") ? t("chained") : t("off"), key: "tor_chain_armed", badgeOn: t("chained") };
     case "masque": return { title: "MASQUE OVER MASQUE", sub: getBool("mim_armed") ? t("on") : t("off"), key: "mim_armed", badgeOn: t("chained") };
     case "shard": return { title: t("smartSplit"), sub: getBool("smart_split_enabled") ? t("on") : t("off"), key: "smart_split_enabled", badgeOn: t("on") };
+    case "lantern": return { title: t("lanternSmart").toUpperCase(), sub: getBool("lantern_smart") ? t("on") : t("off"), key: "lantern_smart", badgeOn: t("on") };
     default: return { title: t("connectionMode"), sub: PROTOCOLS.find((p) => p.id === protocol())?.modeLabel ?? "", key: null, badgeOn: t("on") };
   }
 }
@@ -1228,6 +1230,7 @@ const MTU_METHODS: { key: string; title: string; def: number; fallbackKey?: stri
   // mirrored on save so the two never disagree.
   { key: "foxy_mtu", title: "Foxy", def: 1400, fallbackKey: "mtu_foxy" },
   { key: "mtu_shard", title: "SHARD", def: 1500 },
+  { key: "mtu_lantern", title: "Lantern", def: 1500 },
 ];
 const mtuValue = (m: (typeof MTU_METHODS)[number]): number =>
   getNumber(m.key) || (m.fallbackKey ? getNumber(m.fallbackKey) : 0);
@@ -1962,7 +1965,7 @@ function render(): void {
     : current === "donate" ? donateHtml()
     : current === "dnstunnel" ? dnsTunnelHtml()
     : logsHtml();
-  app.innerHTML = `<div class="screen${state.anim === "enter" ? " page-enter" : ""}">${body}</div>${dialogHtml()}${splashHtml()}${langPickerHtml()}`;
+  app.innerHTML = `<div class="screen${state.anim === "enter" ? " page-enter" : ""}">${body}</div>${dialogHtml()}${langPickerHtml()}`;
   state.anim = "";
   const scroller = app.querySelector<HTMLElement>(".page-scroll");
   if (scroller && state.scroll[current]) scroller.scrollTop = state.scroll[current];
@@ -2473,8 +2476,10 @@ async function init(): Promise<void> {
   applyAppearance();
   state.langPicker = !getBool("language_chosen");
   render();
-  // Opening overlay timing mirrors Android: 500ms in, 700ms grow,
-  // 300ms fade (showOpeningOverlay).
+  // Mount the opening splash once on body so status polls never reset it.
+  if (state.splash) {
+    document.body.insertAdjacentHTML("beforeend", splashHtml());
+  }
   window.setTimeout(() => {
     document.getElementById("splash")?.classList.add("splash-out");
     window.setTimeout(() => {
@@ -2572,26 +2577,44 @@ async function runAutoScan(invoke: (c: string) => Promise<unknown>): Promise<voi
   await pollStatus();
 }
 
+let tunnelActionInFlight = false;
+let statusPollInFlight = false;
+
 async function toggleTunnel(): Promise<void> {
+  if (tunnelActionInFlight) return;
+  tunnelActionInFlight = true;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     const active = ["connected", "connecting", "degraded"].includes(state.status.state);
     if (active) {
       autoScanAbort = true;
       await invoke("disconnect_tunnel");
-    } else if (!getBool("auto_scan_done") && getString("tunnel_mode") !== "socks" && AUTO_SCAN_LADDER.includes(protocol())) {
-      await runAutoScan(invoke as (c: string) => Promise<unknown>);
     } else {
-      await connectWithMtuScan(invoke as (c: string) => Promise<unknown>);
+      state.status = {
+        ...state.status,
+        state: "connecting",
+        protocol: toCoreProtocol(protocol()),
+        message: null,
+      };
+      if (screen() === "home") render();
+      if (!getBool("auto_scan_done") && getString("tunnel_mode") !== "socks" && AUTO_SCAN_LADDER.includes(protocol())) {
+        await runAutoScan(invoke as (c: string) => Promise<unknown>);
+      } else {
+        await connectWithMtuScan(invoke as (c: string) => Promise<unknown>);
+      }
     }
     await pollStatus();
   } catch (e) {
     toast(String(e));
     await pollStatus();
+  } finally {
+    tunnelActionInFlight = false;
   }
 }
 
 async function pollStatus(): Promise<void> {
+  if (statusPollInFlight) return;
+  statusPollInFlight = true;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     const prevState = state.status.state;
@@ -2611,6 +2634,8 @@ async function pollStatus(): Promise<void> {
     }
   } catch {
     /* not running in Tauri */
+  } finally {
+    statusPollInFlight = false;
   }
 }
 

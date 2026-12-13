@@ -150,13 +150,26 @@ pub fn manual_endpoint_ip(config: &CoreConfig) -> Option<IpAddr> {
 /// internal port explicitly.
 pub fn bridge_socks_addr(config: &CoreConfig) -> SocketAddr {
     debug_assert_eq!(config.tunnel_mode, TunnelMode::Vpn);
-    if config.protocol == Protocol::Tor {
-        return SocketAddr::from(([127, 0, 0, 1], TOR_FRONT_PORT));
-    }
-    config
-        .socks_listen_addr()
-        .parse::<SocketAddr>()
-        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], INTERNAL_SOCKS_PORT)))
+    let port = match config.protocol {
+        Protocol::Tor => TOR_FRONT_PORT,
+        Protocol::Foxy => minab_fum_core::foxy::FOXY_SOCKS_PORT,
+        Protocol::Shard => minab_fum_core::shard::SHARD_SOCKS_PORT,
+        Protocol::Lantern => minab_fum_core::lantern::LANTERN_SOCKS_PORT,
+        Protocol::DnsTunnel => {
+            if config.dns_tunnel.method.uses_ssh() {
+                minab_fum_core::dns_tunnel::DNS_TUNNEL_SSH_SOCKS_PORT
+            } else {
+                minab_fum_core::dns_tunnel::DNS_TUNNEL_SOCKS_PORT
+            }
+        }
+        _ => {
+            return config
+                .socks_listen_addr()
+                .parse::<SocketAddr>()
+                .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], INTERNAL_SOCKS_PORT)));
+        }
+    };
+    SocketAddr::from(([127, 0, 0, 1], port))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,10 +197,24 @@ pub fn wait_for_transport(
     poll_interval: Duration,
     log: &mut dyn FnMut(&str, String),
 ) -> Result<(TransportStatus, Vec<StatusEvent>), WaitError> {
+    let never = AtomicBool::new(false);
+    wait_for_transport_cancellable(transport, timeout, poll_interval, &never, log)
+}
+
+pub fn wait_for_transport_cancellable(
+    transport: &mut dyn Transport,
+    timeout: Duration,
+    poll_interval: Duration,
+    cancel: &AtomicBool,
+    log: &mut dyn FnMut(&str, String),
+) -> Result<(TransportStatus, Vec<StatusEvent>), WaitError> {
     let started = Instant::now();
     let mut last_log = Instant::now();
     let mut events: Vec<StatusEvent> = Vec::new();
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(WaitError::Failed("connection cancelled".to_string()));
+        }
         events.extend(transport.drain_events());
         let status = transport.poll_status();
         match status.state {
@@ -515,6 +542,25 @@ mod tests {
         assert_eq!(tracker.update(800, 0, Duration::from_secs(1)), (6_400, 0));
         // Zero elapsed keeps last rates.
         assert_eq!(tracker.update(800, 0, Duration::ZERO), (6_400, 0));
+    }
+
+    #[test]
+    fn bridge_socks_addr_matches_all_protocols() {
+        let mut cfg = CoreConfig::default();
+        assert_eq!(bridge_socks_addr(&cfg), SocketAddr::from(([127, 0, 0, 1], INTERNAL_SOCKS_PORT)));
+        cfg.protocol = Protocol::Tor;
+        assert_eq!(bridge_socks_addr(&cfg), SocketAddr::from(([127, 0, 0, 1], TOR_FRONT_PORT)));
+        cfg.protocol = Protocol::Foxy;
+        assert_eq!(bridge_socks_addr(&cfg), SocketAddr::from(([127, 0, 0, 1], minab_fum_core::foxy::FOXY_SOCKS_PORT)));
+        cfg.protocol = Protocol::Shard;
+        assert_eq!(bridge_socks_addr(&cfg), SocketAddr::from(([127, 0, 0, 1], minab_fum_core::shard::SHARD_SOCKS_PORT)));
+        cfg.protocol = Protocol::Lantern;
+        assert_eq!(bridge_socks_addr(&cfg), SocketAddr::from(([127, 0, 0, 1], minab_fum_core::lantern::LANTERN_SOCKS_PORT)));
+        cfg.protocol = Protocol::DnsTunnel;
+        cfg.dns_tunnel.method = minab_fum_core::dns_tunnel::DnsTunnelMethod::Dnstt;
+        assert_eq!(bridge_socks_addr(&cfg), SocketAddr::from(([127, 0, 0, 1], minab_fum_core::dns_tunnel::DNS_TUNNEL_SOCKS_PORT)));
+        cfg.dns_tunnel.method = minab_fum_core::dns_tunnel::DnsTunnelMethod::DnsttSsh;
+        assert_eq!(bridge_socks_addr(&cfg), SocketAddr::from(([127, 0, 0, 1], minab_fum_core::dns_tunnel::DNS_TUNNEL_SSH_SOCKS_PORT)));
     }
 }
 

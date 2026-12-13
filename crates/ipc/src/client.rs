@@ -56,16 +56,26 @@ pub fn request_on_pipe(pipe: &str, request: Request) -> Result<Response, ClientE
     }
     #[cfg(windows)]
     {
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe)
-            .map_err(|e| {
-                ClientError::Unavailable(format!(
-                    "cannot open {pipe} ({e}); the Minab Fum VPN service \
-                     is not installed or not running"
-                ))
-            })?;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let mut attempts = 0u32;
+        let mut file = loop {
+            match std::fs::OpenOptions::new().read(true).write(true).open(pipe) {
+                Ok(f) => break f,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    attempts += 1;
+                    if attempts >= 20 {
+                        return Err(ClientError::Io(e));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => {
+                    return Err(ClientError::Unavailable(format!(
+                        "cannot open {pipe} ({e}); the Minab Fum VPN service \
+                         is not installed or not running"
+                    )));
+                }
+            }
+        };
         let envelope = RequestEnvelope { id: 1, request };
         let frame = encode_request(&envelope)
             .map_err(|e| ClientError::Protocol(e.to_string()))?;

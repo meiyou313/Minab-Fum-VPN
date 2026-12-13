@@ -48,6 +48,11 @@ jobs:
       - name: Generate icons
         run: python scripts/gen_icons.py
 
+      - name: Check i18n and wiring
+        run: |
+          python scripts/check_i18n.py
+          python scripts/check_wiring.py
+
       - name: Type-check and build frontend
         run: npm run build
 
@@ -106,8 +111,9 @@ jobs:
         with:
           generate_release_notes: false
           body: |
-            - Initial Windows v0.1.0 release with WireGuard, MASQUE, WoW, Lantern, Tor, and SHARD support
-            - Bundled Lantern (`lanternd.exe` and `lantern.exe`), Aether, Tor, and Xray sidecars
-            - Fixed GitHub Actions Go cache warning in Windows build workflow
+            - Fixed app freezes and false service-unavailable errors while connecting
+            - Fixed connect/disconnect handling and automatic service startup on install/repair
+            - Fixed Lantern protocol selection on the Home screen and VPN tunnel routing for Lantern, SHARD, Foxy, and DNS tunnels
+            - Fixed Home screen layout overlaps, splash flicker, toast styling, and hidden background command windows
           files: |
             dist/**/*

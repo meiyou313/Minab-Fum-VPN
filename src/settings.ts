@@ -93,6 +93,7 @@ export const DEFAULTS: SettingsMap = {
   mtu_tor: 0,
   mtu_foxy: 0,
   mtu_shard: 0,
+  mtu_lantern: 0,
   foxy_mtu: 0, // Android FoxySettings key (1280–1500); wins over mtu_foxy when set
   warp_exit_mode_masque: "freedom",
   warp_exit_mode_wireguard: "freedom",

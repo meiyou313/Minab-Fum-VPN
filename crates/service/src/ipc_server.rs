@@ -28,14 +28,23 @@
 //! CI. No behaviour here is claimed tested until then.
 
 use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use minab_fum_ipc::{
-    decode_request, encode_response, read_frame, ErrorCode, Response, ResponseEnvelope,
+    decode_request, encode_response, read_frame, ErrorCode, Request, Response, ResponseEnvelope,
     PIPE_NAME,
 };
 
 use crate::state::ServiceState;
+
+fn encode_envelope(envelope: &ResponseEnvelope) -> String {
+    encode_response(envelope).unwrap_or_else(|_| {
+        "{\"id\":0,\"response\":{\"type\":\"error\",\"code\":\"internal\",\
+         \"message\":\"response encode failed\"}}\n"
+            .to_string()
+    })
+}
 
 /// Handle one raw frame line and return the response frame.
 /// Malformed frames get an `Internal` error with id 0 — one bad line
@@ -57,11 +66,35 @@ fn handle_frame(line: &str, state: &mut ServiceState) -> String {
             ),
         },
     };
-    encode_response(&envelope).unwrap_or_else(|_| {
-        "{\"id\":0,\"response\":{\"type\":\"error\",\"code\":\"internal\",\
-         \"message\":\"response encode failed\"}}\n"
-            .to_string()
-    })
+    encode_envelope(&envelope)
+}
+
+#[cfg(windows)]
+fn handle_frame_shared(line: &str, state: &Arc<Mutex<ServiceState>>) -> String {
+    let envelope = match decode_request(line) {
+        Ok(req) => {
+            let id = req.id;
+            let response = match req.request {
+                Request::Connect { config } => ServiceState::start_connect_async(state, config),
+                other => match state.lock() {
+                    Ok(mut guard) => guard.handle(other),
+                    Err(_) => Response::error(
+                        ErrorCode::Internal,
+                        "service state poisoned".to_string(),
+                    ),
+                },
+            };
+            ResponseEnvelope { id, response }
+        }
+        Err(error) => ResponseEnvelope {
+            id: 0,
+            response: Response::error(
+                ErrorCode::Internal,
+                format!("malformed IPC frame: {error}"),
+            ),
+        },
+    };
+    encode_envelope(&envelope)
 }
 
 /// Serve newline-JSON IPC frames from `reader`, writing one response
@@ -128,6 +161,7 @@ pub fn run_named_pipe_server(state: Arc<Mutex<ServiceState>>) -> Result<(), Stri
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -169,30 +203,36 @@ mod win {
     /// System::Pipes module.
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
 
-    use super::{build_pipe_sddl, handle_frame};
+    use super::{build_pipe_sddl, handle_frame_shared};
     use crate::state::ServiceState;
     use crate::win_util::win::{last_error, OwnedHandle};
     use crate::win_util::wide;
 
     /// Bounded concurrent clients (app + diagnostics). The app opens
     /// one short-lived connection per request.
-    const MAX_INSTANCES: u32 = 4;
+    const MAX_INSTANCES: u32 = 16;
+    const TARGET_IDLE_LISTENERS: usize = 2;
     const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 
     pub fn serve(state: Arc<Mutex<ServiceState>>) -> Result<(), String> {
         let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        let idle_listeners = Arc::new(AtomicUsize::new(0));
         let mut first = true;
         loop {
             workers.retain(|w| !w.is_finished());
-            if workers.len() >= MAX_INSTANCES as usize {
-                std::thread::sleep(Duration::from_millis(100));
+            if workers.len() >= MAX_INSTANCES as usize
+                || idle_listeners.load(Ordering::SeqCst) >= TARGET_IDLE_LISTENERS
+            {
+                std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
             let (pipe, user_sid) = create_instance(first)?;
             first = false;
+            idle_listeners.fetch_add(1, Ordering::SeqCst);
             let state = Arc::clone(&state);
+            let idle = Arc::clone(&idle_listeners);
             workers.push(std::thread::spawn(move || {
-                serve_instance(pipe, user_sid, state);
+                serve_instance(pipe, user_sid, state, idle);
             }));
         }
     }
@@ -256,8 +296,10 @@ mod win {
         pipe: OwnedHandle,
         expected_user_sid: Option<String>,
         state: Arc<Mutex<ServiceState>>,
+        idle_listeners: Arc<AtomicUsize>,
     ) {
         let connected = unsafe { ConnectNamedPipe(pipe.raw(), std::ptr::null_mut()) };
+        idle_listeners.fetch_sub(1, Ordering::SeqCst);
         if connected == 0 {
             // ERROR_PIPE_CONNECTED: client connected between create
             // and ConnectNamedPipe — that is success, not failure.
@@ -405,12 +447,7 @@ mod win {
                 if text.trim().is_empty() {
                     continue;
                 }
-                let response = {
-                    let mut guard = state
-                        .lock()
-                        .map_err(|_| "service state poisoned".to_string())?;
-                    handle_frame(&text, &mut guard)
-                };
+                let response = handle_frame_shared(&text, state);
                 write_all(pipe, response.as_bytes())?;
             }
             if pending.len() > MAX_FRAME_BYTES {

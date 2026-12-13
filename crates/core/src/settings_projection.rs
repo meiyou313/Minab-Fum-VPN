@@ -192,6 +192,7 @@ pub fn config_from_settings(settings: &Map<String, Value>) -> CoreConfig {
     cfg.mtu.tor = mtu("mtu_tor");
     cfg.mtu.foxy = mtu("mtu_foxy");
     cfg.mtu.shard = mtu("mtu_shard");
+    cfg.mtu.lantern = mtu("mtu_lantern");
     // Foxy MTU key reconciliation: Android keeps two keys —
     // `mtu_foxy` (MTU screen, 68..=1500) and `foxy_mtu`
     // (FoxySettings, 1280..=1500, default 1400). `foxy_mtu` wins

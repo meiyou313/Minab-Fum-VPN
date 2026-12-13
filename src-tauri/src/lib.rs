@@ -267,41 +267,56 @@ pub struct TunnelStatus {
     pub message: Option<String>,
 }
 
-#[tauri::command]
-async fn tunnel_status(state: State<'_, AppState>) -> Result<TunnelStatus, String> {
-    Ok(current_status(&state))
+fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
-/// Status snapshot shared by the UI command and the tray watcher.
-fn current_status(state: &AppState) -> TunnelStatus {
-    // Real status from the service when reachable.
-    if let Ok(service_status) = minab_fum_ipc::client::status() {
-        let state_name = match service_status.state {
-            minab_fum_ipc::TunnelState::Disconnected => "disconnected",
-            minab_fum_ipc::TunnelState::Connecting => "connecting",
-            minab_fum_ipc::TunnelState::Connected => "connected",
-            minab_fum_ipc::TunnelState::Degraded => "degraded",
-            minab_fum_ipc::TunnelState::Failed => "failed",
-        };
-        return TunnelStatus {
-            state: state_name.into(),
-            protocol: service_status.protocol,
-            exit_ip: service_status.exit_ip,
-            exit_country: service_status.exit_country,
-            latency_ms: service_status.latency_ms,
-            session_secs: service_status.session_secs,
-            down_bps: service_status.down_bps,
-            up_bps: service_status.up_bps,
-            session_down_bytes: service_status.session_down_bytes,
-            session_up_bytes: service_status.session_up_bytes,
-            traffic_month_bytes: service_status.traffic_month_bytes,
-            traffic_month_key: service_status.traffic_month_key,
-            kill_switch_desired: service_status.kill_switch_desired,
-            kill_switch_enforced: service_status.kill_switch_enforced,
-            service_available: true,
-            message: service_status.message,
-        };
+#[tauri::command]
+async fn tunnel_status(state: State<'_, AppState>) -> Result<TunnelStatus, String> {
+    let svc = tauri::async_runtime::spawn_blocking(minab_fum_ipc::client::status)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(match svc {
+        Ok(service_status) => status_from_service(service_status),
+        Err(_) => status_when_unavailable(&state),
+    })
+}
+
+fn status_from_service(service_status: minab_fum_ipc::TunnelStatus) -> TunnelStatus {
+    let state_name = match service_status.state {
+        minab_fum_ipc::TunnelState::Disconnected => "disconnected",
+        minab_fum_ipc::TunnelState::Connecting => "connecting",
+        minab_fum_ipc::TunnelState::Connected => "connected",
+        minab_fum_ipc::TunnelState::Degraded => "degraded",
+        minab_fum_ipc::TunnelState::Failed => "failed",
+    };
+    TunnelStatus {
+        state: state_name.into(),
+        protocol: service_status.protocol,
+        exit_ip: service_status.exit_ip,
+        exit_country: service_status.exit_country,
+        latency_ms: service_status.latency_ms,
+        session_secs: service_status.session_secs,
+        down_bps: service_status.down_bps,
+        up_bps: service_status.up_bps,
+        session_down_bytes: service_status.session_down_bytes,
+        session_up_bytes: service_status.session_up_bytes,
+        traffic_month_bytes: service_status.traffic_month_bytes,
+        traffic_month_key: service_status.traffic_month_key,
+        kill_switch_desired: service_status.kill_switch_desired,
+        kill_switch_enforced: service_status.kill_switch_enforced,
+        service_available: true,
+        message: service_status.message,
     }
+}
+
+fn status_when_unavailable(state: &AppState) -> TunnelStatus {
     // Service absent: honest disconnected, protocol from settings.
     let stored = state.read_stored();
     let profile = stored
@@ -340,6 +355,15 @@ fn current_status(state: &AppState) -> TunnelStatus {
     }
 }
 
+/// Status snapshot shared by the tray watcher.
+fn current_status(state: &AppState) -> TunnelStatus {
+    // Real status from the service when reachable.
+    if let Ok(service_status) = minab_fum_ipc::client::status() {
+        return status_from_service(service_status);
+    }
+    status_when_unavailable(state)
+}
+
 
 /// Merged settings (defaults + stored) as the projection input.
 fn merged_settings(state: &AppState) -> Map<String, Value> {
@@ -353,13 +377,25 @@ fn merged_settings(state: &AppState) -> Map<String, Value> {
 /// Connect using the active profile's persisted settings. The
 /// service proves the data plane before reporting Connected; an
 /// absent service or engine is an honest error, never a fake state.
+fn connect_with_config(config: minab_fum_ipc::CoreConfig) -> Result<(), String> {
+    match minab_fum_ipc::client::request(minab_fum_ipc::Request::Connect { config }) {
+        Ok(minab_fum_ipc::Response::Ack | minab_fum_ipc::Response::Status { .. }) => Ok(()),
+        Ok(minab_fum_ipc::Response::Error { message, .. }) => Err(message),
+        Ok(other) => Err(format!("unexpected service reply: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn connect_from_settings(state: &AppState) -> Result<(), String> {
     let config = minab_fum_ipc::config_from_settings(&merged_settings(state));
-    match minab_fum_ipc::client::request(minab_fum_ipc::Request::Connect { config }) {
-        Ok(minab_fum_ipc::Response::Ack) => {
-            state.push_log("info", "app", "Connect requested");
-            Ok(())
-        }
+    connect_with_config(config)?;
+    state.push_log("info", "app", "Connect requested");
+    Ok(())
+}
+
+fn disconnect_tunnel_ipc() -> Result<(), String> {
+    match minab_fum_ipc::client::request(minab_fum_ipc::Request::Disconnect) {
+        Ok(minab_fum_ipc::Response::Ack | minab_fum_ipc::Response::Status { .. }) => Ok(()),
         Ok(minab_fum_ipc::Response::Error { message, .. }) => Err(message),
         Ok(other) => Err(format!("unexpected service reply: {other:?}")),
         Err(e) => Err(e.to_string()),
@@ -367,25 +403,28 @@ fn connect_from_settings(state: &AppState) -> Result<(), String> {
 }
 
 fn disconnect_tunnel_inner(state: &AppState) -> Result<(), String> {
-    match minab_fum_ipc::client::request(minab_fum_ipc::Request::Disconnect) {
-        Ok(minab_fum_ipc::Response::Ack) => {
-            state.push_log("info", "app", "Disconnect requested");
-            Ok(())
-        }
-        Ok(minab_fum_ipc::Response::Error { message, .. }) => Err(message),
-        Ok(other) => Err(format!("unexpected service reply: {other:?}")),
-        Err(e) => Err(e.to_string()),
-    }
+    disconnect_tunnel_ipc()?;
+    state.push_log("info", "app", "Disconnect requested");
+    Ok(())
 }
 
 #[tauri::command]
 async fn connect_tunnel(state: State<'_, AppState>) -> Result<(), String> {
-    connect_from_settings(&state)
+    let config = minab_fum_ipc::config_from_settings(&merged_settings(&state));
+    tauri::async_runtime::spawn_blocking(move || connect_with_config(config))
+        .await
+        .map_err(|e| e.to_string())??;
+    state.push_log("info", "app", "Connect requested");
+    Ok(())
 }
 
 #[tauri::command]
 async fn disconnect_tunnel(state: State<'_, AppState>) -> Result<(), String> {
-    disconnect_tunnel_inner(&state)
+    tauri::async_runtime::spawn_blocking(disconnect_tunnel_ipc)
+        .await
+        .map_err(|e| e.to_string())??;
+    state.push_log("info", "app", "Disconnect requested");
+    Ok(())
 }
 
 // ---------- Start with Windows (autostart) ----------
@@ -550,15 +589,36 @@ fn reconcile_autostart(state: &AppState) {
 /// Whether a Run-key entry exists right now (ground truth for the
 /// UI, as opposed to the stored setting).
 #[tauri::command]
-fn autostart_registered() -> Result<bool, String> {
-    Ok(autostart_registered_command()?.is_some())
+async fn autostart_registered() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(|| Ok(autostart_registered_command()?.is_some()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Set start-with-Windows for the active profile: apply first, and
 /// only persist when the Run key really changed.
 #[tauri::command]
-fn set_autostart(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
-    set_autostart_inner(&state, enabled)
+async fn set_autostart(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || apply_autostart(enabled))
+        .await
+        .map_err(|e| e.to_string())??;
+    let mut stored = state.read_stored();
+    let profile = active_profile_of(&stored);
+    stored.insert(
+        profile_key(profile, "start_with_windows"),
+        Value::Bool(enabled),
+    );
+    state.write_stored(&stored)?;
+    state.push_log(
+        "info",
+        "app",
+        if enabled {
+            "Start with Windows enabled"
+        } else {
+            "Start with Windows disabled"
+        },
+    );
+    Ok(())
 }
 
 
@@ -568,26 +628,31 @@ fn set_autostart(enabled: bool, state: State<'_, AppState>) -> Result<(), String
 /// blocked / the path does not answer.
 #[tauri::command]
 async fn mtu_scan() -> Result<u16, String> {
-    let probe = |mtu: u16| -> bool {
-        let payload = mtu.saturating_sub(28).to_string();
-        #[cfg(windows)]
-        let args = ["-n", "1", "-w", "1200", "-f", "-l", &payload, "1.1.1.1"];
-        #[cfg(not(windows))]
-        let args = ["-c", "1", "-W", "2", "-M", "do", "-s", &payload, "1.1.1.1"];
-        std::process::Command::new("ping")
-            .args(args)
-            .output()
-            .map(|o| {
-                o.status.success()
-                    && !String::from_utf8_lossy(&o.stdout)
-                        .to_lowercase()
-                        .contains("fragment")
-            })
-            .unwrap_or(false)
-    };
-    minab_fum_ipc::mtu_scan::scan_mtu(probe)
-        .map(minab_fum_ipc::mtu_scan::recommended_tunnel_mtu)
-        .ok_or_else(|| "MTU scan got no answer (ICMP may be blocked)".to_string())
+    tauri::async_runtime::spawn_blocking(|| {
+        let probe = |mtu: u16| -> bool {
+            let payload = mtu.saturating_sub(28).to_string();
+            #[cfg(windows)]
+            let args = ["-n", "1", "-w", "1200", "-f", "-l", &payload, "1.1.1.1"];
+            #[cfg(not(windows))]
+            let args = ["-c", "1", "-W", "2", "-M", "do", "-s", &payload, "1.1.1.1"];
+            let mut cmd = std::process::Command::new("ping");
+            no_window(&mut cmd);
+            cmd.args(args)
+                .output()
+                .map(|o| {
+                    o.status.success()
+                        && !String::from_utf8_lossy(&o.stdout)
+                            .to_lowercase()
+                            .contains("fragment")
+                })
+                .unwrap_or(false)
+        };
+        minab_fum_ipc::mtu_scan::scan_mtu(probe)
+            .map(minab_fum_ipc::mtu_scan::recommended_tunnel_mtu)
+            .ok_or_else(|| "MTU scan got no answer (ICMP may be blocked)".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Service presence/version for the repair flow: `Ping` over IPC.
@@ -636,15 +701,19 @@ async fn shard_delay_test() -> Result<Vec<(String, i64)>, String> {
 
 #[tauri::command]
 async fn service_version() -> Result<String, String> {
-    let (protocol_version, service_version) =
-        minab_fum_ipc::client::ping().map_err(|e| e.to_string())?;
-    if protocol_version != minab_fum_ipc::PROTOCOL_VERSION {
-        return Err(format!(
-            "service protocol v{protocol_version} does not match app              v{}; reinstall/repair the service",
-            minab_fum_ipc::PROTOCOL_VERSION
-        ));
-    }
-    Ok(service_version)
+    tauri::async_runtime::spawn_blocking(|| {
+        let (protocol_version, service_version) =
+            minab_fum_ipc::client::ping().map_err(|e| e.to_string())?;
+        if protocol_version != minab_fum_ipc::PROTOCOL_VERSION {
+            return Err(format!(
+                "service protocol v{protocol_version} does not match app v{}; reinstall/repair the service",
+                minab_fum_ipc::PROTOCOL_VERSION
+            ));
+        }
+        Ok(service_version)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---------- Identity Vault (service-custodied) ----------
@@ -816,7 +885,9 @@ async fn identity_reset(state: State<'_, AppState>) -> Result<IdentityStatusDto,
 async fn install_service_elevated() -> Result<String, String> {
     #[cfg(windows)]
     {
-        win_elevate::run_service_elevated("--install")
+        tauri::async_runtime::spawn_blocking(|| win_elevate::run_service_elevated("--install"))
+            .await
+            .map_err(|e| e.to_string())?
     }
     #[cfg(not(windows))]
     {
@@ -829,7 +900,9 @@ async fn install_service_elevated() -> Result<String, String> {
 async fn uninstall_service_elevated() -> Result<String, String> {
     #[cfg(windows)]
     {
-        win_elevate::run_service_elevated("--uninstall")
+        tauri::async_runtime::spawn_blocking(|| win_elevate::run_service_elevated("--uninstall"))
+            .await
+            .map_err(|e| e.to_string())?
     }
     #[cfg(not(windows))]
     {
@@ -1001,6 +1074,7 @@ fn validate_restore(settings: Value) -> Result<Map<String, Value>, String> {
         ("mtu_wireguard", "number"), ("mtu_wow", "number"),
         ("mtu_psiphon", "number"), ("mtu_tor", "number"),
         ("mtu_foxy", "number"), ("mtu_shard", "number"),
+        ("mtu_lantern", "number"),
         ("foxy_mtu", "number"),
         ("warp_exit_mode_masque", "string"),
         ("warp_exit_mode_wireguard", "string"),
@@ -1110,15 +1184,18 @@ fn reset_settings(state: State<'_, AppState>) -> Result<(), String> {
 /// lines live only in the service, so without this the Core tab was
 /// empty. Service absent = app lines only, honestly.
 #[tauri::command]
-fn get_logs(state: State<'_, AppState>) -> Vec<LogEntry> {
+async fn get_logs(state: State<'_, AppState>) -> Result<Vec<LogEntry>, String> {
     let mut entries: Vec<LogEntry> = state
         .logs
         .lock()
         .map(|logs| logs.iter().cloned().collect())
         .unwrap_or_default();
-    if let Ok((service, _, _, _)) =
+    let svc_logs = tauri::async_runtime::spawn_blocking(|| {
         minab_fum_ipc::client::logs_filtered(0, None, None, None, 0)
-    {
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Ok((service, _, _, _)) = svc_logs {
         entries.extend(service.into_iter().map(|e| LogEntry {
             time: clock_hms(e.unix_ms),
             unix_ms: e.unix_ms,
@@ -1128,16 +1205,20 @@ fn get_logs(state: State<'_, AppState>) -> Vec<LogEntry> {
         }));
         entries.sort_by_key(|e| e.unix_ms);
     }
-    entries
+    Ok(entries)
 }
 
 #[tauri::command]
-fn clear_logs(state: State<'_, AppState>) {
+async fn clear_logs(state: State<'_, AppState>) -> Result<(), String> {
     if let Ok(mut logs) = state.logs.lock() {
         logs.clear();
     }
     // Clear the service ring too, or Core lines reappear next poll.
-    let _ = minab_fum_ipc::client::request(minab_fum_ipc::Request::ClearLogs);
+    let _ = tauri::async_runtime::spawn_blocking(|| {
+        minab_fum_ipc::client::request(minab_fum_ipc::Request::ClearLogs)
+    })
+    .await;
+    Ok(())
 }
 
 /// Let the frontend record real UI events (navigation, profile or
@@ -1157,9 +1238,12 @@ fn log_event(level: String, source: String, message: String, state: State<'_, Ap
 /// data dir, not files in the app config dir. The service refuses
 /// while connected; that error (and service-absent) is surfaced.
 #[tauri::command]
-fn clear_gateway_cache(state: State<'_, AppState>) -> Result<u32, String> {
-    let removed = minab_fum_ipc::client::clear_gateway_cache()
-        .map_err(|e| e.to_string())?;
+async fn clear_gateway_cache(state: State<'_, AppState>) -> Result<u32, String> {
+    let removed = tauri::async_runtime::spawn_blocking(|| {
+        minab_fum_ipc::client::clear_gateway_cache().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     state.push_log(
         "info",
         "app",
@@ -1313,6 +1397,12 @@ struct InstalledApp {
 /// Program Files folders. The .exe browse dialog covers the rest.
 #[tauri::command]
 async fn list_installed_apps() -> Vec<InstalledApp> {
+    tauri::async_runtime::spawn_blocking(list_installed_apps_blocking)
+        .await
+        .unwrap_or_default()
+}
+
+fn list_installed_apps_blocking() -> Vec<InstalledApp> {
     let mut apps: Vec<InstalledApp> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
@@ -1411,6 +1501,7 @@ fn foxy_curl(
 ) -> Result<(u16, String), String> {
     use std::io::Write;
     let mut cmd = std::process::Command::new("curl.exe");
+    no_window(&mut cmd);
     cmd.args([
         "-sS",
         "-i",
@@ -1777,13 +1868,17 @@ async fn psiphon_regions() -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-fn foxy_sign_out() -> Result<(), String> {
-    match minab_fum_ipc::client::request(minab_fum_ipc::Request::FoxySignOut) {
-        Ok(minab_fum_ipc::Response::Ack) => Ok(()),
-        Ok(minab_fum_ipc::Response::Error { message, .. }) => Err(message),
-        Ok(_) => Err("unexpected service response".into()),
-        Err(e) => Err(format!("service unavailable: {e}")),
-    }
+async fn foxy_sign_out() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        match minab_fum_ipc::client::request(minab_fum_ipc::Request::FoxySignOut) {
+            Ok(minab_fum_ipc::Response::Ack) => Ok(()),
+            Ok(minab_fum_ipc::Response::Error { message, .. }) => Err(message),
+            Ok(_) => Err("unexpected service response".into()),
+            Err(e) => Err(format!("service unavailable: {e}")),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---------- Shell: tray, notifications, window behaviour, updates ----------
@@ -2087,7 +2182,9 @@ fn curl_program() -> &'static str {
 }
 
 fn http_get(url: &str) -> Result<(u16, String), String> {
-    let out = std::process::Command::new(curl_program())
+    let mut cmd = std::process::Command::new(curl_program());
+    no_window(&mut cmd);
+    let out = cmd
         .args([
             "-sS",
             "-i",
@@ -2271,7 +2368,9 @@ fn download_and_launch_installer(app: &AppHandle, info: &UpdateInfo) -> Result<(
             "app",
             &format!("Downloading update {} ({name})", info.latest_version),
         );
-        let out = std::process::Command::new(curl_program())
+        let mut cmd = std::process::Command::new(curl_program());
+        no_window(&mut cmd);
+        let out = cmd
             .args([
                 "-L",
                 "--fail",
