@@ -840,16 +840,14 @@ impl ServiceState {
         } else {
             Some(notes.join("; "))
         };
-        guard.log(
-            "info",
-            format!(
-                "connected: protocol={} mode={:?} exit={:?} kill_switch_enforced={}",
-                guard.status.protocol,
-                config.tunnel_mode,
-                guard.status.exit_ip,
-                guard.status.kill_switch_enforced
-            ),
+        let connected_msg = format!(
+            "connected: protocol={} mode={:?} exit={:?} kill_switch_enforced={}",
+            guard.status.protocol,
+            config.tunnel_mode,
+            guard.status.exit_ip,
+            guard.status.kill_switch_enforced
         );
+        guard.log("info", connected_msg);
     }
 
     fn connect(&mut self, config: CoreConfig) -> Response {
