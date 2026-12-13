@@ -36,6 +36,7 @@ const PROTOCOLS: { id: ProtocolId; label: string; modeLabel: string; icon: strin
   { id: "tor", label: "Tor", modeLabel: "Tor", icon: "onion", desc: "descTor" },
   { id: "foxy", label: "Foxy", modeLabel: "Foxy", icon: "flame", desc: "descFoxy" },
   { id: "shard", label: "SHARD", modeLabel: "SHARD", icon: "gem", desc: "descShard" },
+  { id: "lantern", label: "Lantern", modeLabel: "Lantern", icon: "flame", desc: "descLantern" },
 ];
 
 const ICONS: Record<string, string> = {

@@ -268,8 +268,8 @@ pub struct TunnelStatus {
 }
 
 #[tauri::command]
-fn tunnel_status(state: State<'_, AppState>) -> TunnelStatus {
-    current_status(&state)
+async fn tunnel_status(state: State<'_, AppState>) -> Result<TunnelStatus, String> {
+    Ok(current_status(&state))
 }
 
 /// Status snapshot shared by the UI command and the tray watcher.
@@ -379,12 +379,12 @@ fn disconnect_tunnel_inner(state: &AppState) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn connect_tunnel(state: State<'_, AppState>) -> Result<(), String> {
+async fn connect_tunnel(state: State<'_, AppState>) -> Result<(), String> {
     connect_from_settings(&state)
 }
 
 #[tauri::command]
-fn disconnect_tunnel(state: State<'_, AppState>) -> Result<(), String> {
+async fn disconnect_tunnel(state: State<'_, AppState>) -> Result<(), String> {
     disconnect_tunnel_inner(&state)
 }
 
@@ -567,7 +567,7 @@ fn set_autostart(enabled: bool, state: State<'_, AppState>) -> Result<(), String
 /// recommended tunnel MTU, or an honest error when ICMP is
 /// blocked / the path does not answer.
 #[tauri::command]
-fn mtu_scan() -> Result<u16, String> {
+async fn mtu_scan() -> Result<u16, String> {
     let probe = |mtu: u16| -> bool {
         let payload = mtu.saturating_sub(28).to_string();
         #[cfg(windows)]
@@ -635,7 +635,7 @@ async fn shard_delay_test() -> Result<Vec<(String, i64)>, String> {
 }
 
 #[tauri::command]
-fn service_version() -> Result<String, String> {
+async fn service_version() -> Result<String, String> {
     let (protocol_version, service_version) =
         minab_fum_ipc::client::ping().map_err(|e| e.to_string())?;
     if protocol_version != minab_fum_ipc::PROTOCOL_VERSION {
@@ -813,7 +813,7 @@ async fn identity_reset(state: State<'_, AppState>) -> Result<IdentityStatusDto,
 /// `runas` verb and waits for its exit code. The app itself never
 /// elevates and never writes service registration directly.
 #[tauri::command]
-fn install_service_elevated() -> Result<String, String> {
+async fn install_service_elevated() -> Result<String, String> {
     #[cfg(windows)]
     {
         win_elevate::run_service_elevated("--install")
@@ -826,7 +826,7 @@ fn install_service_elevated() -> Result<String, String> {
 
 /// Remove the Windows service via one UAC elevation (`--uninstall`).
 #[tauri::command]
-fn uninstall_service_elevated() -> Result<String, String> {
+async fn uninstall_service_elevated() -> Result<String, String> {
     #[cfg(windows)]
     {
         win_elevate::run_service_elevated("--uninstall")
@@ -1312,7 +1312,7 @@ struct InstalledApp {
 /// Start Menu shortcuts (all users + current user) plus top-level
 /// Program Files folders. The .exe browse dialog covers the rest.
 #[tauri::command]
-fn list_installed_apps() -> Vec<InstalledApp> {
+async fn list_installed_apps() -> Vec<InstalledApp> {
     let mut apps: Vec<InstalledApp> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
