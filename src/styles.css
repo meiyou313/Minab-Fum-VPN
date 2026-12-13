@@ -322,7 +322,7 @@ html[data-theme="light"] .dial-core {
 [dir="rtl"] .icon-btn svg, [dir="rtl"] .row-chevron svg, [dir="rtl"] .rail-more svg { transform: scaleX(-1); }
 [dir="rtl"] .row-chevron.open svg { transform: scaleX(-1) rotate(90deg); }
 
-.page-head { display: flex; align-items: flex-start; gap: 12px; padding: 2px 0 16px; }
+.page-head { flex: none; display: flex; align-items: flex-start; gap: 12px; padding: 2px 0 16px; }
 .page-titles h1 { font-size: 22px; font-weight: 650; }
 .page-titles p { font-size: 13.5px; color: var(--muted); margin-top: 3px; }
 .group-label { font-size: 11.5px; letter-spacing: 0.12em; color: var(--muted); font-weight: 700; margin: 18px 2px 9px; }
@@ -399,13 +399,13 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 .action-cell:not(:disabled):hover { color: var(--primary-text); border-color: var(--primary); }
 
 .logs-page { display: flex; flex-direction: column; }
-.log-tabs { display: flex; gap: 6px; margin-bottom: 10px; }
+.log-tabs { flex: none; display: flex; gap: 6px; margin-bottom: 10px; }
 .log-tab {
   flex: 1; padding: 9px 0; border-radius: 999px; border: 1px solid var(--divider);
   background: var(--surface); color: var(--muted); font: inherit; font-size: 13.5px; font-weight: 650; cursor: pointer;
 }
 .log-tab[aria-selected="true"] { color: var(--primary-text); border-color: var(--primary); background: var(--selected-surface); }
-.log-toolbar { display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 10px; }
+.log-toolbar { flex: none; display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 10px; }
 .log-view {
   flex: 1; min-height: 240px; overflow: auto; padding: 13px 15px;
   font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; line-height: 1.65;
@@ -540,7 +540,7 @@ html[lang="fa"] *, html[lang="zh"] * { letter-spacing: normal !important; }
 
 .metric-sub { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .service-repair { align-self: center; margin-top: 6px; padding: 8px 14px; font-size: 13px; }
-.log-search { margin-bottom: 10px; }
+.log-search { flex: none; margin-bottom: 10px; }
 .exit-card { cursor: pointer; }
 
 /* ---------- batch E4: dial states, a11y, per-language fonts ---------- */

@@ -41,7 +41,7 @@ use crate::netwatch::{decide, restart_action, NetWatcher, RecoveryAction};
 use crate::orchestration::{
     bridge_socks_addr, connect_wait_timeout, dns_servers_for, local_ipv4_addrs,
     manual_endpoint_ip, select_tun_ipv4, wait_for_transport,
-    wait_for_transport_cancellable, BridgeHandle, RateTracker, TUN_IPV6,
+    wait_for_transport_cancellable_live, BridgeHandle, RateTracker, TUN_IPV6,
 };
 use crate::psiphon_transport::{PsiphonPaths, PsiphonTransport};
 use crate::routes::{RoutePlan, RouteTransaction};
@@ -701,8 +701,18 @@ impl ServiceState {
     ) {
         let split = SplitTunnelConfig::from_core(&config.split_tunnel);
         let mut notes = Self::split_connect_notes(&config, &split);
+        if let Ok(mut guard) = state.lock() {
+            if guard.connect_generation != gen || cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            guard.log(
+                "info",
+                format!("connect: starting {} transport...", config.effective_wire_protocol()),
+            );
+        }
         let mut transport = Self::make_transport(&config);
         if let Err(error) = transport.start(&config) {
+            let events = transport.drain_events();
             let (next_state, message) = match error {
                 TransportError::NotImplemented(message) => {
                     (TunnelState::Disconnected, message)
@@ -713,6 +723,11 @@ impl ServiceState {
                 TransportError::Failed(message) => (TunnelState::Failed, message),
             };
             if let Ok(mut guard) = state.lock() {
+                for event in events {
+                    if let StatusEvent::Log { level, message } = event {
+                        guard.log_core(&level, message);
+                    }
+                }
                 if guard.connect_generation == gen && !cancel.load(Ordering::SeqCst) {
                     guard.connect_cancel = None;
                     guard.status.state = next_state;
@@ -726,7 +741,13 @@ impl ServiceState {
             let _ = transport.stop();
             return;
         }
+        let start_events = transport.drain_events();
         if let Ok(mut guard) = state.lock() {
+            for event in start_events {
+                if let StatusEvent::Log { level, message } = event {
+                    guard.log_core(&level, message);
+                }
+            }
             if guard.connect_generation != gen {
                 drop(guard);
                 let _ = transport.stop();
@@ -738,7 +759,7 @@ impl ServiceState {
             );
         }
 
-        let wait_result = wait_for_transport_cancellable(
+        let wait_result = wait_for_transport_cancellable_live(
             transport.as_mut(),
             connect_wait_timeout(),
             Duration::from_millis(500),
@@ -750,12 +771,25 @@ impl ServiceState {
                     }
                 }
             },
+            &mut |level, message| {
+                if let Ok(mut guard) = state.lock() {
+                    if guard.connect_generation == gen {
+                        guard.log_core(level, message);
+                    }
+                }
+            },
         );
         let proven = match wait_result {
-            Ok((status, events)) => (status, events),
+            Ok(status) => status,
             Err(crate::orchestration::WaitError::Failed(message)) => {
                 let _ = transport.stop();
+                let tail_events = transport.drain_events();
                 if let Ok(mut guard) = state.lock() {
+                    for event in tail_events {
+                        if let StatusEvent::Log { level, message } = event {
+                            guard.log_core(&level, message);
+                        }
+                    }
                     if guard.connect_generation == gen && !cancel.load(Ordering::SeqCst) {
                         guard.connect_cancel = None;
                         guard.status.state = TunnelState::Failed;
@@ -777,12 +811,6 @@ impl ServiceState {
             return;
         }
         guard.connect_cancel = None;
-        let (proven, events) = proven;
-        for event in events {
-            if let StatusEvent::Log { level, message } = event {
-                guard.log_core(&level, message);
-            }
-        }
         guard.log(
             "info",
             format!(

@@ -632,7 +632,7 @@ async fn mtu_scan() -> Result<u16, String> {
         let probe = |mtu: u16| -> bool {
             let payload = mtu.saturating_sub(28).to_string();
             #[cfg(windows)]
-            let args = ["-n", "1", "-w", "1200", "-f", "-l", &payload, "1.1.1.1"];
+            let args = ["-n", "1", "-w", "600", "-f", "-l", &payload, "1.1.1.1"];
             #[cfg(not(windows))]
             let args = ["-c", "1", "-W", "2", "-M", "do", "-s", &payload, "1.1.1.1"];
             let mut cmd = std::process::Command::new("ping");
@@ -944,9 +944,9 @@ mod win_elevate {
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS;
-        info.lpVerb = (verb.as_ptr());
-        info.lpFile = (file.as_ptr());
-        info.lpParameters = (params.as_ptr());
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
         info.nShow = SW_HIDE;
         let ok = unsafe { ShellExecuteExW(&mut info) };
         if ok == 0 {
@@ -2342,6 +2342,16 @@ fn open_url(url: &str) -> Result<(), String> {
         .map_err(|e| format!("could not open browser: {e}"))
 }
 
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("only https URLs may be opened".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || open_url(&url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Download the installer, verify its size, disconnect (after the
 /// download, so a filtered network can use the tunnel to fetch it),
 /// then launch the installer. The caller exits the app right after
@@ -2634,7 +2644,8 @@ pub fn run() {
             autostart_registered,
             set_autostart,
             check_for_updates,
-            install_update
+            install_update,
+            open_external_url
         ])
         .on_window_event(|window, event| {
             // Close hides to the tray (background running); tray Quit

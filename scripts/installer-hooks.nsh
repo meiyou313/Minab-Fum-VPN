@@ -21,7 +21,7 @@
   DetailPrint "Stopping Minab Fum VPN service (upgrade)..."
   nsExec::ExecToLog 'sc.exe stop MinabFumService'
   Pop $0
-  Sleep 1000
+  Sleep 2000
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

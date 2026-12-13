@@ -69,7 +69,9 @@ pub fn select_tun_ipv4(local: &[Ipv4Addr]) -> (Ipv4Addr, u8) {
 pub fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
     #[cfg(windows)]
     {
-        if let Ok(out) = std::process::Command::new("ipconfig").output() {
+        let mut cmd = std::process::Command::new("ipconfig");
+        crate::win_util::no_window(&mut cmd);
+        if let Ok(out) = cmd.output() {
             let text = String::from_utf8_lossy(&out.stdout);
             return text
                 .split_whitespace()
@@ -208,18 +210,53 @@ pub fn wait_for_transport_cancellable(
     cancel: &AtomicBool,
     log: &mut dyn FnMut(&str, String),
 ) -> Result<(TransportStatus, Vec<StatusEvent>), WaitError> {
+    let mut collected: Vec<StatusEvent> = Vec::new();
+    let status = wait_for_transport_cancellable_live(
+        transport,
+        timeout,
+        poll_interval,
+        cancel,
+        log,
+        &mut |level, message| {
+            collected.push(StatusEvent::Log {
+                level: level.to_string(),
+                message,
+            });
+        },
+    )?;
+    Ok((status, collected))
+}
+
+pub fn wait_for_transport_cancellable_live(
+    transport: &mut dyn Transport,
+    timeout: Duration,
+    poll_interval: Duration,
+    cancel: &AtomicBool,
+    log_service: &mut dyn FnMut(&str, String),
+    log_core: &mut dyn FnMut(&str, String),
+) -> Result<TransportStatus, WaitError> {
     let started = Instant::now();
     let mut last_log = Instant::now();
-    let mut events: Vec<StatusEvent> = Vec::new();
+    let mut drain_core = |t: &mut dyn Transport| {
+        for event in t.drain_events() {
+            if let StatusEvent::Log { level, message } = event {
+                log_core(&level, message);
+            }
+        }
+    };
     loop {
+        drain_core(transport);
         if cancel.load(Ordering::SeqCst) {
             return Err(WaitError::Failed("connection cancelled".to_string()));
         }
-        events.extend(transport.drain_events());
         let status = transport.poll_status();
         match status.state {
-            TransportState::Connected => return Ok((status, events)),
+            TransportState::Connected => {
+                drain_core(transport);
+                return Ok(status);
+            }
             TransportState::Failed => {
+                drain_core(transport);
                 let reason = status
                     .message
                     .clone()
@@ -227,6 +264,7 @@ pub fn wait_for_transport_cancellable(
                 return Err(WaitError::Failed(reason));
             }
             TransportState::Disconnected => {
+                drain_core(transport);
                 return Err(WaitError::Failed(
                     status
                         .message
@@ -237,6 +275,7 @@ pub fn wait_for_transport_cancellable(
             TransportState::Connecting | TransportState::Degraded => {}
         }
         if started.elapsed() >= timeout {
+            drain_core(transport);
             return Err(WaitError::Failed(format!(
                 "transport did not prove a working tunnel within {}s; \
                  no connection is claimed",
@@ -245,7 +284,7 @@ pub fn wait_for_transport_cancellable(
         }
         if last_log.elapsed() >= Duration::from_secs(15) {
             last_log = Instant::now();
-            log(
+            log_service(
                 "info",
                 format!(
                     "connect: still waiting for transport data-plane proof ({}s elapsed)",

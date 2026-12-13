@@ -11,6 +11,17 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Suppress flashing console windows when spawning helper processes on Windows.
+pub fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// A GUID in Win32 layout (`GUID` in windows-sys has the same
 /// repr(C) shape). Kept as our own type so parsing/formatting is
 /// pure and testable off-Windows; callers transmute the pointer.

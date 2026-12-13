@@ -111,9 +111,9 @@ jobs:
         with:
           generate_release_notes: false
           body: |
-            - Fixed app freezes and false service-unavailable errors while connecting
-            - Fixed connect/disconnect handling and automatic service startup on install/repair
-            - Fixed Lantern protocol selection on the Home screen and VPN tunnel routing for Lantern, SHARD, Foxy, and DNS tunnels
-            - Fixed Home screen layout overlaps, splash flicker, toast styling, and hidden background command windows
+            - Fixed Back button navigation on Logs and dropped clicks on the Home screen
+            - Fixed Lantern startup, clean shutdown without orphan daemons, and live Core logs for all protocols
+            - Fixed connect button canceling, instant connecting feedback, and visible error messages for unconfigured transports
+            - Fixed Exit IP lookup, DNS fetch test, update checker, and external GitHub links
           files: |
             dist/**/*

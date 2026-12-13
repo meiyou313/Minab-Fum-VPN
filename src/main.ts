@@ -2,7 +2,7 @@ import "./assets/fonts.css";
 import "./styles.css";
 import { t, setLang, getLang, LANGS, type Lang, type StringKey } from "./i18n";
 import {
-  loadSettings, getString, getBool, getNumber, getSetting, setSetting,
+  loadSettings, isTauri, getString, getBool, getNumber, getSetting, setSetting,
   activeProfile, exportSettings, replaceSettings, resetSettings, validateBackupSettings,
   fetchLogs, clearLogs, logEvent, clearGatewayCache, type LogEntry,
   fetchIdentityStatus, provisionIdentity, exportIdentity, importIdentity,
@@ -14,7 +14,7 @@ import {
 // connection claims — the dial only reflects state reported by the
 // Rust core, and rows whose screens land in later phases say so.
 
-const APP_VERSION = "0.1.2"; // keep in sync with src-tauri/tauri.conf.json
+const APP_VERSION = "0.1.3"; // keep in sync with src-tauri/tauri.conf.json
 // Uncertain: exact repo slug not confirmed; checklist says the About
 // source link points at the Minab-Fum-VPN repo.
 const GITHUB_URL = "https://github.com/meiyou313/Minab-Fum-VPN";
@@ -158,8 +158,16 @@ const state = {
   anim: "" as "" | "enter" | "exit",
 };
 
-const screen = (): Screen => state.stack[state.stack.length - 1];
+const screen = (): Screen => state.stack[state.stack.length - 1] ?? "home";
 const protocol = (): ProtocolId => fromCoreProtocol(getString("default_protocol"));
+
+let pointerIsDown = false;
+document.addEventListener("pointerdown", () => { pointerIsDown = true; }, true);
+document.addEventListener("pointerup", () => { pointerIsDown = false; }, true);
+document.addEventListener("pointercancel", () => { pointerIsDown = false; }, true);
+
+let lastProtocolWrite: Promise<unknown> = Promise.resolve();
+let backInFlight = false;
 
 function applyAppearance(): void {
   document.documentElement.dataset.theme = getString("theme_mode") === "light" ? "light" : "dark";
@@ -182,6 +190,8 @@ function toast(message: string): void {
 }
 
 function nav(next: Screen): void {
+  if (screen() === next) return;
+  backInFlight = false;
   if (next === "warp") state.vault.checked = false;
   if (next === "foxy") void fetchFoxyStatus();
   if (next === "settings") { void fetchShardUser(); void fetchPsiphonRegions(); }
@@ -194,10 +204,12 @@ function nav(next: Screen): void {
 
 function back(): void {
   if (state.dialog) { state.dialog = null; render(); return; }
-  if (state.stack.length <= 1) return;
+  if (backInFlight || state.stack.length <= 1) return;
+  backInFlight = true;
   const page = document.querySelector(".page");
   const finish = (): void => {
-    state.stack.pop();
+    if (state.stack.length > 1) state.stack.pop();
+    backInFlight = false;
     state.openPicker = null;
     state.anim = "";
     render();
@@ -338,7 +350,7 @@ function statusSub(): string {
   if (st.latencyMs != null && isActive()) bits.push(`${t("latency")} ${st.latencyMs} ms`);
   if ((st.sessionSecs ?? 0) > 0 && isActive()) bits.push(`${t("session")} ${fmtDuration(st.sessionSecs ?? 0)}`);
   if (st.killSwitchDesired) bits.push(`${t("killSwitch")}: ${st.killSwitchEnforced ? t("killSwitchEnforced") : t("killSwitchNotEnforced")}`);
-  if (st.message && st.state === "failed") bits.push(st.message);
+  if (st.message && (st.state === "failed" || st.state === "disconnected")) bits.push(st.message);
   return bits.join(" · ");
 }
 
@@ -476,7 +488,7 @@ function bindHome(): void {
     cell.addEventListener("click", () => {
       if (longPressed) return;
       if (isActive()) { toast(t("disconnectFirst")); return; }
-      setSetting("default_protocol", toCoreProtocol(cell.dataset.protocol as ProtocolId));
+      lastProtocolWrite = setSetting("default_protocol", toCoreProtocol(cell.dataset.protocol as ProtocolId));
       render();
     });
   });
@@ -1001,13 +1013,20 @@ function logsHtml(): string {
   </div></div>`;
 }
 
+let logsRefreshing = false;
 async function refreshLogs(): Promise<void> {
-  state.logs.entries = await fetchLogs();
-  const view = document.getElementById("log-view");
-  if (view) {
-    const nearBottom = view.scrollTop + view.clientHeight >= view.scrollHeight - 40;
-    view.innerHTML = logLinesHtml();
-    if (nearBottom) view.scrollTop = view.scrollHeight;
+  if (logsRefreshing) return;
+  logsRefreshing = true;
+  try {
+    state.logs.entries = await fetchLogs();
+    const view = document.getElementById("log-view");
+    if (view) {
+      const nearBottom = view.scrollTop + view.clientHeight >= view.scrollHeight - 40;
+      view.innerHTML = logLinesHtml();
+      if (nearBottom) view.scrollTop = view.scrollHeight;
+    }
+  } finally {
+    logsRefreshing = false;
   }
 }
 
@@ -1604,16 +1623,37 @@ function isNewer(remote: string, current: string): boolean {
   return false;
 }
 
+async function openExternal(url: string): Promise<void> {
+  if (isTauri()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("open_external_url", { url });
+      return;
+    } catch { /* fallback below */ }
+  }
+  window.open(url, "_blank");
+}
+
 async function checkForUpdates(): Promise<void> {
   toast(t("checkingUpdates"));
   try {
-    const res = await fetch(`https://api.github.com/repos/meiyou313/Minab-Fum-VPN/releases/latest`, {
-      headers: { Accept: "application/vnd.github+json" },
-    });
-    if (res.status === 404) { toast(t("noUpdateAvailable")); return; }
-    if (!res.ok) throw new Error(String(res.status));
-    const data = (await res.json()) as { tag_name?: string; html_url?: string };
-    const remote = data.tag_name ?? "";
+    let remote = "";
+    let releaseUrl = `${GITHUB_URL}/releases`;
+    if (isTauri()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const info = await invoke<{ latestVersion: string; releaseUrl: string; updateAvailable: boolean }>("check_for_updates");
+      remote = info.latestVersion ?? "";
+      releaseUrl = info.releaseUrl || releaseUrl;
+    } else {
+      const res = await fetch(`https://api.github.com/repos/meiyou313/Minab-Fum-VPN/releases/latest`, {
+        headers: { Accept: "application/vnd.github+json" },
+      });
+      if (res.status === 404) { toast(t("noUpdateAvailable")); return; }
+      if (!res.ok) throw new Error(String(res.status));
+      const data = (await res.json()) as { tag_name?: string; html_url?: string };
+      remote = data.tag_name ?? "";
+      releaseUrl = data.html_url ?? releaseUrl;
+    }
     if (!remote || !isNewer(remote, APP_VERSION)) {
       state.dialog = { title: t("upToDate"), body: `${t("appName")} ${APP_VERSION}`, confirm: t("done"), action: "dismiss" };
     } else {
@@ -1622,7 +1662,7 @@ async function checkForUpdates(): Promise<void> {
         body: `${t("updateBody").replace("{new}", remote.replace(/^v/, "")).replace("{current}", APP_VERSION)}\n\n${t("updateBrowserNote")}`,
         confirm: t("updateBtn"),
         action: "openupdate",
-        url: data.html_url ?? `${GITHUB_URL}/releases`,
+        url: releaseUrl,
       };
     }
     render();
@@ -1964,7 +2004,8 @@ function render(): void {
     : current === "splitapps" ? splitAppsHtml()
     : current === "donate" ? donateHtml()
     : current === "dnstunnel" ? dnsTunnelHtml()
-    : logsHtml();
+    : current === "logs" ? logsHtml()
+    : homeHtml();
   app.innerHTML = `<div class="screen${state.anim === "enter" ? " page-enter" : ""}">${body}</div>${dialogHtml()}${langPickerHtml()}`;
   state.anim = "";
   const scroller = app.querySelector<HTMLElement>(".page-scroll");
@@ -2215,7 +2256,7 @@ async function handleAction(action: string): Promise<void> {
       return;
     }
     case "telegram": toast(t("telegramNotSet")); return;
-    case "github": window.open(GITHUB_URL, "_blank"); return;
+    case "github": void openExternal(GITHUB_URL); return;
     case "backup": {
       // exportSettings strips secrets + transient keys.
       const json = JSON.stringify({ format: "minab-fum-vpn-settings", version: 1, settings: exportSettings() }, null, 2);
@@ -2301,7 +2342,7 @@ async function handleDialogConfirm(): Promise<void> {
     render();
     return;
   } else if (d.action === "openupdate") {
-    window.open(d.url ?? `${GITHUB_URL}/releases`, "_blank");
+    void openExternal(d.url ?? `${GITHUB_URL}/releases`);
     render();
   } else if (d.action === "dismiss") {
     render();
@@ -2550,65 +2591,75 @@ async function connectWithMtuScan(
 
 async function runAutoScan(invoke: (c: string) => Promise<unknown>): Promise<void> {
   const before = protocol();
-  const start = AUTO_SCAN_LADDER.indexOf(before);
+  const start = Math.max(0, AUTO_SCAN_LADDER.indexOf(before));
   autoScanAbort = false;
-  for (let i = start; i < AUTO_SCAN_LADDER.length; i++) {
-    const rung = AUTO_SCAN_LADDER[i];
-    setSetting("default_protocol", toCoreProtocol(rung));
-    toast(t("autoScanTrying").replace("{p}", PROTOCOLS.find((p) => p.id === rung)?.label ?? rung));
-    render();
-    try { await connectWithMtuScan(invoke); } catch { /* failure surfaces via status */ }
-    const deadline = Date.now() + AUTO_SCAN_BUDGET_MS[rung];
-    let won = false;
-    while (Date.now() < deadline && !autoScanAbort) {
-      await new Promise((r) => setTimeout(r, 2000));
-      await pollStatus();
-      if (["connected", "degraded"].includes(state.status.state)) { won = true; break; }
-      if (state.status.state === "failed") break;
+  autoScanRunning = true;
+  try {
+    for (let i = start; i < AUTO_SCAN_LADDER.length; i++) {
+      const rung = AUTO_SCAN_LADDER[i];
+      await setSetting("default_protocol", toCoreProtocol(rung));
+      toast(t("autoScanTrying").replace("{p}", PROTOCOLS.find((p) => p.id === rung)?.label ?? rung));
+      render();
+      try { await connectWithMtuScan(invoke); } catch { /* failure surfaces via status */ }
+      const deadline = Date.now() + AUTO_SCAN_BUDGET_MS[rung];
+      let won = false;
+      while (Date.now() < deadline && !autoScanAbort) {
+        await new Promise((r) => setTimeout(r, 2000));
+        await pollStatus();
+        if (["connected", "degraded"].includes(state.status.state)) { won = true; break; }
+        if (state.status.state === "failed" || (state.status.state === "disconnected" && state.status.message)) break;
+      }
+      if (autoScanAbort) { await setSetting("default_protocol", toCoreProtocol(before)); return; }
+      if (won) { await setSetting("auto_scan_done", true); return; }
+      try { await invoke("disconnect_tunnel"); } catch { /* already down */ }
+      await new Promise((r) => setTimeout(r, 1500)); // handover gap
     }
-    if (autoScanAbort) { setSetting("default_protocol", toCoreProtocol(before)); return; }
-    if (won) { setSetting("auto_scan_done", true); return; }
-    try { await invoke("disconnect_tunnel"); } catch { /* already down */ }
-    await new Promise((r) => setTimeout(r, 1500)); // handover gap
+    await setSetting("auto_scan_done", true);
+    await setSetting("default_protocol", toCoreProtocol(before));
+    toast(t("autoScanNone"));
+    await pollStatus();
+  } finally {
+    autoScanRunning = false;
   }
-  setSetting("auto_scan_done", true);
-  setSetting("default_protocol", toCoreProtocol(before));
-  toast(t("autoScanNone"));
-  await pollStatus();
 }
 
-let tunnelActionInFlight = false;
+let connectStarting = false;
+let autoScanRunning = false;
 let statusPollInFlight = false;
+let lastStatusRenderKey = "";
 
 async function toggleTunnel(): Promise<void> {
-  if (tunnelActionInFlight) return;
-  tunnelActionInFlight = true;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
-    const active = ["connected", "connecting", "degraded"].includes(state.status.state);
+    const active = ["connected", "connecting", "degraded"].includes(state.status.state) || connectStarting || autoScanRunning;
     if (active) {
       autoScanAbort = true;
+      connectStarting = false;
       await invoke("disconnect_tunnel");
+      await pollStatus();
+      return;
+    }
+    connectStarting = true;
+    await lastProtocolWrite;
+    state.status = {
+      ...state.status,
+      state: "connecting",
+      protocol: toCoreProtocol(protocol()),
+      message: null,
+    };
+    if (screen() === "home") render();
+    if (!getBool("auto_scan_done") && getString("tunnel_mode") !== "socks" && AUTO_SCAN_LADDER.includes(protocol())) {
+      connectStarting = false;
+      await runAutoScan(invoke as (c: string) => Promise<unknown>);
     } else {
-      state.status = {
-        ...state.status,
-        state: "connecting",
-        protocol: toCoreProtocol(protocol()),
-        message: null,
-      };
-      if (screen() === "home") render();
-      if (!getBool("auto_scan_done") && getString("tunnel_mode") !== "socks" && AUTO_SCAN_LADDER.includes(protocol())) {
-        await runAutoScan(invoke as (c: string) => Promise<unknown>);
-      } else {
-        await connectWithMtuScan(invoke as (c: string) => Promise<unknown>);
-      }
+      await connectWithMtuScan(invoke as (c: string) => Promise<unknown>);
+      connectStarting = false;
     }
     await pollStatus();
   } catch (e) {
+    connectStarting = false;
     toast(String(e));
     await pollStatus();
-  } finally {
-    tunnelActionInFlight = false;
   }
 }
 
@@ -2618,7 +2669,15 @@ async function pollStatus(): Promise<void> {
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     const prevState = state.status.state;
-    state.status = await invoke<Status>("tunnel_status");
+    const nextStatus = await invoke<Status>("tunnel_status");
+    if (connectStarting && nextStatus.state === "disconnected" && nextStatus.serviceAvailable !== false) {
+      // Preserve immediate connecting state while pre-connect MTU scan runs.
+    } else {
+      state.status = nextStatus;
+    }
+    if (prevState === "connecting" && nextStatus.state === "disconnected" && nextStatus.message) {
+      toast(nextStatus.message);
+    }
     if (state.status.latencyMs != null && isActive()) {
       state.latencyHistory.push(state.status.latencyMs);
       if (state.latencyHistory.length > 24) state.latencyHistory.shift();
@@ -2627,7 +2686,11 @@ async function pollStatus(): Promise<void> {
         && ["connected", "degraded", "disconnected"].includes(state.status.state)) {
       void refreshExitIp();
     }
-    if (screen() === "home" || screen() === "traffic") render();
+    const renderKey = `${JSON.stringify(state.status)}|${state.exit.ip}|${state.exit.loading}|${state.exit.failed}`;
+    if ((screen() === "home" || screen() === "traffic") && renderKey !== lastStatusRenderKey && !pointerIsDown) {
+      lastStatusRenderKey = renderKey;
+      render();
+    }
     if (screen() === "foxy" && !state.foxy.status?.signedIn
         && Date.now() - state.foxy.checkedAt > 15000) {
       void fetchFoxyStatus();

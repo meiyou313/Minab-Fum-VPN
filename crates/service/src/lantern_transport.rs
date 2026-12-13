@@ -4,26 +4,21 @@
 //! DNS-tunnel transports. `dns_tunnel_transport` re-exports
 //! [`LanternTransport`] for existing callers.
 //!
-//! Opt-in / permission gate (docs/dns-tunnels.md §Lantern): default
-//! installers stage no Lantern binaries, and a missing or partial
-//! engine is reported honestly (core `LanternSettings::start_gate`)
-//! — never faked, never silently downgraded. Connected requires
-//! the shared data-plane probe on the SOCKS port, same as every
-//! transport.
-//!
-//! Fixed-pipe hazard: radiance IPC is `\\.\pipe\Lantern\lantern`
-//! with no name option at the pin, so an official Lantern daemon
-//! owns the same pipe. If we spawned our daemon anyway it would
-//! exit, and a racing CLI call could set/connect/disconnect the
-//! *official* daemon. Defences, in order: preflight the pipe
-//! directory and refuse to start while the pipe exists; verify our
-//! daemon child is alive before and after every CLI step; only run
-//! the IPC disconnect on stop when our own radiance daemon is the
-//! engine that started and is still alive (never for the legacy
-//! headless client, never after our daemon already died).
+//! Supervision runs in a background thread so `start()` returns
+//! `Connecting` immediately (cancellable via `stop()`), streams
+//! `lanternd` stdout/stderr + CLI progress into `drain_events()`,
+//! sets `_LANTERND_CHILD=1` and `RADIANCE_LOG_TO_STDOUT=true` so no
+//! babysitter child is orphaned on Windows, and kills `lanternd`
+//! cleanly on stop.
 
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use minab_fum_core::lantern::{
@@ -35,7 +30,11 @@ use minab_fum_core::{
     TransportState, TransportStatus,
 };
 
-use crate::dns_tunnel_transport::{await_data_plane, data_base};
+use crate::dns_tunnel_transport::data_base;
+use crate::supervisor::{probe_data_plane, ProbeOutcome};
+use crate::win_util::no_window;
+
+const MAX_LOG_LINES: usize = 400;
 
 /// Does a `\\.\pipe\` directory entry name denote the radiance IPC
 /// pipe? Pipe names may contain backslashes, so the listing shows
@@ -47,10 +46,7 @@ fn pipe_name_matches(name: &str) -> bool {
 }
 
 /// Is the fixed radiance IPC pipe already owned (official Lantern
-/// install, or an orphaned daemon of ours)? Listing the pipe
-/// directory is non-invasive: opening the pipe would consume an
-/// instance of someone else's daemon. Any listing failure returns
-/// false — the daemon-alive checks around CLI calls still apply.
+/// install, or an orphaned daemon of ours)?
 fn ipc_pipe_in_use() -> bool {
     #[cfg(windows)]
     {
@@ -67,12 +63,199 @@ fn ipc_pipe_in_use() -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+struct LanternLiveState {
+    state: TransportState,
+    message: Option<String>,
+    connected_at: Option<Instant>,
+    exit_ip: Option<String>,
+    exit_country: Option<String>,
+    latency_ms: Option<u32>,
+}
+
+impl Default for LanternLiveState {
+    fn default() -> Self {
+        Self {
+            state: TransportState::Disconnected,
+            message: None,
+            connected_at: None,
+            exit_ip: None,
+            exit_country: None,
+            latency_ms: None,
+        }
+    }
+}
+
+type LogQueue = Arc<Mutex<VecDeque<(String, String)>>>;
+
+fn push_log(queue: &LogQueue, level: &str, message: impl Into<String>) {
+    if let Ok(mut guard) = queue.lock() {
+        if guard.len() >= MAX_LOG_LINES {
+            guard.pop_front();
+        }
+        guard.push_back((level.to_string(), message.into()));
+    }
+}
+
+fn spawn_log_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    queue: LogQueue,
+    stream: &'static str,
+) {
+    std::thread::spawn(move || {
+        let mut buf = BufReader::new(reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match buf.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let low = trimmed.to_ascii_lowercase();
+                    let level = if stream == "stderr" || low.contains("level=error") || low.contains(" error") {
+                        "error"
+                    } else if low.contains("level=warn") || low.contains(" warn") {
+                        "warn"
+                    } else {
+                        "info"
+                    };
+                    push_log(&queue, level, format!("[core:lantern:{stream}] {trimmed}"));
+                }
+            }
+        }
+    });
+}
+
+fn run_cli_cancellable(
+    cli: &PathBuf,
+    data_dir: &PathBuf,
+    args: &[String],
+    budget: Duration,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let log_path = data_dir.join("lantern-cli.log");
+    let stdout = std::fs::File::create(&log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let stderr = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let mut cmd = Command::new(cli);
+    no_window(&mut cmd);
+    cmd.args(args)
+        .current_dir(data_dir)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    let mut child = cmd.spawn().map_err(|e| format!("spawn lantern cli: {e}"))?;
+    let deadline = Instant::now() + budget;
+    let outcome = loop {
+        if stop.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("connection cancelled".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(status)) => break Err(format!("lantern {} exited {status}", args.join(" "))),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("lantern {} timed out", args.join(" ")));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) => break Err(format!("lantern cli wait: {e}")),
+        }
+    };
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(message) => {
+            let summary = std::fs::read_to_string(&log_path)
+                .map(|text| summarize_cli_output(&text))
+                .unwrap_or_default();
+            if summary.is_empty() {
+                Err(message)
+            } else {
+                Err(format!("{message}: {summary}"))
+            }
+        }
+    }
+}
+
+fn ensure_daemon_alive(daemon: &mut Child) -> Result<(), String> {
+    match daemon.try_wait() {
+        Ok(Some(status)) => Err(format!(
+            "lanternd exited early ({status}); if official Lantern \
+             is installed its daemon owns the fixed IPC pipe"
+        )),
+        Ok(None) => Ok(()),
+        Err(e) => Err(format!("lanternd wait: {e}")),
+    }
+}
+
+fn sleep_cancellable(duration: Duration, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    !stop.load(Ordering::SeqCst)
+}
+
+fn shutdown_daemon(
+    daemon: &mut Child,
+    daemon_stdin: Option<std::process::ChildStdin>,
+    engine: LanternEngine,
+    cli: Option<&PathBuf>,
+    data_dir: &PathBuf,
+    disconnect_argv: &[String],
+) {
+    let alive = matches!(daemon.try_wait(), Ok(None));
+    if alive && engine.uses_ipc() {
+        if let Some(cli) = cli {
+            if cli.is_file() && data_dir.is_dir() {
+                let never = AtomicBool::new(false);
+                let _ = run_cli_cancellable(
+                    cli,
+                    data_dir,
+                    disconnect_argv,
+                    Duration::from_secs(5),
+                    &never,
+                );
+            }
+        }
+    }
+    // Dropping stdin closes the pipe, triggering lanternd's graceful shutdown.
+    drop(daemon_stdin);
+    let wait_until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wait_until {
+        if !matches!(daemon.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
 pub struct LanternTransport {
     bin_dir: PathBuf,
     data_dir: PathBuf,
     state: TransportState,
     message: Option<String>,
     events: Vec<StatusEvent>,
+    logs: LogQueue,
+    shared: Arc<Mutex<LanternLiveState>>,
+    stop_flag: Option<Arc<AtomicBool>>,
+    worker: Option<JoinHandle<()>>,
+    /// Kept for unit-test compatibility (`double_start_is_refused_and_stop_clears_engine`).
     child: Option<Child>,
     /// Engine that actually started; gates the IPC disconnect on
     /// stop. `None` whenever no engine is running.
@@ -98,6 +281,10 @@ impl LanternTransport {
             state: TransportState::Disconnected,
             message: None,
             events: Vec::new(),
+            logs: Arc::new(Mutex::new(VecDeque::new())),
+            shared: Arc::new(Mutex::new(LanternLiveState::default())),
+            stop_flag: None,
+            worker: None,
             child: None,
             engine: None,
             connected_at: None,
@@ -119,109 +306,17 @@ impl LanternTransport {
         }
     }
 
-    /// Run the radiance CLI once with a hard timeout; Ok on exit 0.
-    /// Output is captured to `lantern-cli.log` in the data dir (not
-    /// discarded) and a bounded summary rides the error, so a failed
-    /// set/connect is diagnosable instead of a bare exit code. No
-    /// account material is ever passed on CLI argv.
-    fn run_cli(&self, cli: &PathBuf, args: &[String], budget: Duration) -> Result<(), String> {
-        let log_path = self.data_dir.join("lantern-cli.log");
-        let stdout = std::fs::File::create(&log_path)
-            .map(Stdio::from)
-            .unwrap_or_else(|_| Stdio::null());
-        let stderr = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&log_path)
-            .map(Stdio::from)
-            .unwrap_or_else(|_| Stdio::null());
-        let mut child = Command::new(cli)
-            .args(args)
-            .current_dir(&self.data_dir)
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
-            .spawn()
-            .map_err(|e| format!("spawn lantern cli: {e}"))?;
-        let deadline = Instant::now() + budget;
-        let outcome = loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => break Ok(()),
-                Ok(Some(status)) => {
-                    break Err(format!("lantern {} exited {status}", args.join(" ")))
-                }
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(format!("lantern {} timed out", args.join(" ")));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(250)),
-                Err(e) => break Err(format!("lantern cli wait: {e}")),
-            }
-        };
-        match outcome {
-            Ok(()) => Ok(()),
-            Err(message) => {
-                let summary = std::fs::read_to_string(&log_path)
-                    .map(|text| summarize_cli_output(&text))
-                    .unwrap_or_default();
-                if summary.is_empty() {
-                    Err(message)
-                } else {
-                    Err(format!("{message}: {summary}"))
-                }
-            }
+    fn sync_from_shared(&mut self) {
+        if self.worker.is_none() {
+            return;
         }
-    }
-
-    fn ensure_daemon_alive(daemon: &mut Child) -> Result<(), String> {
-        match daemon.try_wait() {
-            Ok(Some(status)) => Err(format!(
-                "lanternd exited early ({status}); if official Lantern \
-                 is installed its daemon owns the fixed IPC pipe"
-            )),
-            Ok(None) => Ok(()),
-            Err(e) => Err(format!("lanternd wait: {e}")),
-        }
-    }
-
-    /// Drive daemon IPC until connected: apply smart-routing, then
-    /// connect. The daemon needs time to fetch config first, so
-    /// retry while our daemon child is alive. Aliveness is checked
-    /// before *and after* each CLI call: if our daemon died during
-    /// a call, that call may have reached a foreign daemon owning
-    /// the fixed pipe, and its success must not be trusted.
-    fn cli_connect(
-        &self,
-        cli: &PathBuf,
-        daemon: &mut Child,
-        config: &CoreConfig,
-    ) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(150);
-        // Assigned on every non-returning path below.
-        let mut last: String;
-        loop {
-            Self::ensure_daemon_alive(daemon)?;
-            match self.run_cli(cli, &config.lantern.cli_set_argv(), Duration::from_secs(20)) {
-                Ok(()) => {
-                    Self::ensure_daemon_alive(daemon)?;
-                    match self.run_cli(
-                        cli,
-                        &config.lantern.cli_connect_argv(),
-                        Duration::from_secs(90),
-                    ) {
-                        Ok(()) => {
-                            Self::ensure_daemon_alive(daemon)?;
-                            return Ok(());
-                        }
-                        Err(e) => last = e,
-                    }
-                }
-                Err(e) => last = e,
-            }
-            if Instant::now() >= deadline {
-                return Err(last);
-            }
-            std::thread::sleep(Duration::from_secs(3));
+        if let Ok(guard) = self.shared.lock() {
+            self.state = guard.state;
+            self.message = guard.message.clone();
+            self.connected_at = guard.connected_at;
+            self.exit_ip = guard.exit_ip.clone();
+            self.exit_country = guard.exit_country.clone();
+            self.latency_ms = guard.latency_ms;
         }
     }
 }
@@ -238,16 +333,13 @@ impl Transport for LanternTransport {
     }
 
     fn start(&mut self, config: &CoreConfig) -> TransportResult<()> {
-        if self.child.is_some() {
+        if self.child.is_some() || self.worker.is_some() {
             return Err(TransportError::Failed(
                 "Lantern engine already running; stop it before starting again"
                     .to_string(),
             ));
         }
         config.validate().map_err(TransportError::InvalidConfig)?;
-        // Opt-in gate: Pro refusal, missing engine (default
-        // installers stage none) and partial radiance installs are
-        // all honest NotImplemented, classified in core.
         let engine = match config.lantern.start_gate(self.presence()) {
             Ok(engine) => engine,
             Err(gate) => {
@@ -255,36 +347,46 @@ impl Transport for LanternTransport {
                 return Err(TransportError::NotImplemented(gate.message()));
             }
         };
-        self.state = TransportState::Connecting;
-        self.message = None;
-        self.exit_ip = None;
-        self.exit_country = None;
-        self.latency_ms = None;
-        self.connected_at = None;
-        // Refuse a false-positive probe for either engine: the
-        // SOCKS port must be free before our engine claims it, or
-        // the data-plane probe could prove someone else's proxy.
         if std::net::TcpListener::bind(("127.0.0.1", LANTERN_SOCKS_PORT)).is_err() {
             self.state = TransportState::Failed;
             return Err(TransportError::Failed(format!(
                 "Lantern SOCKS port {LANTERN_SOCKS_PORT} already in use"
             )));
         }
-        let mut child = match engine {
+        if engine == LanternEngine::Radiance && ipc_pipe_in_use() {
+            self.state = TransportState::Failed;
+            return Err(TransportError::Failed(
+                "another Lantern daemon already owns the fixed IPC \
+                 pipe (official Lantern install or an orphaned \
+                 daemon); close it and retry — Minab Fum will not \
+                 drive someone else's Lantern"
+                    .to_string(),
+            ));
+        }
+
+        if let Ok(mut q) = self.logs.lock() {
+            q.clear();
+        }
+        self.events.clear();
+        self.state = TransportState::Connecting;
+        self.message = None;
+        self.exit_ip = None;
+        self.exit_country = None;
+        self.latency_ms = None;
+        self.connected_at = None;
+        if let Ok(mut guard) = self.shared.lock() {
+            *guard = LanternLiveState {
+                state: TransportState::Connecting,
+                ..Default::default()
+            };
+        }
+
+        let mut daemon = match engine {
             LanternEngine::Radiance => {
-                if ipc_pipe_in_use() {
-                    self.state = TransportState::Failed;
-                    return Err(TransportError::Failed(
-                        "another Lantern daemon already owns the fixed IPC \
-                         pipe (official Lantern install or an orphaned \
-                         daemon); close it and retry — Minab Fum will not \
-                         drive someone else's Lantern"
-                            .to_string(),
-                    ));
-                }
                 let log_dir = self.log_dir();
                 for dir in [&self.data_dir, &log_dir] {
                     std::fs::create_dir_all(dir).map_err(|e| {
+                        self.state = TransportState::Failed;
                         TransportError::Failed(format!(
                             "create lantern dir {}: {e}",
                             dir.display()
@@ -294,6 +396,7 @@ impl Transport for LanternTransport {
                 let data = self.data_dir.to_string_lossy().to_string();
                 let logs = log_dir.to_string_lossy().to_string();
                 let mut cmd = Command::new(self.bin_dir.join(LANTERND_EXE));
+                no_window(&mut cmd);
                 cmd.args(config.lantern.daemon_argv(&data, &logs))
                     .current_dir(&self.data_dir);
                 for key in RADIANCE_ENV_REMOVE {
@@ -302,83 +405,299 @@ impl Transport for LanternTransport {
                 for (k, v) in config.lantern.radiance_env(&data, &logs) {
                     cmd.env(k, v);
                 }
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                let mut daemon = cmd.spawn().map_err(|e| {
+                // Run the daemon directly (no babysitter child that could orphan)
+                // and stream logs on stdout/stderr into the service log ring.
+                cmd.env("_LANTERND_CHILD", "1");
+                cmd.env("RADIANCE_LOG_TO_STDOUT", "true");
+                cmd.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                cmd.spawn().map_err(|e| {
                     self.state = TransportState::Failed;
                     TransportError::Failed(format!("spawn lanternd: {e}"))
-                })?;
-                let cli = self.bin_dir.join(LANTERN_CLI_EXE);
-                if let Err(e) = self.cli_connect(&cli, &mut daemon, config) {
-                    let _ = daemon.kill();
-                    let _ = daemon.wait();
-                    self.state = TransportState::Failed;
-                    return Err(TransportError::Failed(format!("Lantern: {e}")));
-                }
-                daemon
+                })?
             }
             LanternEngine::LegacyHeadless => {
-                // Legacy flashlight headless client (unverified
-                // against today's network; test candidate only).
                 let mut cmd = Command::new(self.bin_dir.join(LANTERN_HEADLESS_EXE));
-                cmd.args(config.lantern.headless_argv());
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                no_window(&mut cmd);
+                cmd.args(config.lantern.headless_argv())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
                 cmd.spawn().map_err(|e| {
                     self.state = TransportState::Failed;
                     TransportError::Failed(format!("spawn lantern: {e}"))
                 })?
             }
         };
-        match await_data_plane(&mut child, LANTERN_SOCKS_PORT, Duration::from_secs(180)) {
-            Ok((ip, country, latency)) => {
-                self.child = Some(child);
-                self.engine = Some(engine);
-                self.exit_ip = ip;
-                self.exit_country = country;
-                self.latency_ms = Some(latency);
-                self.state = TransportState::Connected;
-                self.connected_at = Some(Instant::now());
-                Ok(())
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                self.engine = None;
-                self.state = TransportState::Failed;
-                Err(TransportError::Failed(format!("Lantern: {e}")))
-            }
+
+        let daemon_stdin = daemon.stdin.take();
+        if let Some(stdout) = daemon.stdout.take() {
+            spawn_log_reader(stdout, Arc::clone(&self.logs), "stdout");
         }
+        if let Some(stderr) = daemon.stderr.take() {
+            spawn_log_reader(stderr, Arc::clone(&self.logs), "stderr");
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop_flag);
+        let worker_shared = Arc::clone(&self.shared);
+        let worker_logs = Arc::clone(&self.logs);
+        let cli_path = self.bin_dir.join(LANTERN_CLI_EXE);
+        let data_dir = self.data_dir.clone();
+        let cli_set_argv = config.lantern.cli_set_argv();
+        let cli_connect_argv = config.lantern.cli_connect_argv();
+        let cli_disconnect_argv = config.lantern.cli_disconnect_argv();
+
+        let join = std::thread::Builder::new()
+            .name("minab-fum-lantern".to_string())
+            .spawn(move || {
+                let set_failed = |msg: String| {
+                    push_log(&worker_logs, "error", format!("[core:lantern] {msg}"));
+                    if let Ok(mut guard) = worker_shared.lock() {
+                        guard.state = TransportState::Failed;
+                        guard.message = Some(msg);
+                    }
+                };
+
+                if engine == LanternEngine::Radiance {
+                    push_log(
+                        &worker_logs,
+                        "info",
+                        "[core:lantern] lanternd started; configuring smart-routing and connecting...",
+                    );
+                    let cli_deadline = Instant::now() + Duration::from_secs(150);
+                    let mut last_cli_err = String::new();
+                    let mut cli_ok = false;
+                    loop {
+                        if worker_stop.load(Ordering::SeqCst) {
+                            shutdown_daemon(
+                                &mut daemon,
+                                daemon_stdin,
+                                engine,
+                                Some(&cli_path),
+                                &data_dir,
+                                &cli_disconnect_argv,
+                            );
+                            return;
+                        }
+                        if let Err(e) = ensure_daemon_alive(&mut daemon) {
+                            set_failed(e);
+                            return;
+                        }
+                        match run_cli_cancellable(
+                            &cli_path,
+                            &data_dir,
+                            &cli_set_argv,
+                            Duration::from_secs(20),
+                            &worker_stop,
+                        ) {
+                            Ok(()) => {
+                                if let Err(e) = ensure_daemon_alive(&mut daemon) {
+                                    set_failed(e);
+                                    return;
+                                }
+                                match run_cli_cancellable(
+                                    &cli_path,
+                                    &data_dir,
+                                    &cli_connect_argv,
+                                    Duration::from_secs(90),
+                                    &worker_stop,
+                                ) {
+                                    Ok(()) => {
+                                        if let Err(e) = ensure_daemon_alive(&mut daemon) {
+                                            set_failed(e);
+                                            return;
+                                        }
+                                        cli_ok = true;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        push_log(
+                                            &worker_logs,
+                                            "warn",
+                                            format!("[core:lantern] connect attempt failed: {e}"),
+                                        );
+                                        last_cli_err = e;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                push_log(
+                                    &worker_logs,
+                                    "warn",
+                                    format!("[core:lantern] waiting for daemon IPC: {e}"),
+                                );
+                                last_cli_err = e;
+                            }
+                        }
+                        if Instant::now() >= cli_deadline {
+                            break;
+                        }
+                        if !sleep_cancellable(Duration::from_secs(3), &worker_stop) {
+                            shutdown_daemon(
+                                &mut daemon,
+                                daemon_stdin,
+                                engine,
+                                Some(&cli_path),
+                                &data_dir,
+                                &cli_disconnect_argv,
+                            );
+                            return;
+                        }
+                    }
+                    if !cli_ok {
+                        shutdown_daemon(
+                            &mut daemon,
+                            daemon_stdin,
+                            engine,
+                            Some(&cli_path),
+                            &data_dir,
+                            &cli_disconnect_argv,
+                        );
+                        if !worker_stop.load(Ordering::SeqCst) {
+                            set_failed(format!("Lantern: {last_cli_err}"));
+                        }
+                        return;
+                    }
+                    push_log(
+                        &worker_logs,
+                        "info",
+                        "[core:lantern] IPC connect accepted; probing SOCKS data plane...",
+                    );
+                }
+
+                let probe_deadline = Instant::now() + Duration::from_secs(180);
+                let socks_addr: SocketAddr = ([127, 0, 0, 1], LANTERN_SOCKS_PORT).into();
+                let mut proven: Option<(Option<String>, Option<String>, u32)> = None;
+                loop {
+                    if worker_stop.load(Ordering::SeqCst) {
+                        shutdown_daemon(
+                            &mut daemon,
+                            daemon_stdin,
+                            engine,
+                            Some(&cli_path),
+                            &data_dir,
+                            &cli_disconnect_argv,
+                        );
+                        return;
+                    }
+                    if let Err(e) = ensure_daemon_alive(&mut daemon) {
+                        set_failed(e);
+                        return;
+                    }
+                    match probe_data_plane(socks_addr, Duration::from_secs(8)) {
+                        ProbeOutcome::DataPlaneOk {
+                            exit_ip,
+                            exit_country,
+                            latency_ms,
+                        } => {
+                            proven = Some((exit_ip, exit_country, latency_ms));
+                            break;
+                        }
+                        _ if Instant::now() >= probe_deadline => break,
+                        _ => {
+                            if !sleep_cancellable(Duration::from_secs(2), &worker_stop) {
+                                shutdown_daemon(
+                                    &mut daemon,
+                                    daemon_stdin,
+                                    engine,
+                                    Some(&cli_path),
+                                    &data_dir,
+                                    &cli_disconnect_argv,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                let Some((ip, country, latency)) = proven else {
+                    shutdown_daemon(
+                        &mut daemon,
+                        daemon_stdin,
+                        engine,
+                        Some(&cli_path),
+                        &data_dir,
+                        &cli_disconnect_argv,
+                    );
+                    if !worker_stop.load(Ordering::SeqCst) {
+                        set_failed(
+                            "Lantern: engine SOCKS never proved the data plane".to_string(),
+                        );
+                    }
+                    return;
+                };
+
+                push_log(
+                    &worker_logs,
+                    "info",
+                    format!(
+                        "[core:lantern] data plane proven (exit={ip:?} country={country:?} latency={latency}ms)"
+                    ),
+                );
+                if let Ok(mut guard) = worker_shared.lock() {
+                    guard.state = TransportState::Connected;
+                    guard.message = None;
+                    guard.exit_ip = ip;
+                    guard.exit_country = country;
+                    guard.latency_ms = Some(latency);
+                    guard.connected_at = Some(Instant::now());
+                }
+
+                loop {
+                    if worker_stop.load(Ordering::SeqCst) {
+                        shutdown_daemon(
+                            &mut daemon,
+                            daemon_stdin,
+                            engine,
+                            Some(&cli_path),
+                            &data_dir,
+                            &cli_disconnect_argv,
+                        );
+                        return;
+                    }
+                    if let Ok(Some(status)) = daemon.try_wait() {
+                        push_log(
+                            &worker_logs,
+                            "error",
+                            format!("[core:lantern] daemon exited ({status})"),
+                        );
+                        if let Ok(mut guard) = worker_shared.lock() {
+                            guard.state = TransportState::Degraded;
+                            guard.message = Some("Lantern daemon exited".to_string());
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            })
+            .map_err(|e| {
+                let _ = daemon.kill();
+                let _ = daemon.wait();
+                self.state = TransportState::Failed;
+                TransportError::Failed(format!("spawn lantern supervisor: {e}"))
+            })?;
+
+        self.stop_flag = Some(stop_flag);
+        self.worker = Some(join);
+        self.engine = Some(engine);
+        Ok(())
     }
 
     fn stop(&mut self) -> TransportResult<()> {
-        // Best-effort graceful disconnect over IPC — only when our
-        // own radiance daemon started this session and is still
-        // alive. For the legacy client, or after our daemon died,
-        // a CLI disconnect could reach a foreign daemon owning the
-        // fixed pipe; killing our child is the whole stop then.
-        let ipc_disconnect = matches!(self.engine, Some(engine) if engine.uses_ipc())
-            && self
-                .child
-                .as_mut()
-                .map(|c| matches!(c.try_wait(), Ok(None)))
-                .unwrap_or(false);
-        if ipc_disconnect {
-            let cli = self.bin_dir.join(LANTERN_CLI_EXE);
-            if cli.is_file() && self.data_dir.is_dir() {
-                let _ = self.run_cli(
-                    &cli,
-                    &minab_fum_core::lantern::LanternSettings::default()
-                        .cli_disconnect_argv(),
-                    Duration::from_secs(10),
-                );
-            }
+        if let Some(flag) = self.stop_flag.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(join) = self.worker.take() {
+            let _ = join.join();
         }
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        if let Ok(mut guard) = self.shared.lock() {
+            *guard = LanternLiveState::default();
         }
         self.engine = None;
         self.state = TransportState::Disconnected;
@@ -391,7 +710,8 @@ impl Transport for LanternTransport {
     }
 
     fn poll_status(&mut self) -> TransportStatus {
-        if self.state == TransportState::Connected {
+        self.sync_from_shared();
+        if self.state == TransportState::Connected && self.worker.is_none() {
             let dead = self
                 .child
                 .as_mut()
@@ -417,7 +737,13 @@ impl Transport for LanternTransport {
     }
 
     fn drain_events(&mut self) -> Vec<StatusEvent> {
-        std::mem::take(&mut self.events)
+        let mut out = std::mem::take(&mut self.events);
+        if let Ok(mut q) = self.logs.lock() {
+            while let Some((level, message)) = q.pop_front() {
+                out.push(StatusEvent::Log { level, message });
+            }
+        }
+        out
     }
 }
 
@@ -432,6 +758,10 @@ mod tests {
             state: TransportState::Disconnected,
             message: None,
             events: Vec::new(),
+            logs: Arc::new(Mutex::new(VecDeque::new())),
+            shared: Arc::new(Mutex::new(LanternLiveState::default())),
+            stop_flag: None,
+            worker: None,
             child: None,
             engine: None,
             connected_at: None,
