@@ -673,8 +673,6 @@ impl Transport for LanternTransport {
                 }
             })
             .map_err(|e| {
-                let _ = daemon.kill();
-                let _ = daemon.wait();
                 self.state = TransportState::Failed;
                 TransportError::Failed(format!("spawn lantern supervisor: {e}"))
             })?;
