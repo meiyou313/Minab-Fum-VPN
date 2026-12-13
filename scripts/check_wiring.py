@@ -20,7 +20,7 @@ def prod_lines(path):
     """Yield (lineno, line) outside #[cfg(test)] modules."""
     in_test = False
     depth = 0
-    for i, line in enumerate(path.read_text(errors="ignore").splitlines(), 1):
+    for i, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
         if "#[cfg(test)]" in line:
             in_test, depth = True, 0
         if in_test:
@@ -43,9 +43,9 @@ def main():
                 if MARKERS.search(line):
                     problems.append(f"{path.relative_to(ROOT)}:{lineno}: {line.strip()}")
 
-    i18n = (ROOT / "src/i18n.ts").read_text()
+    i18n = (ROOT / "src/i18n.ts").read_text(encoding="utf-8")
     ui = "\n".join(
-        p.read_text(errors="ignore")
+        p.read_text(encoding="utf-8", errors="ignore")
         for p in (ROOT / "src").glob("*.ts")
         if p.name != "i18n.ts"
     )
