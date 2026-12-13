@@ -15,11 +15,12 @@ name: Build Windows
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows:
@@ -70,6 +71,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.26.10'
+          cache: false
 
       - name: Build and stage sidecars
         run: python scripts/ci_sidecars.py --service-exe target/release/minab-fum-service.exe
@@ -87,3 +89,25 @@ jobs:
             target/release/bundle/msi/*.msi
             target/release/minab-fum-vpn.exe
             target/release/minab-fum-service.exe
+
+  release:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: minab-fum-vpn-windows
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: false
+          body: |
+            - Initial Windows v0.1.0 release with WireGuard, MASQUE, WoW, Lantern, Tor, and SHARD support
+            - Bundled Lantern (`lanternd.exe` and `lantern.exe`), Aether, Tor, and Xray sidecars
+            - Fixed GitHub Actions Go cache warning in Windows build workflow
+          files: |
+            dist/**/*
