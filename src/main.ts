@@ -19,7 +19,7 @@ const APP_VERSION = "0.1.0"; // keep in sync with src-tauri/tauri.conf.json
 // source link points at the Minab-Fum-VPN repo.
 const GITHUB_URL = "https://github.com/meiyou313/Minab-Fum-VPN";
 
-type ProtocolId = "wireguard" | "masque" | "wow" | "psiphon" | "tor" | "foxy" | "shard";
+type ProtocolId = "wireguard" | "masque" | "wow" | "psiphon" | "tor" | "foxy" | "shard" | "lantern";
 type Screen = "home" | "mode" | "scanner" | "settings" | "tunnel" | "logs" | "traffic" | "dns" | "mtu" | "warp" | "foxy" | "split" | "splitapps" | "donate" | "dnstunnel";
 
 // Settings store the Android coreName (WoW = "gool", checklist §8);
@@ -36,7 +36,7 @@ const PROTOCOLS: { id: ProtocolId; label: string; modeLabel: string; icon: strin
   { id: "tor", label: "Tor", modeLabel: "Tor", icon: "onion", desc: "descTor" },
   { id: "foxy", label: "Foxy", modeLabel: "Foxy", icon: "flame", desc: "descFoxy" },
   { id: "shard", label: "SHARD", modeLabel: "SHARD", icon: "gem", desc: "descShard" },
-  { id: "lantern", label: "Lantern", modeLabel: "Lantern", icon: "flame", desc: "descLantern" },
+  { id: "lantern", label: "Lantern", modeLabel: "Lantern", icon: "flame", desc: "secLantern" },
 ];
 
 const ICONS: Record<string, string> = {
