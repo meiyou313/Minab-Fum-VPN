@@ -2508,6 +2508,7 @@ let autoScanAbort = false;
 const MTU_KEY_BY_PROTOCOL: Record<ProtocolId, string> = {
   masque: "mtu_masque", wireguard: "mtu_wireguard", wow: "mtu_wow",
   psiphon: "mtu_psiphon", tor: "mtu_tor", foxy: "foxy_mtu", shard: "mtu_shard",
+  lantern: "mtu_lantern",
 };
 async function connectWithMtuScan(
   invoke: (c: string, args?: Record<string, unknown>) => Promise<unknown>,
